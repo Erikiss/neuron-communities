@@ -459,3 +459,93 @@ def test_pack_keeps_parts_whole():
     assert _pack(["aaa", "bbb", "cc"], 9) == ["aaa · bbb", "cc"]
     assert _pack(["a-very-long-part"], 5) == ["a-very-long-part"]
     assert _pack([], 10) == []
+
+
+# --------------------------------------------------------------------------- second review round
+
+
+def test_the_serve_banner_names_mcp_only_where_it_is_served(cli, monkeypatch):
+    import uvicorn
+
+    from nc_interface import api as api_module
+
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
+    served = " ".join(cli("serve").stderr.split())
+    assert "(API docs: /docs, MCP: /mcp, guide: /llms.txt)" in served
+    monkeypatch.setattr(api_module, "mcp_available", lambda: False)  # the MCP SDK is not installed
+    plain = " ".join(cli("serve").stderr.split())
+    assert "(API docs: /docs, guide: /llms.txt)" in plain and "MCP" not in plain
+
+
+def test_serve_reads_in_container_from_the_settings(cli, monkeypatch):
+    import uvicorn
+
+    from nc_interface import cli as cli_module
+
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
+    assert not hasattr(cli_module, "_env_bool")  # no private helper of config: the setting says it
+    note = " ".join(cli("serve", "--host", "0.0.0.0", NC_IN_CONTAINER="yes").stderr.split())
+    assert "note: in a container the published port decides who can reach the server" in note
+
+
+def test_compare_names_what_it_did_not_compare(cli):
+    cli("mirror", "--all")
+    some = cli("compare", fr.BIG, fr.INNER, fr.PERCENT, "999999")
+    assert some.exit_code == 0 and "300101 × 300102: 3 shared neurons" in some.stdout
+    stderr = " ".join(some.stderr.split())
+    assert "not compared: 999999 (no such community)" in stderr
+    assert "not compared: 9001 (no detail file in the release)" in stderr
+    alone = cli("compare", fr.BIG, fr.PERCENT)
+    assert alone.exit_code == 0 and "in all:" not in alone.stdout
+    assert "note: nothing was compared: fewer than two of these communities" in " ".join(alone.stderr.split())
+    offline = " ".join(cli("--offline", "compare", fr.BIG, fr.INNER, fr.PERCENT).stderr.split())
+    assert "not compared: 9001 (no detail file in the release)" in offline
+
+
+def test_compare_offline_names_the_files_it_cannot_read(cli):
+    cli("show", fr.BIG)
+    cli("show", fr.INNER)
+    result = cli("--offline", "compare", fr.BIG, fr.INNER, fr.CAFE, fr.CASTLES)
+    assert result.exit_code == 0 and "300101 × 300102" in result.stdout
+    stderr = " ".join(result.stderr.split())
+    assert (
+        f"not compared: {fr.CAFE}, {fr.CASTLES} (communities/<id>.json is not in the local mirror and offline "
+        "mode is on (NC_OFFLINE=1 / --offline): nothing is downloaded)"
+    ) in stderr
+
+
+def test_a_bad_export_query_is_one_line(cli):
+    result = cli("export", "x" * 1001)
+    failed(result, "q: String should have at most 1000 characters")
+    assert "pydantic.dev" not in result.output and "Traceback" not in result.output
+
+
+def test_an_export_with_details_says_which_have_none(cli, tmp_path):
+    cli("mirror", fr.BIG, fr.INNER)
+    out = tmp_path / "all.ndjson"
+    result = cli("export", "", "-f", "ndjson", "--details", "-o", str(out))
+    assert result.exit_code == 0, result.output
+    rows = [json.loads(line) for line in out.read_text("utf-8").splitlines()]
+    assert len(rows) == 14 and sum(1 for r in rows if "prompts" in r) == 2
+    stderr = " ".join(result.stderr.split())
+    assert (
+        "summary only, no detail:" in stderr
+        and "(not mirrored (an export reads only the local mirror))" in stderr
+    )
+    cli("mirror", "--all")  # now only 9001 is left: the release has no detail file for it
+    again = " ".join(
+        cli("export", "", "-f", "md", "--details", "-o", str(tmp_path / "all.md")).stderr.split()
+    )
+    assert "summary only, no detail: 9001 (no detail file in the release)" in again
+    assert "not mirrored" not in again
+    plain = cli("export", "", "-f", "ndjson", "-o", str(tmp_path / "plain.ndjson"))
+    assert "summary only" not in plain.stderr  # without --details nothing is missing
+
+
+def test_status_says_what_api_and_mcp_jobs_may_do(cli):
+    text = " ".join(cli("status").stdout.split())
+    assert "API/MCP jobs: at most 200 communities per job" in text and "max_per_job" not in text
+    off = " ".join(cli("status", NC_ALLOW_MIRROR="0").stdout.split())
+    assert "API/MCP jobs: none (NC_ALLOW_MIRROR=0, or offline)" in off
+    data = json.loads(cli("status", "--json").stdout)
+    assert (data["max_per_job"], data["allowed"]) == (200, True)

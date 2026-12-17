@@ -4,7 +4,7 @@
 
 * ``/``                 the search page (static files, no build step)
 * ``/c/{id}``           one community as a printable page
-* ``/api/v1/...``       the JSON API (OpenAPI at ``/openapi.json``, docs at ``/docs``)
+* ``/api/v1/...``       the JSON API (OpenAPI at ``/openapi.json``; ``/docs`` lists and tries it)
 * ``/mcp``              the same functions as MCP tools (streamable HTTP), for chatbots and agent swarms
 * ``/llms.txt``         a plain-text guide for language models
 
@@ -32,12 +32,13 @@ from fastapi.responses import (
     HTMLResponse,
     JSONResponse,
     PlainTextResponse,
+    RedirectResponse,
     Response,
     StreamingResponse,
 )
 from fastapi.security import APIKeyHeader
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
@@ -45,13 +46,15 @@ from .catalog import NotFound
 from .config import Settings
 from .gate import Gate, redact_access_log
 from .glossary import llms_txt
+from .mirror import QueueFull
 from .models import CommunityDetail, CommunitySummary
 from .render import SECTIONS
-from .search import SearchQuery, SearchResponse
+from .search import MAX_QUERY_CHARS, SearchQuery, SearchResponse
 from .service import (
     Communities,
     CompareReport,
     MirrorRequest,
+    MirrorTooLarge,
     NeuronReport,
     OverlapReport,
     SimilarHit,
@@ -84,7 +87,7 @@ class ErrorBody(BaseModel):
 
     error: str = Field(
         description="bad_request, unauthorized, cross_site, forbidden, not_found, method_not_allowed, "
-        "not_mirrored, too_large, misdirected, rate_limited, upstream, upstream_busy or damaged"
+        "not_mirrored, conflict, too_large, misdirected, rate_limited, upstream, upstream_busy or damaged"
     )
     detail: str = Field(description="what went wrong, in one readable line")
 
@@ -110,10 +113,28 @@ def _errors(*codes: int) -> dict[int | str, dict[str, Any]]:
     return {code: {"model": ErrorBody, "description": ERRORS[code]} for code in codes}
 
 
+def _query_or_text(schema: dict[str, Any]) -> None:
+    """OpenAPI: an entry of ``queries`` is a query object or a plain query string."""
+    items = schema.get("items")
+    if isinstance(items, dict):
+        schema["items"] = {"anyOf": [items, {"type": "string", "maxLength": MAX_QUERY_CHARS}]}
+
+
 class BatchSearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    queries: list[SearchQuery | str] = Field(description="search queries (objects or plain query strings)")
+    queries: list[SearchQuery] = Field(
+        description="search queries (objects or plain query strings)", json_schema_extra=_query_or_text
+    )
+
+    @field_validator("queries", mode="before")
+    @classmethod
+    def _texts_are_queries(cls, value: Any) -> Any:
+        """A plain string is the query text (``"plural"`` = ``{"q": "plural"}``), so that a mistake in
+        either form is named at its place (``queries.2.q: …``)."""
+        if isinstance(value, list):
+            return [{"q": item} if isinstance(item, str) else item for item in value]
+        return value
 
 
 class BatchSearchResponse(BaseModel):
@@ -132,7 +153,8 @@ class BatchCommunitiesResponse(BaseModel):
     communities: list[CommunityDetail]
     #: Ids that are not in this release.
     missing: list[str] = Field(default_factory=list)
-    #: Known ids whose detail file cannot be read now (not mirrored while offline, upstream unavailable) -> reason.
+    #: Known ids whose detail file cannot be read -> reason: "no detail file in the release", or why not
+    #: now (not mirrored while offline, upstream unavailable, damaged).
     unavailable: dict[str, str] = Field(default_factory=dict)
 
 
@@ -201,13 +223,6 @@ def _body_fields(request: Request) -> list[str]:
     return sorted(f.alias or name for name, f in fields.items())
 
 
-def _without_mcp(text: str) -> str:
-    """The guide for language models without its lines about the MCP endpoint (for an app that has none)."""
-    return "".join(
-        line for line in text.splitlines(keepends=True) if "MCP" not in line and "/mcp" not in line
-    )
-
-
 def mcp_available() -> bool:
     """Whether this installation can serve the MCP endpoint (the MCP SDK imports)."""
     try:
@@ -273,6 +288,10 @@ def create_app(
         ),
         openapi_tags=TAGS,
         lifespan=lifespan,
+        # /docs is this package's own page (web/docs.html): it loads nothing from other sites and works
+        # behind a path prefix.  FastAPI's pages load their scripts from a CDN.
+        docs_url=None,
+        redoc_url=None,
         # Answers the gate gives on every route (see gate.py), and unknown parameters (rejected everywhere).
         responses=_errors(400, 401, 403, 421, 429),
     )
@@ -380,6 +399,17 @@ def create_app(
     async def _forbidden(_request: Request, exc: PermissionError) -> JSONResponse:
         return JSONResponse({"error": "forbidden", "detail": str(exc)}, status_code=403)
 
+    @app.exception_handler(MirrorTooLarge)
+    async def _too_large_a_job(_request: Request, exc: MirrorTooLarge) -> JSONResponse:
+        # More than this server takes per job: refused for good, like a switched-off mirror.
+        return JSONResponse({"error": "forbidden", "detail": str(exc)}, status_code=403)
+
+    @app.exception_handler(QueueFull)
+    async def _queue_full(_request: Request, exc: QueueFull) -> JSONResponse:
+        return JSONResponse(
+            {"error": "rate_limited", "detail": str(exc)}, status_code=429, headers={"Retry-After": "60"}
+        )
+
     @app.exception_handler(ValueError)
     async def _bad_request(_request: Request, exc: ValueError) -> JSONResponse:
         return JSONResponse({"error": "bad_request", "detail": _validation_message(exc)}, status_code=400)
@@ -425,8 +455,7 @@ def create_app(
         # Behind a proxy that does not pass the public host on (Colab), the request only knows an internal
         # name; whoever starts the server can set the public address (see nc_interface.notebook).
         public = getattr(request.app.state, "public_url", None)
-        text = llms_txt(str(public or request.base_url).rstrip("/"))
-        return text if mcp_app is not None else _without_mcp(text)
+        return llms_txt(str(public or request.base_url).rstrip("/"), mcp=mcp_app is not None)
 
     # ------------------------------------------------------------------ search
 
@@ -438,6 +467,9 @@ def create_app(
         ids: Annotated[str | None, Query(description="Comma list of community ids to restrict to.")] = None,
         cls: Annotated[
             str | None, Query(alias="class", description="Comma list of classes (id or name).")
+        ] = None,
+        exclude_class: Annotated[
+            str | None, Query(description="Comma list of classes to leave out (id or name).")
         ] = None,
         gamma: Annotated[str | None, Query(description="Comma list of gammas (64, 256, 1024).")] = None,
         min_neurons: Annotated[int | None, Query(ge=0)] = None,
@@ -481,7 +513,8 @@ def create_app(
         facets: bool = True,
     ) -> SearchQuery:
         data: dict[str, Any] = {
-            "q": q, "ids": _csv(ids), "classes": _csv(cls), "gammas": _csv_int(gamma, "gamma"),
+            "q": q, "ids": _csv(ids), "classes": _csv(cls), "exclude_classes": _csv(exclude_class),
+            "gammas": _csv_int(gamma, "gamma"),
             "min_neurons": min_neurons, "max_neurons": max_neurons, "min_layers": min_layers, "max_layers": max_layers,
             "layer_from": layer_from, "layer_to": layer_to, "span_within": span_within,
             "min_prompts": min_prompts, "max_prompts": max_prompts, "min_nec": min_nec, "max_nec": max_nec,
@@ -495,7 +528,8 @@ def create_app(
             raise HTTPException(400, _validation_message(exc)) from None
 
     SEARCH_PARAMS = (
-        "q", "ids", "class", "gamma", "min_neurons", "max_neurons", "min_layers", "max_layers", "layer_from",
+        "q", "ids", "class", "exclude_class", "gamma", "min_neurons", "max_neurons", "min_layers", "max_layers",
+        "layer_from",
         "layer_to", "span_within", "min_prompts", "max_prompts", "min_nec", "max_nec", "min_suff", "max_suff",
         "curated", "mirrored", "neuron", "scope", "match", "sort", "desc", "limit", "offset", "seed", "facets",
     )  # fmt: skip
@@ -610,7 +644,8 @@ def create_app(
             return PlainTextResponse(text, media_type="text/markdown; charset=utf-8")
         if fmt in ("txt", "text"):
             return PlainTextResponse(render.community_text(detail, sections=chosen, max_prompts=None))
-        return HTMLResponse(render.community_html(detail, max_prompts=None, lang=lang))
+        # links: the page's own links (start page, Markdown, JSON, family) lead from where it is served
+        return HTMLResponse(render.community_html(detail, max_prompts=None, lang=lang, links="api"))
 
     @app.get(
         "/api/v1/communities/{ref}/summary", tags=["communities"], dependencies=[api, _known()],
@@ -760,22 +795,17 @@ def create_app(
     limit = settings.max_mirror_communities
     MIRROR_LIMIT = (
         "A job may cover at most NC_MAX_MIRROR_COMMUNITIES communities (default 200; this server: "
-        f"{limit:,}); a request for more is refused with 403. A full mirror of the release is the operator's "
-        "decision (command line `communities mirror --all`, or a higher limit) and needs Goodfire's consent."
+        f"{limit:,}); a request for more is refused with 403, and so is every job while mirror jobs are "
+        "switched off (NC_ALLOW_MIRROR=0) or the server is offline (`GET /api/v1/mirror` says `allowed` and "
+        "`max_per_job`). A full mirror of the release is the operator's decision (command line "
+        "`communities mirror --all`, or a higher limit) and needs Goodfire's consent."
     )
-
-    def _mirror_refusal(exc: ValueError) -> HTTPException | None:
-        """The answer to a mirror job the service refuses with a ValueError (None: the request is wrong, 400)."""
-        text = str(exc)
-        if "already waiting" in text:  # MirrorJobs.submit: too many jobs queued
-            return HTTPException(429, text, headers={"Retry-After": "60"})
-        if "per job" in text or "NC_MAX_MIRROR_COMMUNITIES" in text:  # more than this server's limit
-            return HTTPException(403, text)
-        return None
 
     @app.get(
         "/api/v1/mirror", tags=["mirror"], dependencies=[api, _known()], responses=DATA,
         summary="How much of the release is mirrored",
+        description="Also what a mirror job may do here: `allowed` (mirror jobs are switched on and the server "
+        "is online) and `max_per_job` (NC_MAX_MIRROR_COMMUNITIES).",
     )  # fmt: skip
     def mirror_status() -> dict[str, Any]:
         return nc.mirror_status()
@@ -789,14 +819,8 @@ def create_app(
         description=f"Answers like a mirror job would: a request this server would refuse is refused. {MIRROR_LIMIT}",
     )
     def mirror_plan(request: MirrorRequest) -> dict[str, Any]:
-        plan = nc.plan_mirror(request)
-        if plan.size > limit:  # what Communities.mirror_in_background refuses
-            raise HTTPException(
-                403,
-                f"{plan.size:,} communities requested; this server mirrors at most {limit:,} per job "
-                "(NC_MAX_MIRROR_COMMUNITIES); a full mirror of the release is the operator's decision (command "
-                "line, or a higher limit) and needs Goodfire's consent",
-            )
+        # The refusals of a job (switched off, offline, too large: 403) come from the same place.
+        plan = nc.mirror_job_plan(request)
         return {"estimate": plan.estimate(), "sample": plan.communities[:20]}
 
     @app.post(
@@ -810,14 +834,8 @@ def create_app(
     def mirror_start(
         request: MirrorRequest, label: Annotated[str, Query(max_length=200)] = ""
     ) -> dict[str, Any]:
-        try:  # a PermissionError (switched off, offline) is a 403 through its handler
-            job = nc.mirror_in_background(request, label)
-        except ValueError as exc:  # too large, the queue of waiting jobs is full, or a bad request (400)
-            refusal = _mirror_refusal(exc)
-            if refusal is None:
-                raise
-            raise refusal from None
-        return job.as_dict()
+        # Switched off, offline, too large: 403; too many jobs waiting: 429; a bad request: 400 (handlers).
+        return nc.mirror_in_background(request, label).as_dict()
 
     @app.get(
         "/api/v1/mirror/jobs",
@@ -842,12 +860,22 @@ def create_app(
         return job.as_dict()
 
     @app.delete(
-        "/api/v1/mirror/jobs/{job_id}", tags=["mirror"], dependencies=[api, _known()], responses=_errors(404),
+        "/api/v1/mirror/jobs/{job_id}", tags=["mirror"], dependencies=[api, _known()],
+        responses={
+            **_errors(404), 409: {"model": ErrorBody, "description": "The job has already ended (`conflict`)."},
+        },
         summary="Cancel a mirror job",
+        description="A job that has already ended (done, failed, cancelled) answers 409 `conflict` and says how "
+        "it ended; an unknown id answers 404.",
     )  # fmt: skip
     def mirror_cancel(job_id: str) -> dict[str, Any]:
+        job = nc.jobs.get(job_id)
+        if job is None:
+            raise HTTPException(404, "no such job")
         if not nc.jobs.cancel(job_id):
-            raise HTTPException(404, "no such running job")
+            raise HTTPException(
+                409, f"mirror job {job_id} has already ended ({job.state}); there is nothing to cancel"
+            )
         return {"cancelled": job_id}
 
     # ------------------------------------------------------------------ pages
@@ -863,7 +891,8 @@ def create_app(
     ) -> HTMLResponse:
         from . import render
 
-        return HTMLResponse(render.community_html(nc.community(ref), max_prompts=max_prompts, lang=lang))
+        page = render.community_html(nc.community(ref), max_prompts=max_prompts, lang=lang, links="page")
+        return HTMLResponse(page)
 
     if WEB_DIR.is_dir():
         app.mount("/static", _RevalidatedStatic(directory=WEB_DIR), name="static")
@@ -872,11 +901,22 @@ def create_app(
         def index() -> Response:
             return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
+        @app.api_route("/docs", methods=["GET", "HEAD"], include_in_schema=False)
+        def api_docs() -> Response:
+            # Lists and tries the operations of openapi.json; loads only this server's own files.
+            return FileResponse(WEB_DIR / "docs.html", headers={"Cache-Control": "no-cache"})
+
+        @app.api_route("/docs/", methods=["GET", "HEAD"], include_in_schema=False)
+        def api_docs_slash() -> Response:
+            # The page's links are relative to /docs: from /docs/ they would miss.  A relative
+            # redirect also finds the page behind a path prefix.
+            return RedirectResponse("../docs", status_code=307)
+
     else:  # pragma: no cover - the web directory ships with the package
 
         @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
         def index_missing() -> dict[str, Any]:
-            return {"name": "Neuron Communities Interface", "docs": "/docs", "api": "/api/v1/info"}
+            return {"name": "Neuron Communities Interface", "openapi": "/openapi.json", "api": "/api/v1/info"}
 
     if mcp_app is not None:
         # The gate serves POST /mcp in place, so no redirect to /mcp/ is needed.

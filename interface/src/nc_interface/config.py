@@ -135,6 +135,9 @@ class Settings:
     #: Host names the MCP endpoint answers to (DNS-rebinding protection).  Empty = this
     #: machine only (localhost, 127.0.0.1, ::1); ``*`` = any host.
     allowed_hosts: tuple[str, ...] = ()
+    #: The server runs in a container (NC_IN_CONTAINER=1, set by the image): it binds 0.0.0.0 there,
+    #: and the published port decides who can reach it (``serve`` says so instead of warning).
+    in_container: bool = False
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -161,6 +164,7 @@ class Settings:
             allow_mirror=_env_bool("ALLOW_MIRROR", True),
             max_mirror_communities=_env_int("MAX_MIRROR_COMMUNITIES", 200),
             allowed_hosts=tuple(h.strip() for h in (_env("ALLOWED_HOSTS") or "").split(",") if h.strip()),
+            in_container=_env_bool("IN_CONTAINER", False),
         )
 
     def with_overrides(self, **changes: object) -> Settings:

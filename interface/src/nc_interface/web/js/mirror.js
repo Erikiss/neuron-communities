@@ -1,12 +1,12 @@
 // The local mirror of the detail files: status line in the footer, "mirror all" (offered only
-// where one job may cover every missing file, with Goodfire's terms beside it) with the progress
+// where one job may cover every community, with Goodfire's terms beside it) with the progress
 // of the background job (polled every 2 s), cancelling, and the "mirror this community" action of
 // a detail page.
 
 import { api, isAbort } from './api.js';
 import { h, icon, clear, fmtInt, fmtBytes } from './dom.js';
 import { t } from './i18n.js';
-import { toast, errorTitle } from './ui.js';
+import { toast, errorTitle, confirmDialog } from './ui.js';
 import { meter } from './charts.js';
 
 const POLL_MS = 2000;
@@ -131,10 +131,10 @@ function render() {
     host.appendChild(h('p', { class: 'mirror-note warn-text small' }, icon('warn', 13), refusal));
     return;
   }
-  // A full mirror is offered only where one job may cover every missing file; elsewhere it is the
-  // operator's decision (command line, or a higher NC_MAX_MIRROR_COMMUNITIES).
-  const missing = Math.max(0, (Number(status.communities) || 0) - (Number(status.mirrored) || 0));
-  if (policy.max_per_job != null && policy.max_per_job < missing) return;
+  // A full mirror is offered only where one job may cover it: the server's limit counts every
+  // community of the job, mirrored ones too.  Elsewhere it is the operator's decision (command
+  // line, or a higher NC_MAX_MIRROR_COMMUNITIES).
+  if (policy.max_per_job != null && policy.max_per_job < (Number(status.communities) || 0)) return;
   host.appendChild(h('p', { class: 'mirror-note' },
     h('button', { type: 'button', class: 'btn btn-small', onclick: startAll }, icon('download', 14), h('span', null, t('mirror.all'))),
     ' ', h('span', { class: 'muted small' }, t('mirror.allHint'), ' ', t('mirror.consent'))));
@@ -145,27 +145,34 @@ function explain(err) {
   return err.detail ? `${lead}: ${err.detail}` : lead;
 }
 
+/** Refused for good (403: over the per-job limit, switched off, offline; 400: a request it does not take). */
+const refused = (err) => err && (err.status === 403 || err.status === 400);
+
 async function startAll(ev) {
   const btn = ev && ev.currentTarget;
   if (btn) btn.disabled = true;
   try {
+    // The plan answers as the job would: a request the server refuses is refused here, before
+    // anyone is asked to agree to a download that cannot start.
     let question = t('mirror.confirm');
     try {
       const plan = await api('api/v1/mirror/plan', { method: 'POST', body: { all: true } });
-      const est = plan.estimate || {};
+      const est = (plan && plan.estimate) || {};
       if (Number.isFinite(est.files_to_fetch)) question = t('mirror.confirmPlan', { n: est.files_to_fetch, size: fmtBytes(est.estimated_download_bytes) });
-    } catch {
-      /* no estimate: ask without numbers */
+    } catch (err) {
+      // a refusal, a missing key or too many requests end it here; without an estimate otherwise
+      // (a server without the plan, or one that failed), the question comes without numbers
+      if (isAbort(err) || refused(err) || [401, 429].includes(err && err.status)) throw err;
     }
-    if (!window.confirm(`${question}\n\n${t('mirror.consent')}`)) return;
+    const ok = await confirmDialog({ title: t('mirror.all'), text: question, note: t('mirror.consent'), okLabel: t('mirror.download') });
+    if (!ok) return;
     const started = await api('api/v1/mirror', { method: 'POST', body: { all: true }, params: { label: 'web: mirror all' } });
     toast(t('mirror.started'), { kind: 'info' });
     track(started);
   } catch (err) {
     if (isAbort(err)) return;
-    if (err.status === 403) {
-      // refused (a full mirror needs more than one job may cover, mirroring is off...): the
-      // server's explanation stays in the footer instead of the button
+    if (refused(err)) {
+      // the server's explanation stays in the footer instead of the button
       refusal = explain(err);
       render();
       return;

@@ -98,6 +98,25 @@ export function promptDialog({ title, text, label, type = 'text', okLabel, extra
   });
 }
 
+/**
+ * Ask yes or no in a dialog of the page (window.confirm does nothing in a sandboxed frame, as a
+ * notebook may show this page in).  Resolves to true for `okLabel`, false otherwise.
+ */
+export function confirmDialog({ title, text, note, okLabel }) {
+  return new Promise((resolve) => {
+    let result = false;
+    const dlg = openDialog({ title, cls: 'dialog-small', onClose: () => resolve(result) });
+    const cancel = h('button', { type: 'button', class: 'btn', onclick: () => dlg.close() }, t('cancel'));
+    dlg.body.appendChild(h('div', { class: 'stack' },
+      text ? h('p', null, text) : null,
+      note ? h('p', { class: 'muted small' }, note) : null,
+      h('div', { class: 'dialog-actions' },
+        cancel,
+        h('button', { type: 'button', class: 'btn btn-primary', onclick: () => { result = true; dlg.close(); } }, okLabel || t('ok')))));
+    cancel.focus();
+  });
+}
+
 // --------------------------------------------------------------------------- popover
 
 let openPopover = null;

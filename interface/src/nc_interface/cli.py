@@ -28,11 +28,11 @@ from rich.table import Table
 from rich.text import Text
 
 from .catalog import NotFound
-from .config import Settings, _env_bool
+from .config import Settings
 from .models import CommunitySummary
 from .search import SearchQuery
-from .service import Communities, MirrorRequest
-from .upstream import CommunitiesError
+from .service import NO_DETAIL_FILE, Communities, MirrorRequest
+from .upstream import CommunitiesError, NotMirrored
 
 app = typer.Typer(
     name="nc-interface",
@@ -212,12 +212,28 @@ def _pack(parts: list[str], width: int, sep: str = " · ") -> list[str]:
     return lines
 
 
+#: The errors a command reports as one red line (pydantic's ValidationError is a ValueError).
+_EXPECTED = (NotFound, CommunitiesError, ValueError, PermissionError)
+
+
 def _guard(fn: Any) -> Any:
     """Turn the expected errors (bad options and settings, the service's errors) into one red line, exit 1."""
     try:
         return fn()
-    except (NotFound, CommunitiesError, ValueError, PermissionError) as exc:
+    except _EXPECTED as exc:
         raise _fail(_message(exc)) from None
+
+
+def _by_reason(reasons: dict[str, str]) -> list[tuple[list[str], str]]:
+    """Community ids grouped by why they were left out (offline, every file has the same reason)."""
+    groups: dict[str, list[str]] = {}
+    for cid, reason in reasons.items():
+        groups.setdefault(reason.replace(f"communities/{cid}.json", "communities/<id>.json"), []).append(cid)
+    return [(cids, reasons[cids[0]] if len(cids) == 1 else reason) for reason, cids in groups.items()]
+
+
+def _ids_text(ids: list[str], most: int = 20) -> str:
+    return ", ".join(ids[:most]) + (f" and {len(ids) - most:,} more" if len(ids) > most else "")
 
 
 # --------------------------------------------------------------------------- reading
@@ -417,7 +433,11 @@ def compare(
             )
         )
     if rep.missing:
-        err.print(f"[yellow]not compared:[/yellow] {escape(', '.join(rep.missing))}")
+        err.print(f"[yellow]not compared:[/yellow] {escape(', '.join(rep.missing))} (no such community)")
+    for cids, reason in _by_reason(rep.unavailable):
+        err.print(f"[yellow]not compared:[/yellow] {escape(_ids_text(cids))} ({escape(reason)})")
+    if rep.note:
+        err.print(f"[yellow]note:[/yellow] {escape(rep.note)}")
 
 
 @app.command()
@@ -491,12 +511,13 @@ def export(
     if fmt not in ("csv", "ndjson", "md"):
         raise _fail("format must be one of csv, ndjson, md")
     with _service() as nc:
-        q = SearchQuery(q=query, facets=False)
+        q = _guard(lambda: SearchQuery(q=query, facets=False))
         _guard(lambda: nc.search(q.model_copy(update={"limit": 0})))
         if output:  # as `show -o` does
             output.parent.mkdir(parents=True, exist_ok=True)
         stream = open(output, "w", encoding="utf-8") if output else sys.stdout  # noqa: SIM115
         n = 0
+        summary_only: dict[str, str] = {}  # with --details: community -> why its detail is not in the export
         try:
             if fmt == "csv":
                 stream.write(render.csv_header())
@@ -512,8 +533,12 @@ def export(
                 if details:
                     try:
                         d = nc.community(c.id, max_prompts=prompts, remote=False)
-                    except Exception:  # noqa: BLE001 - not mirrored: export the summary
-                        d = None
+                    except NotFound:  # in the index, but the release has no detail file for it
+                        summary_only[c.id] = NO_DETAIL_FILE
+                    except NotMirrored:
+                        summary_only[c.id] = "not mirrored (an export reads only the local mirror)"
+                    except Exception as exc:  # noqa: BLE001 - damaged, an odd shape: export the summary
+                        summary_only[c.id] = _message(exc)
                 if fmt == "ndjson":
                     stream.write(render.ndjson_line(d or c))
                 elif d is not None:
@@ -524,11 +549,15 @@ def export(
                     )
                 else:
                     stream.write(f"- {render.summary_line(c)}\n")
+        except _EXPECTED as exc:  # e.g. a later page of a regex search that runs out of time
+            raise _fail(_message(exc)) from None
         finally:
             if output:
                 stream.close()
     if output:
         err.print(f"wrote {n:,} communities to {escape(str(output))}")
+    for cids, reason in _by_reason(summary_only):
+        err.print(f"[yellow]summary only, no detail:[/yellow] {escape(_ids_text(cids))} ({escape(reason)})")
 
 
 # --------------------------------------------------------------------------- mirror
@@ -638,9 +667,17 @@ def status(as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
     if as_json:
         _json(data)
         return
+    per_job = data.pop("max_per_job", None)
+    allowed = data.pop("allowed", None)
     for key, value in data.items():
         shown = f"{value:,}" if isinstance(value, int) and not isinstance(value, bool) else str(value)
         out.print(Text(f"{key:>16}: {shown}"))  # paths and addresses are text, not markup
+    if per_job is not None:
+        # What a server with these settings lets the API and MCP do; `mirror` here is not limited.
+        jobs = (
+            f"at most {per_job:,} communities per job" if allowed else "none (NC_ALLOW_MIRROR=0, or offline)"
+        )
+        out.print(Text(f"{'API/MCP jobs':>16}: {jobs}"))
 
 
 # --------------------------------------------------------------------------- servers
@@ -673,8 +710,10 @@ def serve(
     """
     import uvicorn
 
+    from .api import mcp_available
+
     settings = _settings()
-    in_container = _guard(lambda: _env_bool("IN_CONTAINER", False))
+    in_container = settings.in_container
     _export_settings(settings)
     if host not in ("127.0.0.1", "localhost", "::1"):
         if not settings.allowed_hosts:
@@ -694,9 +733,9 @@ def serve(
                 "[yellow]warning:[/yellow] the server is reachable from other machines and has no API key "
                 "(set NC_API_KEYS). Re-serving the data publicly needs Goodfire's permission."
             )
-    err.print(
-        f"Neuron Communities Interface on http://{escape(host)}:{port}  (API docs: /docs, MCP: /mcp, guide: /llms.txt)"
-    )
+    # The app mounts /mcp only when the MCP SDK imports (see api.create_app).
+    endpoints = "API docs: /docs, " + ("MCP: /mcp, " if mcp_available() else "") + "guide: /llms.txt"
+    err.print(f"Neuron Communities Interface on http://{escape(host)}:{port}  ({endpoints})")
     uvicorn.run(
         "nc_interface.api:create_app", factory=True, host=host, port=port, reload=reload, log_level=log_level
     )

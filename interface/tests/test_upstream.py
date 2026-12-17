@@ -383,6 +383,27 @@ def test_offline_and_disabled_remote_fetch(settings, router, release):
     assert release.count(DETAIL) == 1
 
 
+def test_not_mirrored_names_the_setting_that_stops_the_download(settings, router, release):
+    with CommunitySource(settings.with_overrides(offline=True)) as src:
+        with pytest.raises(NotMirrored) as exc:
+            src.get_community_file(fr.BIG)
+        assert exc.value.reason == upstream_module.OFFLINE_REASON
+        assert "NC_OFFLINE=1" in str(exc.value) and "NC_ALLOW_REMOTE_FETCH" not in str(exc.value)
+    with CommunitySource(settings.with_overrides(allow_remote_fetch=False)) as src:
+        with pytest.raises(NotMirrored) as exc:
+            src.get_community_file(fr.BIG)
+        assert exc.value.reason == upstream_module.NO_REMOTE_FETCH_REASON
+        assert "NC_ALLOW_REMOTE_FETCH=0" in str(exc.value) and "NC_OFFLINE" not in str(exc.value)
+    with CommunitySource(settings) as src:  # fetching is allowed, but this request reads only the mirror
+        with pytest.raises(NotMirrored) as exc:
+            src.get_community_file(fr.BIG, remote=False)
+        assert exc.value.reason == upstream_module.MIRROR_ONLY_REASON
+        assert (
+            str(exc.value) == f"{DETAIL} is not in the local mirror and {upstream_module.MIRROR_ONLY_REASON}"
+        )
+    assert release.total == 0
+
+
 def test_a_damaged_copy_is_replaced_online_and_reported_offline(settings, router, release):
     with CommunitySource(settings) as src:
         src.get_bytes(DETAIL)
@@ -396,6 +417,46 @@ def test_a_damaged_copy_is_replaced_online_and_reported_offline(settings, router
         assert src.get_bytes(DETAIL) == release.files[DETAIL]
         assert src.status(DETAIL) == PRESENT
     assert release.count(DETAIL) == 2
+
+
+def test_a_fresh_copy_written_while_a_cut_one_is_read_stays_present(settings, router, release, monkeypatch):
+    """A reader that finds the old copy cut short must not mark the fresh copy another writer stored meanwhile."""
+    with CommunitySource(settings) as src:
+        good = src.get_bytes(DETAIL)
+    fresh = good + b"\n"  # another checksum and size: a different copy of the same file
+    read = Store.read
+
+    def read_the_old_copy(self, relpath):
+        if self.status(relpath) == PRESENT and self.info(relpath).raw_bytes == len(good):
+            self.write(relpath, fresh)  # the other writer replaces the file ...
+            raise gzip.BadGzipFile("cut short")  # ... while this reader still has the old, cut-off one open
+        return read(self, relpath)
+
+    monkeypatch.setattr(Store, "read", read_the_old_copy)
+    with CommunitySource(settings.with_overrides(offline=True)) as off:
+        assert off.get_bytes(DETAIL) == fresh  # read again, not "damaged in the local mirror"
+        assert off.status(DETAIL) == PRESENT and off.store.summary()["damaged"] == 0
+    assert release.count(DETAIL) == 1
+
+
+def test_a_fresh_copy_written_while_an_unparseable_one_is_read_is_served(
+    settings, router, release, monkeypatch
+):
+    with CommunitySource(settings) as src:
+        src.store.write(DETAIL, b"{not json}")  # a stored copy that does not parse
+    read = Store.read
+
+    def read_then_replace(self, relpath):
+        data = read(self, relpath)
+        if data == b"{not json}":
+            self.write(relpath, release.files[DETAIL])  # a fresh copy arrives right after this read
+        return data
+
+    monkeypatch.setattr(Store, "read", read_then_replace)
+    with CommunitySource(settings.with_overrides(offline=True)) as off:
+        assert off.get_json(DETAIL)["id"] == fr.BIG
+        assert off.status(DETAIL) == PRESENT and off.store.summary()["damaged"] == 0
+    assert release.count(DETAIL) == 0
 
 
 def test_invalid_json_is_fetched_once_more_then_reported(source, release):

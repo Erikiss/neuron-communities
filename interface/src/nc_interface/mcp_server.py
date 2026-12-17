@@ -40,7 +40,7 @@ from .config import Settings
 from .models import CommunityDetail, CommunitySummary
 from .render import SECTIONS, community_markdown
 from .search import SearchQuery
-from .service import Communities, MirrorRequest
+from .service import NO_DETAIL_FILE, Communities, MirrorRequest, MirrorTooLarge
 from .upstream import CommunitiesError, DamagedFile, UpstreamBusy, UpstreamError
 
 #: Closes every answer that carries release text (the hive and Omega surfaces say the same).
@@ -593,6 +593,9 @@ def build_server(nc: Communities) -> MCPServer:
                 general = reason.replace(f"communities/{cid}.json", "communities/<id>.json")
                 reasons.setdefault(general, []).append(cid)
             for general, cids in reasons.items():
+                if general == NO_DETAIL_FILE:  # for good: upstream publishes none for these
+                    notes.append(f"No detail file in the release: {_ids(cids, _MAX_IDS)}")
+                    continue
                 reason = unavailable[cids[0]] if len(cids) == 1 else general
                 notes.append(f"Not readable now: {_ids(cids, _MAX_IDS)} ({_cut(reason, 200)})")
             return _documents(found, notes, budget, chosen, keep)
@@ -662,6 +665,9 @@ def build_server(nc: Communities) -> MCPServer:
     async def compare_communities(ids: list[str], max_chars: int = _DEFAULT_MAX_CHARS) -> dict[str, Any]:
         """Compare 2-12 communities: shared neurons (pairwise and common to all) and the layers each covers.
 
+        Communities of the release whose detail file cannot be read are listed in 'unavailable' with the
+        reason (e.g. no detail file in the release); with fewer than two readable ones nothing is compared
+        and 'note' says so. Ids that name no community are in 'missing'.
         max_chars: length budget of the answer (at least 1,000); what does not fit is left out (pairs first)
         and a note says so.
         """
@@ -677,6 +683,10 @@ def build_server(nc: Communities) -> MCPServer:
             }
             if rep.missing:
                 out["missing"] = rep.missing
+            if rep.unavailable:
+                out["unavailable"] = dict(rep.unavailable)
+            if rep.note:
+                out["note"] = rep.note
             if len(rep.shared_by_all) > 200:
                 out["notes"] = [f"showing 200 of the {len(rep.shared_by_all)} neurons shared by all"]
             keys = [
@@ -684,6 +694,7 @@ def build_server(nc: Communities) -> MCPServer:
                 ("shared_by_all", "neurons shared by all"),
                 ("layers", "layer lists"),
                 ("communities", "communities"),
+                ("unavailable", "communities that were not compared"),
             ]
             return _answer(out, budget, keys)
 
@@ -730,17 +741,15 @@ def build_server(nc: Communities) -> MCPServer:
         return await run(nc.glossary, lang)
 
     limit = settings.max_mirror_communities
-    refusal = (
-        "a full mirror of the release is the operator's decision (command line, or a higher limit) and needs "
-        "Goodfire's consent"
-    )
+    if not settings.allow_mirror:
+        no_jobs = "; it runs no mirror jobs (NC_ALLOW_MIRROR=0)"
+    elif settings.offline:
+        no_jobs = "; it is offline (NC_OFFLINE=1) and runs no mirror jobs"
+    else:
+        no_jobs = ""
 
     @tool(
-        more=(
-            f"\nThis server: at most {limit:,} {'community' if limit == 1 else 'communities'} per job"
-            + ("" if settings.allow_mirror else "; it runs no mirror jobs (NC_ALLOW_MIRROR=0)")
-            + "."
-        )
+        more=f"\nThis server: at most {limit:,} {'community' if limit == 1 else 'communities'} per job{no_jobs}."
     )
     async def mirror_communities(
         ids: list[str] | None = None,
@@ -760,18 +769,23 @@ def build_server(nc: Communities) -> MCPServer:
 
         def work() -> dict[str, Any]:
             request = MirrorRequest(ids=ids, query=query, all=bool(all), top=top)
-            plan = nc.plan_mirror(request)
+            refusal = None
+            try:  # the refusals of the REST API's plan and job, in the same words
+                plan = nc.mirror_job_plan(request)
+            except (PermissionError, MirrorTooLarge) as exc:  # switched off, offline, too large
+                refusal = str(exc)
+                plan = nc.plan_mirror(request)
             out: dict[str, Any] = {"estimate": plan.estimate(), "sample": plan.communities[:15]}
-            if download:
+            if refusal is not None:
+                if download:
+                    out["download"] = f"refused: {refusal}"
+                else:
+                    out["note"] = f"a download would be refused: {refusal}"
+            elif download:
                 try:
                     out["download"] = nc.mirror_in_background(request, label="mcp").as_dict()
-                except (PermissionError, ValueError) as exc:  # switched off, offline, too large, queue full
+                except (PermissionError, ValueError) as exc:  # too many jobs waiting (or refused meanwhile)
                     out["download"] = f"refused: {exc}"
-            elif plan.size > limit:
-                out["note"] = (
-                    f"a download of these {plan.size:,} communities would be refused: this server mirrors at most "
-                    f"{limit:,} per job (NC_MAX_MIRROR_COMMUNITIES); {refusal}"
-                )
             return out
 
         return await run(work)

@@ -22,6 +22,11 @@ from typing import Any
 from .catalog import Catalog
 from .upstream import ABSENT, INDEX_FILES, PRESENT, CommunitySource, FetchResult, community_path
 
+
+class QueueFull(ValueError):
+    """Too many mirror jobs are waiting already; the same request may succeed later."""
+
+
 #: Typical size of one detail file (bytes on the wire, bytes uncompressed), measured on the
 #: 2026-11-12 release.  Only used for estimates before anything has been mirrored.
 TYPICAL_DETAIL_BYTES: tuple[int, int] = (14_000, 38_000)
@@ -268,7 +273,7 @@ class MirrorJobs:
                 if plan.missing and set(other.plan.missing) >= set(plan.missing):
                     return other
             if sum(1 for j in waiting if j.state == "queued") >= self.max_queued:
-                raise ValueError(
+                raise QueueFull(
                     f"{self.max_queued} downloads are already waiting; try again when they are done"
                 )
             self._jobs[job.id] = job

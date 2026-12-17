@@ -1,6 +1,6 @@
 """Normalised data model of the published neuron communities.
 
-Goodfire publishes two kinds of files per release (see ``docs/data-format.md``):
+Goodfire publishes two kinds of files per release (their fields: the docstrings of the classes below):
 
 * ``index.json`` - one summary per community (name, class, size, span, medians, one example),
 * ``communities/<id>.json`` - the full record in a compact encoding (``format: "compact-v2"``):

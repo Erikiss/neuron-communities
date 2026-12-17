@@ -117,9 +117,10 @@ def test_without_the_web_directory_the_start_page_points_to_the_api(nc, monkeypa
     with serve(nc) as bare:
         assert bare.get("/").json() == {
             "name": "Neuron Communities Interface",
-            "docs": "/docs",
+            "openapi": "/openapi.json",
             "api": "/api/v1/info",
         }
+        assert bare.get("/docs").status_code == 404  # its page lives in the web directory
         assert bare.get("/static/app.js").status_code == 404
 
 
@@ -557,8 +558,14 @@ def test_a_mirror_job_from_start_to_end(client, release):
     assert done["report"]["fetched"] == 2 and done["progress"] == 1.0
     assert [j["id"] for j in client.get("/api/v1/mirror/jobs").json()["jobs"]] == [job["id"]]
     assert client.get("/api/v1/mirror").json()["mirrored"] == 2
-    assert error_of(client.delete(url)) == (404, "not_found", "no such running job")
+    # a job that has ended cannot be cancelled: 409 that says how it ended; 404 only for unknown ids
+    assert error_of(client.delete(url)) == (
+        409,
+        "conflict",
+        f"mirror job {job['id']} has already ended (done); there is nothing to cancel",
+    )
     assert error_of(client.get("/api/v1/mirror/jobs/nope")) == (404, "not_found", "no such job")
+    assert error_of(client.delete("/api/v1/mirror/jobs/nope")) == (404, "not_found", "no such job")
 
 
 def test_a_mirror_job_can_be_cancelled(client, release):
@@ -926,3 +933,187 @@ def test_an_app_that_owns_its_service_closes_it(settings, router):
         assert own.get("/api/v1/info").json()["communities"] == 14
     join_warm_threads()
     assert app.state.service.source._store is None  # closed on shutdown
+
+
+# --------------------------------------------------------------------------- second review round
+
+
+def test_the_mirror_policy_is_part_of_info_and_status(app_client):
+    with app_client() as on:
+        for body in (on.get("/api/v1/info").json()["mirror"], on.get("/api/v1/mirror").json()):
+            assert (body["max_per_job"], body["allowed"]) == (200, True)
+    with app_client(allow_mirror=False, max_mirror_communities=3) as off:
+        for body in (off.get("/api/v1/info").json()["mirror"], off.get("/api/v1/mirror").json()):
+            assert (body["max_per_job"], body["allowed"]) == (3, False)
+    with app_client(allow_mirror=True, offline=True) as offline:
+        assert offline.get("/api/v1/mirror").json()["allowed"] is False
+
+
+#: src/href values in an HTML page.
+_LINKS = __import__("re").compile(r"""\b(?:src|href)\s*=\s*["']([^"']*)["']""", __import__("re").I)
+
+
+def test_the_api_docs_page_is_served_from_this_server_only(client):
+    page = client.get("/docs")
+    assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
+    assert page.headers["cache-control"] == "no-cache"
+    assert client.head("/docs").status_code == 200
+    links = _LINKS.findall(page.text)
+    assert {"static/docs.css", "static/js/docs.js", "openapi.json", "./"} <= set(links)
+    for link in links:  # relative (works behind a path prefix) and on this server: no CDN, no other site
+        assert not link.lower().startswith(("http:", "https:", "//", "/")), link
+        if not link.startswith(("data:", "#")):
+            assert client.get(link if link != "./" else "/").status_code == 200, link
+    script = client.get("/static/js/docs.js")
+    assert script.status_code == 200 and script.headers["cache-control"] == "no-cache"
+    assert "new URL('openapi.json', document.baseURI)" in script.text  # the description, fetched relatively
+    for text in (page.text, script.text, client.get("/static/docs.css").text):
+        assert "swagger" not in text.lower() and "cdn." not in text.lower()
+    assert "innerHTML" not in script.text  # texts are set as text, never as HTML
+    # FastAPI's own pages (scripts from a CDN, an absolute /openapi.json) are gone
+    assert client.get("/redoc").status_code == 404
+    assert client.get("/docs/oauth2-redirect").status_code == 404
+    slash = client.get("/docs/", follow_redirects=False)
+    assert slash.status_code == 307 and slash.headers["location"] == "../docs"  # relative: prefixes survive
+    assert client.get("/docs/").url.path == "/docs"
+    assert client.get("/openapi.json").json()["info"]["title"] == "Neuron Communities Interface"
+
+
+def test_the_gate_treats_the_docs_page_like_the_start_page(app_client):
+    with app_client(api_keys=("k1",)) as keyed:
+        assert keyed.get("/docs").status_code == 200  # a page without community data needs no key ...
+        assert keyed.get("/openapi.json").status_code == 200
+        assert error_of(keyed.get("/api/v1/info"))[:2] == (401, "unauthorized")  # ... the API does
+        assert keyed.get("/api/v1/info", headers={"X-API-Key": "k1"}).status_code == 200
+        fetch = {**CROSS_SITE_FETCH, "origin": "https://evil.example"}
+        for path in ("/", "/docs"):
+            assert error_of(keyed.get(path, headers=fetch))[:2] == (403, "cross_site"), path
+            assert keyed.get(path, headers=CROSS_SITE_LINK).status_code == 200, path
+            assert error_of(keyed.get(path, headers={"host": "evil.example"}))[:2] == (421, "misdirected"), (
+                path
+            )
+
+
+def test_the_links_of_both_print_pages_lead_somewhere(client):
+    from urllib.parse import urljoin, urlsplit
+
+    for url in (f"/c/{fr.BIG}", f"/api/v1/communities/{fr.BIG}?format=html"):
+        page = client.get(url)
+        assert page.status_code == 200, url
+        internal = [link for link in _LINKS.findall(page.text) if not link.startswith(("http:", "https:"))]
+        targets = {
+            urlsplit(urljoin("http://localhost" + url, link.replace("&amp;", "&"))) for link in internal
+        }
+        paths = {t.path for t in targets}
+        # the start page, the Markdown and JSON forms, and the other members of the family
+        assert {"/", f"/api/v1/communities/{fr.BIG}"} <= paths, (url, internal)
+        assert any(t.query == "format=md" for t in targets), (url, internal)
+        assert any(fr.INNER in t.path for t in targets), (url, internal)
+        for target in targets:
+            followed = client.get(target.path + (f"?{target.query}" if target.query else ""))
+            assert followed.status_code == 200, (url, target)
+
+
+def test_the_guide_mentions_mcp_only_where_it_is_served():
+    from nc_interface.glossary import llms_txt
+
+    with_mcp = llms_txt("http://x/")
+    without = llms_txt("http://x", mcp=False)
+    assert "http://x/mcp" in with_mcp and "max_chars" in with_mcp
+    assert "mcp" not in without.lower() and "max_chars" not in without
+    assert "\n\n\n" not in without and without.endswith("caches them locally.\n")
+    assert without.count("\n") == with_mcp.count("\n") - 2  # just the two lines about MCP are left out
+    assert not hasattr(api_module, "_without_mcp")
+
+
+def test_the_mirror_plan_is_refused_like_the_job(app_client):
+    for changes in ({"allow_mirror": False}, {"allow_mirror": True, "offline": True}):
+        with app_client(**changes) as refusing:
+            plan = error_of(refusing.post("/api/v1/mirror/plan", json={"ids": [fr.BIG]}))
+            job = error_of(refusing.post("/api/v1/mirror", json={"ids": [fr.BIG]}))
+            assert plan == job and plan[:2] == (403, "forbidden"), changes
+    with app_client(allow_mirror=True, offline=False, max_mirror_communities=2) as small:
+        plan = error_of(small.post("/api/v1/mirror/plan", json={"all": True}))
+        job = error_of(small.post("/api/v1/mirror", json={"all": True}))
+        assert plan == job and plan[0] == 403 and "at most 2 per job" in plan[2]
+
+
+def test_cancelling_a_job_that_has_ended_is_a_conflict(client, release):
+    gate = release.hold(BIG_FILE)
+    job = client.post("/api/v1/mirror", json={"ids": [fr.BIG]}).json()
+    wait_for(lambda: release.count(BIG_FILE) == 1, what="the download to start")
+    url = f"/api/v1/mirror/jobs/{job['id']}"
+    assert client.delete(url).json() == {"cancelled": job["id"]}
+    gate.set()
+    wait_for(lambda: client.get(url).json()["state"] == "cancelled", what="cancel")
+    assert error_of(client.delete(url)) == (
+        409,
+        "conflict",
+        f"mirror job {job['id']} has already ended (cancelled); there is nothing to cancel",
+    )
+    responses = client.get("/openapi.json").json()["paths"]["/api/v1/mirror/jobs/{job_id}"]["delete"][
+        "responses"
+    ]
+    assert {"404", "409"} <= set(responses)
+    assert "conflict" in responses["409"]["description"]
+    # The data routes' 409 stays the one about the mirror.
+    data = client.get("/openapi.json").json()["paths"]["/api/v1/communities/{ref}"]["get"]["responses"]
+    assert "not_mirrored" in data["409"]["description"] and "conflict" not in data["409"]["description"]
+
+
+def test_batch_search_errors_are_one_readable_line(client):
+    long = "x" * 1001
+    cases = {
+        json.dumps({"queries": [{"q": long}]}): "queries.0.q: String should have at most 1000 characters",
+        json.dumps({"queries": ["plural", long]}): "queries.1.q: String should have at most 1000 characters",
+        json.dumps({"queries": [{"q": "a", "qq": 1}]}): "queries.0.qq: unknown field",
+        json.dumps({"queries": [5]}): "queries.0: Input should be a valid dictionary",
+        json.dumps({"queries": "plural"}): "queries: Input should be a valid list",
+        json.dumps({"queries": [{"q": "a", "layer_from": 9, "layer_to": 2}]}): "queries.0: ",
+    }
+    for body, expected in cases.items():
+        status, error, detail = error_of(
+            client.post("/api/v1/search/batch", content=body, headers={"content-type": "application/json"})
+        )
+        assert (status, error) == (400, "bad_request") and detail.startswith(expected), (body[:60], detail)
+        assert "pydantic" not in detail and "function-after" not in detail and "\n" not in detail
+    ok = client.post("/api/v1/search/batch", json={"queries": ["plural", {"q": "class:topic"}]}).json()
+    assert [r["total"] for r in ok["results"]] == [2, 2]
+    one = error_of(client.post("/api/v1/search", json={"q": long}))
+    assert one == (400, "bad_request", "q: String should have at most 1000 characters")
+    items = client.get("/openapi.json").json()["components"]["schemas"]["BatchSearchRequest"]["properties"]
+    assert {"type": "string", "maxLength": 1000} in items["queries"]["items"]["anyOf"]
+
+
+def test_classes_can_be_left_out_by_parameter(client):
+    every = client.get("/api/v1/search").json()
+    left = client.get("/api/v1/search", params={"exclude_class": "grammar,Topic"}).json()
+    assert "grammar" not in left["facets"]["classes"] and "topic" not in left["facets"]["classes"]
+    assert (
+        left["total"]
+        == every["total"] - every["facets"]["classes"]["grammar"] - every["facets"]["classes"]["topic"]
+    )
+    exported = client.get("/api/v1/export", params={"exclude_class": "grammar", "format": "csv"})
+    assert exported.status_code == 200 and "grammar" not in exported.text.split("\n", 1)[1]
+    assert error_of(client.get("/api/v1/search", params={"exclude_class": "purple"}))[:2] == (
+        400,
+        "bad_request",
+    )
+
+
+def test_a_community_without_detail_file_is_not_found_on_every_surface(offline):
+    # the store knows that the release has no detail file for 9001: offline it says so, not "not mirrored"
+    gone = f"the release has no detail file for community {fr.PERCENT}"
+    with serve(offline) as off:
+        for path in (
+            f"/api/v1/communities/{fr.PERCENT}",
+            f"/api/v1/communities/{fr.PERCENT}/raw",
+            f"/api/v1/communities/{fr.PERCENT}?format=md",
+            f"/api/v1/communities/{fr.PERCENT}/overlap",
+            f"/c/{fr.PERCENT}",
+        ):
+            assert error_of(off.get(path)) == (404, "not_found", gone), path
+        batch = off.post("/api/v1/communities/batch", json={"ids": [fr.BIG, fr.PERCENT]}).json()
+        assert batch["unavailable"] == {fr.PERCENT: "no detail file in the release"}
+        compared = off.get("/api/v1/compare", params={"ids": f"{fr.BIG},{fr.INNER},{fr.PERCENT}"}).json()
+        assert compared["unavailable"] == {fr.PERCENT: "no detail file in the release"}

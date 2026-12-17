@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <!-- This page loads nothing from other sites: its files and every request it makes stay on this server. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="description" content="Every operation of the Neuron Communities Interface API, with a form to try the GET requests.">
+  <title>API reference · Neuron Communities · unofficial interface</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231c5cab'/%3E%3Ccircle cx='10' cy='11' r='3.2' fill='%23fff'/%3E%3Ccircle cx='22' cy='9' r='3.2' fill='%23fff'/%3E%3Ccircle cx='16' cy='22' r='3.2' fill='%23fff'/%3E%3Cpath d='M10 11 22 9 16 22Z' fill='none' stroke='%23fff' stroke-width='1.6'/%3E%3C/svg%3E">
+  <!-- Relative addresses: the page also works behind a path prefix (a reverse proxy, a notebook's port proxy). -->
+  <link rel="stylesheet" href="static/docs.css">
+  <script type="module" src="static/js/docs.js"></script>
+</head>
+<body>
+  <a class="skip" href="#operations">Skip to the operations</a>
+  <header class="top">
+    <div class="top-inner">
+      <h1>API reference</h1>
+      <p class="top-links">
+        <a href="./">Search page</a> ·
+        <a href="openapi.json">openapi.json</a> ·
+        <a href="llms.txt">llms.txt</a>
+      </p>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="intro" id="intro" aria-label="About this API">
+      <noscript>
+        <p class="notice">This page needs JavaScript to list the operations. The machine-readable description of
+        the API is at <a href="openapi.json">openapi.json</a>; a plain-text guide at <a href="llms.txt">llms.txt</a>.</p>
+      </noscript>
+    </section>
+
+    <section class="key" id="key" aria-labelledby="key-title" hidden>
+      <h2 id="key-title">API key</h2>
+      <p class="muted">Only needed when this server sets NC_API_KEYS. The key is sent as the header
+        <code>X-API-Key</code> with the requests this page tries, and kept in this browser (the search page uses the same one).</p>
+      <form class="key-form" id="key-form" autocomplete="off">
+        <label for="key-input">Key</label>
+        <input id="key-input" name="key" type="password" spellcheck="false" autocomplete="off">
+        <button type="submit">Keep</button>
+        <button type="button" id="key-forget">Forget</button>
+        <span class="key-state muted" id="key-state" role="status"></span>
+      </form>
+    </section>
+
+    <nav class="toc" id="toc" aria-label="Operations by topic" hidden></nav>
+
+    <div class="operations" id="operations" tabindex="-1">
+      <p class="muted" id="loading" role="status">Loading the description of the API (openapi.json) …</p>
+    </div>
+  </main>
+</body>
+</html>

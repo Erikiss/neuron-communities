@@ -388,6 +388,14 @@ const S = {
   'note.neurons': ['Neuron-Abfrage', 'neuron look-up'],
   'note.neuronFilters': ['Neuron-Filter', 'neuron filters'],
   'note.prompts': ['Prompt-Suche', 'prompt search'],
+  'note.seed': ['Zufällige Reihenfolge mit dem Startwert {seed}; seed:{seed} in der Suche wiederholt sie.', 'Random order, seed {seed}; add seed:{seed} to repeat it.'],
+
+  // ---------------------------------------------------------------- in a frame, or a window another site opened
+  'gate.community': ['Community', 'Community'],
+  'gate.title': ['Über eine andere Seite geöffnet', 'Opened through another page'],
+  'gate.text': ['Eine andere Seite zeigt diese in einem Rahmen oder hat ihr Fenster geöffnet und kann ihre Adresse setzen. Communities und Neuronen aus der Adresse öffnen sich deshalb erst auf Klick: Die andere Seite soll diesen Server keine Daten laden lassen.', 'Another page shows this one in a frame or opened its window, and can set its address. Communities and neurons named in the address therefore open only when you click: the other page must not make this server load data.'],
+  'gate.openCommunity': ['Community {id} öffnen', 'Open community {id}'],
+  'gate.openNeuron': ['Neuron {ref} öffnen', 'Open neuron {ref}'],
 
   // ---------------------------------------------------------------- mirror
   'mirror.loading': ['Spiegel-Status wird geladen …', 'Loading the mirror status…'],
@@ -404,6 +412,7 @@ const S = {
   'mirror.notAllowed': ['Spiegeln ist auf diesem Server abgeschaltet (NC_ALLOW_MIRROR=0).', 'Mirroring is switched off on this server (NC_ALLOW_MIRROR=0).'],
   'mirror.confirm': ['Alle fehlenden Detaildateien jetzt herunterladen?', 'Download all missing detail files now?'],
   'mirror.confirmPlan': [['{n} Detaildatei (etwa {size}) jetzt herunterladen?', '{n} Detaildateien (etwa {size}) jetzt herunterladen?'], ['Download {n} detail file (about {size}) now?', 'Download {n} detail files (about {size}) now?']],
+  'mirror.download': ['Herunterladen', 'Download'],
   'mirror.started': ['Spiegeln gestartet.', 'Mirroring started.'],
   'mirror.queued': ['In der Warteschlange …', 'Queued…'],
   'mirror.running': ['Spiegeln: {done} von {total} Dateien', 'Mirroring: {done} of {total} files'],
@@ -461,6 +470,7 @@ export function className(id, fallback) {
 }
 
 const NOTE_RE = /^(.+?) cover(?:s)? only the ([\d,.]+) of ([\d,.]+) communities whose detail files are mirrored/i;
+const SEED_RE = /^random order, seed (\d{1,15}); add seed:\1 to repeat it\.?$/i;
 const NOTE_WHAT = {
   'prompt search': 'note.prompts', 'neuron look-ups': 'note.neurons', 'neuron look-up': 'note.neurons',
   'neuron filters': 'note.neuronFilters', 'neuron filter': 'note.neuronFilters', overlaps: 'note.overlaps',
@@ -471,6 +481,8 @@ const NOTE_WHAT = {
  * server's own words otherwise (never a sentence half in German, half in English).
  */
 export function serverNote(text) {
+  const seed = SEED_RE.exec(String(text || ''));
+  if (seed) return t('note.seed', { seed: seed[1] }); // a string: a seed is not written as 650,704
   const m = NOTE_RE.exec(String(text || ''));
   const what = m && NOTE_WHAT[m[1].trim().toLowerCase()];
   if (!what) return String(text || '');

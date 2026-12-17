@@ -167,6 +167,57 @@ export function neuronHash(ref) {
   return `#n/${String(ref).replace(/[^\w:./-]/g, (ch) => encodeURIComponent(ch))}`;
 }
 
+// --------------------------------------------------------------------------- the page's own navigations
+//
+// A page that shows this one in a frame (or opened its window) may change the hash as often as it
+// likes.  To tell those changes from the page's own, the page notes where it is about to go (a click
+// on one of its links, its own code) and the router asks whether the hash it got is that one (see
+// app.js).
+
+let intended = null;
+
+/** The fragment of `hash` ('#c/1', 'c/1', '#' or '') as location.hash will show it after going there. */
+function fragmentOf(hash) {
+  const s = String(hash ?? '');
+  try {
+    return new URL(s.startsWith('#') ? s : `#${s}`, location.href).hash;
+  } catch {
+    return null;
+  }
+}
+
+/** Note that the page itself goes to `hash` now. */
+export function intend(hash) {
+  intended = fragmentOf(hash);
+}
+
+/** A click on the link to `href` (resolved): note it when it stays in this page and only changes the hash. */
+export function intendLink(href) {
+  let url;
+  try {
+    url = new URL(href, location.href);
+  } catch {
+    return;
+  }
+  const here = new URL(location.href);
+  if (url.origin === here.origin && url.pathname === here.pathname && url.search === here.search && href.includes('#')) {
+    intended = url.hash;
+  }
+}
+
+/** Go to `hash` as the page's own navigation. */
+export function navigate(hash) {
+  intend(hash);
+  location.hash = hash;
+}
+
+/** Whether the current hash is where the page itself went (asks once: the note is used up). */
+export function takeIntent() {
+  const want = intended;
+  intended = null;
+  return want != null && want === location.hash;
+}
+
 function decode(s) {
   try {
     return decodeURIComponent(s);

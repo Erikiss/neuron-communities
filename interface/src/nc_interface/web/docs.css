@@ -1,0 +1,250 @@
+/* API reference page (/docs).  One stylesheet of its own, no external fonts or images.
+   Light by default, dark when the system asks for it. */
+
+:root {
+  color-scheme: light dark;
+  --bg: #f7f6f3;
+  --surface: #ffffff;
+  --surface-2: #f2f1ed;
+  --ink: #171716;
+  --ink-2: #4a4945;
+  --ink-3: #6b6a65;
+  --line: #e2e0d9;
+  --line-2: #cbc8be;
+  --accent: #1c5cab;
+  --accent-soft: #e8eff9;
+  --focus: #2a78d6;
+  --ok: #1e7a46;
+  --warn: #8a5a00;
+  --err: #b42318;
+  --get: #1c5cab;
+  --post: #1e7a46;
+  --delete: #b42318;
+  --other: #6b6a65;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161615;
+    --surface: #1f1f1d;
+    --surface-2: #262624;
+    --ink: #ecebe6;
+    --ink-2: #c4c2ba;
+    --ink-3: #9a988f;
+    --line: #34332f;
+    --line-2: #4a4944;
+    --accent: #8db8ee;
+    --accent-soft: #22303f;
+    --focus: #8db8ee;
+    --ok: #6fcf97;
+    --warn: #e6b450;
+    --err: #f28b82;
+    --get: #8db8ee;
+    --post: #6fcf97;
+    --delete: #f28b82;
+    --other: #9a988f;
+  }
+}
+
+* { box-sizing: border-box; }
+
+html { background: var(--bg); color: var(--ink); }
+
+body {
+  margin: 0;
+  font: 15px/1.5 var(--sans);
+}
+
+a { color: var(--accent); }
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+code, pre, .path, .mono { font-family: var(--mono); font-size: 0.92em; }
+
+.skip {
+  position: absolute;
+  left: -999px;
+  top: 0.5rem;
+  background: var(--surface);
+  padding: 0.4rem 0.7rem;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  z-index: 10;
+}
+.skip:focus { left: 0.5rem; }
+
+.muted { color: var(--ink-3); }
+.small { font-size: 0.88em; }
+.notice { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 0.8rem 1rem; }
+.error-text { color: var(--err); }
+
+/* ------------------------------------------------------------------ header */
+
+.top { background: var(--surface); border-bottom: 1px solid var(--line); }
+.top-inner {
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 0.9rem 1.2rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.4rem 1.2rem;
+}
+.top h1 { font-size: 1.35rem; margin: 0; }
+.top-links { margin: 0; color: var(--ink-3); }
+
+main { max-width: 1100px; margin: 0 auto; padding: 1rem 1.2rem 3rem; }
+
+.intro h2 { font-size: 1.1rem; margin: 0.4rem 0 0.2rem; }
+.intro .description { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink-2); margin: 0.3rem 0 0.8rem; }
+
+/* ------------------------------------------------------------------ key */
+
+.key {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.6rem 1rem 0.8rem;
+  margin: 0.8rem 0 1rem;
+}
+.key h2 { font-size: 1rem; margin: 0.2rem 0; }
+.key p { margin: 0.2rem 0 0.5rem; }
+.key-form { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.key-form input { min-width: min(16rem, 100%); }
+
+input, select, button {
+  font: inherit;
+  color: inherit;
+  background: var(--surface);
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  padding: 0.25rem 0.5rem;
+}
+button { cursor: pointer; background: var(--surface-2); }
+button:hover { border-color: var(--accent); }
+button[disabled] { opacity: 0.6; cursor: progress; }
+
+/* ------------------------------------------------------------------ table of contents */
+
+.toc {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.5rem 1rem;
+  margin-bottom: 1.2rem;
+}
+.toc h2 { font-size: 1rem; margin: 0.3rem 0; }
+.toc ul { list-style: none; margin: 0 0 0.4rem; padding: 0; columns: 2 26rem; column-gap: 2rem; }
+.toc li { break-inside: avoid; margin: 0.1rem 0; }
+.toc .tag-name { font-weight: 600; margin-top: 0.4rem; display: block; }
+.toc a { text-decoration: none; overflow-wrap: anywhere; }
+.toc a:hover { text-decoration: underline; }
+
+/* ------------------------------------------------------------------ operations */
+
+.tag-section > h2 { font-size: 1.15rem; margin: 1.6rem 0 0.2rem; text-transform: capitalize; }
+.tag-section > .tag-description { margin: 0 0 0.6rem; color: var(--ink-3); overflow-wrap: anywhere; }
+
+.op {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--other);
+  border-radius: 8px;
+  margin: 0.6rem 0;
+  padding: 0.6rem 1rem 0.7rem;
+}
+.op.get { border-left-color: var(--get); }
+.op.post { border-left-color: var(--post); }
+.op.delete { border-left-color: var(--delete); }
+
+.op h3 { font-size: 1rem; margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem 0.6rem; }
+.method {
+  display: inline-block;
+  min-width: 4.2rem;
+  text-align: center;
+  font: 700 0.8rem/1.6 var(--mono);
+  letter-spacing: 0.04em;
+  border-radius: 4px;
+  padding: 0 0.4rem;
+  color: var(--surface);
+  background: var(--other);
+}
+.get .method { background: var(--get); }
+.post .method { background: var(--post); }
+.delete .method { background: var(--delete); }
+.path { font-weight: 600; word-break: break-all; }
+.op .summary { font-weight: 400; color: var(--ink-2); }
+.op .description { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0.4rem 0; color: var(--ink-2); }
+
+.op h4 { font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-3); margin: 0.8rem 0 0.2rem; }
+
+.fields-scroll { overflow-x: auto; }
+.fields { width: 100%; border-collapse: collapse; font-size: 0.92em; }
+.fields th, .fields td { text-align: left; vertical-align: top; padding: 0.25rem 0.5rem 0.25rem 0; border-top: 1px solid var(--line); }
+.fields th { font-weight: 600; color: var(--ink-3); border-top: none; }
+.fields td:first-child { white-space: nowrap; }
+.fields .name { font-family: var(--mono); font-weight: 600; }
+.fields .required { color: var(--warn); font-size: 0.85em; margin-left: 0.3rem; }
+.fields .where { color: var(--ink-3); font-size: 0.85em; margin-left: 0.3rem; }
+.fields .type { font-family: var(--mono); color: var(--ink-2); }
+.fields .limits { color: var(--ink-3); }
+.fields .text { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+details.model { margin: 0.3rem 0 0.2rem; }
+details.model > summary { cursor: pointer; color: var(--ink-2); }
+
+.responses { list-style: none; margin: 0; padding: 0; }
+.responses li { margin: 0.1rem 0; }
+.code { font-family: var(--mono); font-weight: 700; margin-right: 0.4rem; }
+.code.ok { color: var(--ok); }
+.code.bad { color: var(--err); }
+
+/* ------------------------------------------------------------------ trying */
+
+.try { margin-top: 0.8rem; border-top: 1px dashed var(--line-2); padding-top: 0.6rem; }
+.try-grid {
+  display: grid;
+  grid-template-columns: minmax(8rem, max-content) minmax(12rem, 1fr);
+  gap: 0.35rem 0.8rem;
+  align-items: center;
+  max-width: 48rem;
+}
+.try-grid label { font-family: var(--mono); font-size: 0.9em; }
+.try-grid input, .try-grid select { width: 100%; }
+.try-actions { margin-top: 0.5rem; display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
+.request-line { font-family: var(--mono); font-size: 0.88em; color: var(--ink-2); word-break: break-all; margin: 0.4rem 0 0.2rem; }
+.answer-head { margin: 0.4rem 0 0.2rem; font-size: 0.92em; }
+pre.answer {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0.6rem 0.8rem;
+  margin: 0;
+  max-height: 28rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.post-note { margin: 0.6rem 0 0; }
+
+@media (max-width: 640px) {
+  .try-grid { grid-template-columns: 1fr; }
+  /* In a narrow window a table of fields becomes a list: one block per field, its parts labelled. */
+  .fields thead { display: none; }
+  .fields, .fields tbody, .fields tr, .fields td { display: block; }
+  .fields tr { border-top: 1px solid var(--line); padding: 0.3rem 0; }
+  .fields td { border-top: none; padding: 0.05rem 0; }
+  .fields td:first-child { white-space: normal; }
+  .fields td:empty { display: none; }
+  .fields td.type::before { content: "Type: "; }
+  .fields td.default::before { content: "Default: "; }
+  .fields td.limits::before { content: "Limits: "; }
+  .fields td.type::before, .fields td.default::before, .fields td.limits::before {
+    font-family: var(--sans);
+    color: var(--ink-3);
+  }
+}

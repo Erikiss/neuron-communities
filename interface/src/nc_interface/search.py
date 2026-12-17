@@ -36,13 +36,14 @@ filter (``frobnicate:1``) and a reversed range (``layer:14..10``) are errors, no
 ranges ``>`` and ``<`` are strict, ``>=`` and ``<=`` include the bound.
 
 Limits keep every search cheap: a query has at most 1,000 characters and 64 different terms, a filter
-value at most 200 characters, and the regular expressions of one search may match for
-``Settings.regex_seconds`` (``NC_REGEX_SECONDS``, 2 s) in total.
+value at most 200 characters, and the regular expressions of one search (of a whole batch of
+searches) may match for ``Settings.regex_seconds`` (``NC_REGEX_SECONDS``, 2 s) in total.
 """
 
 from __future__ import annotations
 
 import bisect
+import copy
 import math
 import random as _random
 import re
@@ -300,11 +301,13 @@ class RegexBudget:
     """The matching time the regular expressions of one search may take, shared by all of its regex calls.
 
     Every call gets the time that is left as its timeout; a call that runs out raises ValueError.
+    ``per`` names what shares the budget in that message (a batch shares one between its searches).
     """
 
-    def __init__(self, seconds: float = DEFAULT_REGEX_SECONDS) -> None:
+    def __init__(self, seconds: float = DEFAULT_REGEX_SECONDS, *, per: str = "one search") -> None:
         self.seconds = float(seconds)
         self.spent = 0.0
+        self.per = per
 
     def search(self, rx: regex.Pattern[str], text: str) -> regex.Match[str] | None:
         left = self.seconds - self.spent
@@ -320,7 +323,7 @@ class RegexBudget:
 
     def _too_slow(self, rx: regex.Pattern[str]) -> ValueError:
         return ValueError(
-            f"regex: {rx.pattern!r} is too slow on this data (one search may match for {self.seconds:g} s "
+            f"regex: {rx.pattern!r} is too slow on this data ({self.per} may match for {self.seconds:g} s "
             "in total); simplify it, e.g. avoid nested repeats such as (a+)+ or (a|aa)+"
         )
 
@@ -828,6 +831,9 @@ class SearchIndex:
         self._prompt_blob: dict[str, str] = {}
         self._prompt_words: dict[str, str] = {}
         self._prompt_list: dict[str, list[str]] = {}
+        #: Words whose postings this index may change in place: all of them (None) in an index made from
+        #: scratch; in a copy made by :meth:`updated` only those it copied (it shares the others).
+        self._own: set[str] | None = None
         for d in docs:
             self._add(d)
         self._refresh()
@@ -863,26 +869,59 @@ class SearchIndex:
         self._folded[d.cid] = folded
         self._len[d.cid] = max(length, 1.0)
         for w, (wtf, mask) in found.items():
-            self._postings.setdefault(w, {})[d.cid] = (wtf, mask)
+            self._posting(w)[d.cid] = (wtf, mask)
         self._df.update(found.keys())
 
-    def update(self, d: Doc) -> None:
-        """Replace one community's texts (after its detail file arrived)."""
-        old = self._folded.get(d.cid)
+    def _posting(self, word: str) -> dict[str, tuple[float, int]]:
+        """The posting of ``word`` to change, copied first while it is shared with another index."""
+        posting = self._postings.get(word)
+        if posting is None or (self._own is not None and word not in self._own):
+            posting = self._postings[word] = dict(posting or {})
+            if self._own is not None:
+                self._own.add(word)
+        return posting
+
+    def _remove(self, cid: str) -> None:
+        """Take one community's texts out (part of :meth:`updated`)."""
+        old = self._folded.pop(cid, None)
         if old is not None:
             for w in {w for text in old.values() for w in _WORD.findall(text)}:
-                posting = self._postings.get(w)
-                if posting is not None:
-                    posting.pop(d.cid, None)
+                if w in self._postings:
+                    posting = self._posting(w)
+                    posting.pop(cid, None)
                     if not posting:
                         del self._postings[w]
                 self._df[w] -= 1
                 if self._df[w] <= 0:
                     del self._df[w]
+        self.docs.pop(cid, None)
+        self._len.pop(cid, None)
         for cache in (self._prompt_blob, self._prompt_words, self._prompt_list):
-            cache.pop(d.cid, None)
-        self._add(d)
-        self._refresh()
+            cache.pop(cid, None)
+
+    def updated(self, docs: Iterable[Doc]) -> SearchIndex:
+        """A copy in which ``docs`` replace the texts of their communities (after detail files arrived).
+
+        This index stays as it is, so searches that run on it meanwhile are not disturbed; the copy
+        shares the postings of every word the change leaves alone.  That costs time in proportion to
+        the vocabulary and the changed texts, not to every text of every community.
+        """
+        new = copy.copy(self)
+        new.docs = dict(self.docs)
+        new._len = dict(self._len)
+        new._df = Counter(self._df)
+        new._folded = dict(self._folded)
+        new._postings = dict(self._postings)
+        new._bits = dict(self._bits)
+        new._prompt_blob = dict(self._prompt_blob)
+        new._prompt_words = dict(self._prompt_words)
+        new._prompt_list = dict(self._prompt_list)
+        new._own = set()
+        for d in docs:
+            new._remove(d.cid)
+            new._add(d)
+        new._refresh()
+        return new
 
     # ------------------------------------------------------------------ term matching
 

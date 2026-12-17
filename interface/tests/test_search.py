@@ -670,3 +670,59 @@ def test_ordinary_patterns_still_compile(mirrored):
     assert ids(mirrored, "mo{2}n", match="regex") == [fr.IDIOM]
     with pytest.raises(ValueError, match="regex: "):
         search._regex(r"\p{L}")  # standard re syntax only, as before
+
+
+# --------------------------------------------------------------------------- an index brought up to date
+
+
+def _results(index: SearchIndex, query: str, ids: list[str], prompts: bool = False) -> list[tuple]:
+    parsed = parse_query(SearchQuery(q=query))
+    hits = index.run(parsed, [CommunitySummary(id=cid) for cid in ids], prompts=prompts)
+    return [(c.id, None if s is None else round(s, 9), sorted(f)) for c, s, f in hits]
+
+
+def test_an_updated_index_answers_like_a_new_one_and_leaves_the_old_one_alone():
+    first = [
+        Doc("1", {"name": "Plural nouns", "description": "agreement of verbs after plural nouns"}),
+        Doc("2", {"name": "Capital cities", "description": "recalls the capital of a country"}),
+        Doc("3", {"name": "Markdown tables"}, prompts=[("p1", "a | b | c")]),
+    ]
+    changed = [
+        Doc("3", {"name": "Markdown tables", "description": "the closing pipe of a table row, plural cells"}),
+        Doc("4", {"name": "Fresh community", "taxonomy": "grammar · capital letters"}),
+    ]
+    old = SearchIndex(first)
+    queries = [
+        "plural",
+        "capital",
+        "pipe",
+        "tab*",
+        "agreement OR closing",
+        "markdown -pipe",
+        '"capital cities"',
+    ]
+    before = {q: _results(old, q, ["1", "2", "3", "4"]) for q in queries}
+    updated = old.updated(changed)
+    fresh = SearchIndex([first[0], first[1], *changed])
+    for q in queries:
+        assert _results(updated, q, ["1", "2", "3", "4"]) == _results(fresh, q, ["1", "2", "3", "4"]), q
+        assert _results(old, q, ["1", "2", "3", "4"]) == before[q], q  # untouched: a running search is safe
+    assert "pipe" not in old._df and old._df["plural"] == 1 and updated._df["plural"] == 2
+    assert updated._postings["capital"] is not old._postings["capital"]  # changed words are copies ...
+    assert updated._postings["agreement"] is old._postings["agreement"]  # ... the others are shared
+    assert old.docs["3"].prompts and not updated.docs["3"].prompts
+    again = updated.updated([Doc("3", {"name": "Markdown tables"})])  # and back: shared postings stay intact
+    assert _results(again, "pipe", ["1", "2", "3", "4"]) == [] and _results(updated, "pipe", ["3"]) != []
+    assert _results(again, "plural", ["1", "2", "3", "4"]) == _results(
+        SearchIndex([*first[:2], Doc("3", {"name": "Markdown tables"}), changed[1]]),
+        "plural",
+        ["1", "2", "3", "4"],
+    )
+
+
+def test_a_shared_regex_budget_says_what_shares_it():
+    budget = RegexBudget(0, per="one batch of searches")
+    with pytest.raises(ValueError, match=r"one batch of searches may match for 0 s in total"):
+        budget.search(search._regex("a+"), "aaa")
+    with pytest.raises(ValueError, match=r"one search may match for 0 s in total"):
+        RegexBudget(0).search(search._regex("a+"), "aaa")

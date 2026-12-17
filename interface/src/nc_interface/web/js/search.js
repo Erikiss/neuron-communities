@@ -14,7 +14,7 @@ import { popover, notice, errorBox, segmented } from './ui.js';
 import { layerStrip } from './charts.js';
 import {
   SORTS, MAX_NEURONS, MIN_LAYERS, defaultState, stateFromParams, isExplorerHash, apiParams, hasFilters, stateKey,
-  searchHash, communityHash, neuronHash,
+  searchHash, communityHash, neuronHash, navigate,
 } from './state.js';
 
 const PAGE = 24;
@@ -77,6 +77,9 @@ export function createSearchView({ getInfo }) {
   let facets = { classes: {}, gammas: {} };
   let hitsShown = [];
   let notes = [];
+  // sort:random without a seed: the server draws one for the first page and names it in res.query.seed;
+  // later pages of the list on screen send it back, or each page would be another shuffle
+  let seed = null;
 
   const el = h('section', { class: 'view view-search', 'aria-labelledby': 'search-title' });
 
@@ -189,15 +192,17 @@ export function createSearchView({ getInfo }) {
 
   // ------------------------------------------------------------------ requests
 
-  async function run({ enter = false, more = false } = {}) {
+  async function run({ enter = false, more = false, sameOrder = false } = {}) {
     // "load more" belongs to the list on screen; if the state changed meanwhile, search afresh
     if (more && loadedKey !== stateKey(state)) more = false;
     controller?.abort();
     controller = new AbortController();
     const { signal } = controller;
     const my = ++token;
-    const params = apiParams(state);
     const key = stateKey(state);
+    // later pages (and a refresh) of the list on screen keep its order
+    const keep = (more || sameOrder) && key === loadedKey && seed != null;
+    const params = keep ? { ...apiParams(state), seed } : apiParams(state);
     setBusy(true, more);
     try {
       if (more) {
@@ -217,6 +222,8 @@ export function createSearchView({ getInfo }) {
       if (my !== token) return;
       loadedKey = key;
       hasResults = true;
+      const drawn = res.query ? res.query.seed : null;
+      seed = Number.isSafeInteger(drawn) ? drawn : null;
       total = res.total;
       nextOffset = res.next_offset;
       facets = {
@@ -230,7 +237,7 @@ export function createSearchView({ getInfo }) {
       if (enter && res.hits.length === 1 && total === 1) {
         const q = (state.q || '').trim();
         const m = ID_RE.exec(q);
-        if (m && m[1] === String(res.hits[0].community.id)) location.hash = communityHash(res.hits[0].community.id);
+        if (m && m[1] === String(res.hits[0].community.id)) navigate(communityHash(res.hits[0].community.id));
       }
     } catch (err) {
       if (isAbort(err) || my !== token) return;
@@ -240,6 +247,7 @@ export function createSearchView({ getInfo }) {
       }
       loadedKey = null;
       hasResults = false;
+      seed = null;
       hitsShown = [];
       notes = [];
       facets = { classes: {}, gammas: {} }; // the counts of an earlier search would mislead
@@ -558,7 +566,7 @@ export function createSearchView({ getInfo }) {
       return list.querySelector(`a.card-link[data-id="${CSS.escape(lastOpened)}"]`);
     },
     refresh() {
-      if (hasResults) run();
+      if (hasResults) run({ sameOrder: true });
     },
     onLang() {
       texts();

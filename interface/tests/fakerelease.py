@@ -98,7 +98,8 @@ TWIN_NAME = "Suppress ' the' after bar"
 class FakePrompt:
     id: str
     text: str
-    #: The token the model predicts next; ``""`` = the document ends here.
+    #: The token that actually follows in the document (the model's own top-3 predictions are in
+    #: ``base``); ``""`` = the document ends here.
     target: str
     #: How the text goes on after the target; ``None`` leaves ``f`` out (end of the document).
     #: Upstream's ``f`` starts with the target itself: ``f = target + after``.

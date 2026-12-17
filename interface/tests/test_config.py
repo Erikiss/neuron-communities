@@ -118,3 +118,13 @@ def test_with_overrides_ignores_none_and_normalises(tmp_path):
 )
 def test_release_id_is_a_safe_directory_name(url, expected):
     assert release_id(url) == expected
+
+
+def test_in_container_is_a_setting(monkeypatch):
+    monkeypatch.delenv("NC_IN_CONTAINER", raising=False)
+    assert Settings.from_env().in_container is False
+    monkeypatch.setenv("NC_IN_CONTAINER", "1")
+    assert Settings.from_env().in_container is True
+    monkeypatch.setenv("NC_IN_CONTAINER", "perhaps")
+    with pytest.raises(ValueError, match="NC_IN_CONTAINER='perhaps' is not a yes/no value"):
+        Settings.from_env()

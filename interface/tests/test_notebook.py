@@ -368,9 +368,8 @@ def test_restore_updates_the_notebooks_open_service(mirrored, tmp_path):
     archive = notebook.backup(tmp_path / "a.tar", nc=mirrored)
     shared = Communities(make_settings(tmp_path / "other", offline=True))
     notebook._nc = shared
-    # Read (and remembered) before the restore; the mirror has no index yet, so ask the deep index
-    # (mirrored_ids() also needs the catalog, which an empty offline mirror cannot load).
-    assert shared.deep.ids() == set()
+    # Read (and remembered) before the restore: an empty offline mirror (no index either) has nothing.
+    assert shared.mirrored_ids() == set()
     assert notebook.restore(archive) == len(fr.PUBLISHED) + 1  # into the open service's data directory
     assert shared.mirrored_ids() == set(fr.PUBLISHED)
     assert fr.BIG in {c.id for c in shared.neuron(shared.community(fr.BIG).neurons[0].id).communities}

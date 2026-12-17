@@ -323,6 +323,12 @@ class DeepIndex:
         self.load()
         return set(self._entries)
 
+    def entries(self) -> dict[str, DeepEntry]:
+        """The summaries by community id (a copy of the mapping; an entry read again is a new object)."""
+        with self._lock:
+            self.load()
+            return dict(self._entries)
+
     def entry(self, cid: str) -> DeepEntry | None:
         self.load()
         return self._entries.get(cid)

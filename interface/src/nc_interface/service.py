@@ -42,6 +42,7 @@ from .models import (
 )
 from .search import (
     Doc,
+    RegexBudget,
     SearchHit,
     SearchIndex,
     SearchQuery,
@@ -62,6 +63,7 @@ __all__ = [
     "OverlapReport",
     "SimilarHit",
     "CompareReport",
+    "MirrorTooLarge",
 ]
 
 
@@ -145,6 +147,12 @@ class BatchResult(NamedTuple):
 
 #: Reason given for a community of the index that upstream publishes no detail file for.
 NO_DETAIL_FILE = "no detail file in the release"
+
+
+class MirrorTooLarge(ValueError):
+    """A mirror job would cover more communities than this server takes per job (NC_MAX_MIRROR_COMMUNITIES)."""
+
+
 #: What parsing a file of the wrong shape raises (pydantic's ValidationError is a ValueError).
 _SHAPE_ERRORS = (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError)
 
@@ -257,7 +265,10 @@ class Communities:
         self._holder = CatalogHolder(self.source)
         self._deep: DeepIndex | None = None
         self._search: SearchIndex | None = None
-        self._search_version = -1
+        self._search_catalog: Catalog | None = None  # the catalog the search index was made from
+        #: Communities whose texts changed since the search index was made: the next search takes them
+        #: in (:meth:`SearchIndex.updated`) instead of making the whole index anew.
+        self._search_stale: set[str] = set()
         self._tfidf: _TfIdf | None = None
         self._tfidf_version = -1
         self._version = 0  # bumped whenever a detail file is added to the deep index
@@ -317,8 +328,14 @@ class Communities:
     def index_mirrored(self, cids: Iterable[str] | None = None) -> int:
         """Bring mirrored detail files into the deep index and the search (after a mirror run)."""
         with self._lock:
+            before = self.deep.entries()
             self._mirrored = None
             self.deep.load(force=True)
+            after = self.deep.entries()
+            # An entry that was read again is a new object; one that stayed as it was is the same one.
+            self._search_stale.update(
+                c for c in before.keys() | after.keys() if before.get(c) is not after.get(c)
+            )
             self._version += 1
         self.deep.save()
         return len(self.deep)
@@ -340,13 +357,26 @@ class Communities:
         return Doc(cid=c.id, fields=fields, prompts=self.deep.prompts(c.id))
 
     def _search_index(self, with_prompts: bool = False) -> SearchIndex:
+        """The search index, brought up to date with the mirrored detail files.
+
+        A detail file that arrives changes the texts of one community: the index takes in just those
+        (as a new index object; searches still running on the old one are not disturbed).  It is made
+        anew only on first use, when the prompt texts are loaded, or when most communities changed.
+        """
         with self._lock:
             if with_prompts and not self.deep.prompts_loaded:
                 self.deep.load_prompts()
                 self._version += 1
-            if self._search is None or self._search_version != self._version:
-                self._search = SearchIndex(self._doc(c) for c in self.catalog)
-                self._search_version = self._version
+                self._search = None  # every mirrored community gains its prompt texts
+            catalog = self.catalog
+            stale = self._search_stale
+            if self._search is None or self._search_catalog is not catalog or 2 * len(stale) > len(catalog):
+                self._search = SearchIndex(self._doc(c) for c in catalog)
+                self._search_catalog = catalog
+            elif stale:
+                changed = (catalog.get(cid) for cid in sorted(stale))
+                self._search = self._search.updated([self._doc(c) for c in changed if c is not None])
+            stale.clear()
             return self._search
 
     def _similarity(self) -> _TfIdf:
@@ -406,6 +436,7 @@ class Communities:
             with self._lock:
                 self._mirrored = None
                 self._version += 1
+                self._search_stale.add(cid)
         return raw
 
     def community(
@@ -446,16 +477,24 @@ class Communities:
         limit = min(max(0, query.limit), self.settings.max_page_size)
         return query if limit == query.limit else query.model_copy(update={"limit": limit})
 
-    def search(self, query: SearchQuery | str) -> SearchResponse:
+    def search(self, query: SearchQuery | str, *, regex_budget: RegexBudget | None = None) -> SearchResponse:
+        """One page of hits.  Regular expressions may match for ``Settings.regex_seconds`` in total;
+        ``regex_budget`` shares that time with other searches (a batch)."""
         if isinstance(query, str):
             query = SearchQuery(q=query)
         query = self._clamp(query)
         catalog = self.catalog
-        parsed = parse_query(query, catalog.class_id, lambda cid: cid in catalog)
+        parsed = parse_query(
+            query,
+            catalog.class_id,
+            lambda cid: cid in catalog,
+            regex_seconds=self.settings.regex_seconds,
+            regex_budget=regex_budget,
+        )
         q = parsed.query
         if q.match == "regex" and not self.settings.allow_regex:
             raise ValueError("regex search is switched off on this server (NC_ALLOW_REGEX=0)")
-        notes: list[str] = []
+        notes: list[str] = list(parsed.notes)  # e.g. the seed drawn for sort:random
         with_prompts = "prompts" in (q.scopes or [])
         index = self._search_index(with_prompts=with_prompts)
         mirrored = self._mirrored_in(catalog)
@@ -501,7 +540,9 @@ class Communities:
         queries = list(queries)
         if len(queries) > self.settings.max_batch_size:
             raise ValueError(f"at most {self.settings.max_batch_size} queries per batch")
-        return [self.search(q) for q in queries]
+        # The regular expressions of the whole batch share one search's matching time.
+        budget = RegexBudget(self.settings.regex_seconds, per="one batch of searches")
+        return [self.search(q, regex_budget=budget) for q in queries]
 
     def iter_search(self, query: SearchQuery | str, page: int = 500) -> Iterator[SearchHit]:
         """Every hit of a query, page by page (for exports; not limited by max_page_size)."""
@@ -514,6 +555,9 @@ class Communities:
             if resp.next_offset is None:
                 return
             offset = resp.next_offset
+            if query.seed is None and resp.query.seed is not None:
+                # sort:random drew a seed for the first page: the next pages continue that order
+                query = query.model_copy(update={"seed": resp.query.seed})
 
     def random(
         self, n: int = 5, *, seed: int | None = None, query: SearchQuery | str | None = None
@@ -535,8 +579,8 @@ class Communities:
             return ""
         return (
             f"{what} cover only the {indexed:,} of {total:,} communities whose detail files are mirrored; "
-            "mirror the rest (communities mirror --all, POST /api/v1/mirror, or the MCP tool mirror_communities) "
-            "for a complete answer"
+            "a complete answer needs the detail files of all communities, and mirroring all of them is the "
+            "operator's decision (on the command line) and needs Goodfire's consent"
         )
 
     def neuron(self, ref: str) -> NeuronReport:
@@ -615,6 +659,9 @@ class Communities:
             except NotFound:  # in the release, but upstream publishes no detail file for it
                 unavailable[cid] = NO_DETAIL_FILE
                 continue
+            except CommunitiesError as exc:  # not mirrored while offline, upstream unavailable, damaged
+                unavailable[cid] = str(exc)
+                continue
             sets[cid] = self.deep.neurons_of(cid)
         ids = [cid for cid in found if cid in sets]
         pairs = []
@@ -632,7 +679,11 @@ class Communities:
                         "containment": round(shared / smaller, 4),
                     }
                 )
-        common = set.intersection(*(sets[c] for c in ids)) if ids else set()
+        # Shared by all needs two at least: one community alone shares nothing with anyone.
+        common = set.intersection(*(sets[c] for c in ids)) if len(ids) >= 2 else set()
+        note = None
+        if len(ids) < 2:
+            note = "nothing was compared: fewer than two of these communities have a detail file that can be read"
         return CompareReport(
             communities=[self.summary(c) for c in ids],
             shared_by_all=[f"L{a}:{b}" for a, b in sorted(common)],
@@ -640,6 +691,7 @@ class Communities:
             layers={c: sorted({layer for layer, _ in sets[c]}) for c in ids},
             missing=missing,
             unavailable=unavailable,
+            note=note,
         )
 
     # ------------------------------------------------------------------ similarity
@@ -697,11 +749,20 @@ class Communities:
         self.index_mirrored(plan.communities)
         return report
 
-    def mirror_in_background(self, request: MirrorRequest, label: str = "") -> MirrorJob:
-        """Queue a mirror job (API / MCP); limited by ``allow_mirror`` and ``max_mirror_communities``.
+    @property
+    def mirror_jobs_allowed(self) -> bool:
+        """Whether this server runs mirror jobs for the API and MCP (NC_ALLOW_MIRROR, not offline)."""
+        return self.settings.allow_mirror and not self.settings.offline
 
-        The limit counts the communities the job would cover, however they were chosen (ids, the
-        hits of a search, ``all``); a larger job is refused with a ValueError that says "per job".
+    def mirror_job_plan(self, request: MirrorRequest) -> MirrorPlan:
+        """The plan of a mirror job for the API or MCP, or the refusal this server gives such a job.
+
+        The job, the REST plan and the MCP tool all ask here, so they answer alike.  Raises
+        PermissionError when mirror jobs are switched off (NC_ALLOW_MIRROR=0) or the server is
+        offline, and :class:`MirrorTooLarge` (a ValueError that says "per job") when the job would
+        cover more than ``max_mirror_communities`` communities, however they were chosen (ids, the
+        hits of a search, ``all``); a request that says nothing to mirror is a plain ValueError.
+        The command line (:meth:`mirror`) is not limited.
         """
         if not self.settings.allow_mirror:
             raise PermissionError("mirror jobs are switched off on this server (NC_ALLOW_MIRROR=0)")
@@ -710,13 +771,18 @@ class Communities:
         plan = self.plan_mirror(request)
         limit = self.settings.max_mirror_communities
         if plan.size > limit:
-            raise ValueError(
+            raise MirrorTooLarge(
                 f"{plan.size:,} communities requested; this server mirrors at most {limit:,} per job "
-                "(NC_MAX_MIRROR_COMMUNITIES). The command line is not limited: whoever runs this server can "
-                "mirror with `communities mirror` there. A full mirror of the release needs Goodfire's "
-                "consent (their terms allow personal, non-commercial use); to allow larger jobs here, the "
-                "operator can raise NC_MAX_MIRROR_COMMUNITIES."
+                "(NC_MAX_MIRROR_COMMUNITIES); a larger mirror is the operator's decision (on the command line, "
+                "which is not limited: `communities mirror`, or with a higher NC_MAX_MIRROR_COMMUNITIES), and "
+                "a full mirror of the release needs Goodfire's consent"
             )
+        return plan
+
+    def mirror_in_background(self, request: MirrorRequest, label: str = "") -> MirrorJob:
+        """Queue a mirror job (API / MCP), refused as :meth:`mirror_job_plan` says; a full queue of
+        waiting jobs raises :class:`~nc_interface.mirror.QueueFull`."""
+        plan = self.mirror_job_plan(request)
         return self.jobs.submit(plan, label or _label(request))
 
     def mirror_status(self) -> dict[str, Any]:
@@ -731,6 +797,9 @@ class Communities:
             "stored_bytes": store.get("stored_bytes", 0),
             "raw_bytes": store.get("raw_bytes", 0),
             "damaged_files": store.get("damaged", 0),
+            # What a mirror job of the API or MCP may do here (the command line is not limited).
+            "max_per_job": self.settings.max_mirror_communities,
+            "allowed": self.mirror_jobs_allowed,
         }
 
     # ------------------------------------------------------------------ meta

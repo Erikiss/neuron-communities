@@ -323,10 +323,12 @@ def test_get_communities(mcp):
     docs = text.split("\n\n---\n\n")
     assert len(docs) == 2 and docs[0].startswith("# Plural verb") and docs[1].startswith("# Plural verb")
     assert "`300102`" in docs[1] and "\n\nNot found: 999999\n\n" in text
-    assert text.endswith("\n\nNot readable now: 9001 (no detail file in the release)\n\n" + NOTICE)
+    # for good, not "now": upstream publishes no detail file for 9001
+    assert text.endswith("\n\nNo detail file in the release: 9001\n\n" + NOTICE)
+    assert "Not readable now" not in text
     many = ok(mcp, "get_communities", ids=[c.id for c in fr.COMMUNITIES] * 2, max_chars=50_000)
     assert "Not read (more than 25 ids per call; ask again for these): 300502, 300601, 9001" in many
-    assert many.endswith("\n\nNot readable now: 9001 (no detail file in the release)\n\n" + NOTICE)
+    assert many.endswith("\n\nNo detail file in the release: 9001\n\n" + NOTICE)
     over = ok(mcp, "get_communities", ids=[str(n) for n in range(40)], max_chars=50_000)
     assert "ask again for these): 25, 26, 27, 28, 29, 30, 31, 32, 33, 34 …" in over
     only_missing = ok(mcp, "get_communities", ids=["999999"])
@@ -361,7 +363,7 @@ def test_get_communities_names_each_reason_once(nc, settings):
         assert text.startswith("# Plural verb") and text.count("Not readable now:") == 1
         assert text.endswith(
             f"\n\nNot readable now: {fr.INNER}, {fr.CAFE}, {fr.PERCENT} (communities/<id>.json is not in the "
-            "local mirror and remote fetching is disabled (offline mode / NC_ALLOW_REMOTE_FETCH=0))\n\n"
+            "local mirror and offline mode is on (NC_OFFLINE=1 / --offline): nothing is downloaded)\n\n"
             + NOTICE
         )
         assert "\n\n\n" not in text
@@ -479,7 +481,7 @@ def test_mirror_jobs_beyond_the_limit_are_refused(app_client):
         assert text.endswith("This server: at most 2 communities per job.")
         plan = ok(small, "mirror_communities", all=True)
         assert plan["note"].startswith(
-            "a download of these 14 communities would be refused: this server mirrors at most 2 per job"
+            "a download would be refused: 14 communities requested; this server mirrors at most 2 per job"
         )
         started = ok(small, "mirror_communities", all=True, download=True)
         assert started["download"].startswith("refused: ") and "per job" in started["download"]
@@ -618,3 +620,63 @@ def test_fit_shortens_first_then_drops_entries_and_counts_its_notes():
     _fit(hopeless, 1000, [("hits", "hits")])
     assert _size(hopeless) <= 1000 and "other" in hopeless
     assert _fit({"hits": []}, 1000, [("hits", "hits")]) == {"hits": 0}
+
+
+# --------------------------------------------------------------------------- second review round
+
+
+def test_mirror_refusals_are_the_ones_the_rest_api_gives(app_client, settings):
+    for changes, refusal in (
+        ({"allow_mirror": False}, "mirror jobs are switched off on this server (NC_ALLOW_MIRROR=0)"),
+        (
+            {"allow_mirror": True, "offline": True},
+            "the server is offline (NC_OFFLINE=1); nothing can be downloaded",
+        ),
+    ):
+        with app_client(**changes) as refusing:
+            # only the size was asked for: the answer still says that a download would be refused, and why
+            plan = ok(refusing, "mirror_communities", ids=[fr.BIG])
+            assert plan["note"] == f"a download would be refused: {refusal}", changes
+            assert (
+                ok(refusing, "mirror_communities", ids=[fr.BIG], download=True)["download"]
+                == f"refused: {refusal}"
+            )
+            rest = refusing.post("/api/v1/mirror/plan", json={"ids": [fr.BIG]}).json()
+            assert rest == {"error": "forbidden", "detail": refusal}
+            described = {t["name"]: t["description"] for t in rpc(refusing, "tools/list")["result"]["tools"]}
+            assert "runs no mirror jobs" in " ".join(described["mirror_communities"].split())
+    with app_client(allow_mirror=True, offline=False, max_mirror_communities=2) as small:
+        note = ok(small, "mirror_communities", all=True)["note"]
+        detail = small.post("/api/v1/mirror/plan", json={"all": True}).json()["detail"]
+        assert note == f"a download would be refused: {detail}"
+
+
+def test_compare_communities_names_what_was_not_compared(mcp):
+    res = ok(mcp, "compare_communities", ids=[fr.BIG, fr.INNER, fr.PERCENT, "999999"])
+    assert [c["id"] for c in res["communities"]] == [fr.BIG, fr.INNER] and res["shared_by_all"]
+    assert res["unavailable"] == {fr.PERCENT: "no detail file in the release"}
+    assert res["missing"] == ["999999"] and "note" not in res
+    alone = ok(mcp, "compare_communities", ids=[fr.BIG, fr.PERCENT])
+    assert alone["shared_by_all"] == [] and alone["pairs"] == []
+    assert alone["note"].startswith("nothing was compared: fewer than two of these communities")
+    assert alone["unavailable"] == {fr.PERCENT: "no detail file in the release"}
+
+
+def test_markdown_where_a_tool_promises_markdown_and_plain_values_in_json(mcp):
+    name = 'Close Markdown tables: "|" after <td> & *cells*'
+    escaped = r'Close Markdown tables: "\|" after \<td\> \& \*cells\*'
+    # get_community and get_communities answer Markdown documents: the label is escaped there ...
+    assert ok(mcp, "get_community", id=fr.TABLES).startswith(f"# {escaped}\n")
+    assert ok(mcp, "get_communities", ids=[fr.TABLES, fr.BIG]).startswith(f"# {escaped}\n")
+    # ... the JSON answers carry the values as they are
+    hits = ok(mcp, "search_communities", query="markdown tables")["hits"]
+    assert hits[0]["id"] == fr.TABLES and hits[0]["name"] == name
+    compared = ok(mcp, "compare_communities", ids=[fr.TABLES, fr.BIG])
+    assert compared["communities"][0]["name"] == name
+    # the REST API: Markdown escaped, plain text plain
+    assert mcp.get(f"/api/v1/communities/{fr.TABLES}", params={"format": "md"}).text.startswith(
+        f"# {escaped}\n"
+    )
+    assert mcp.get(f"/api/v1/communities/{fr.TABLES}", params={"format": "txt"}).text.startswith(f"{name}\n")
+    listed = mcp.get("/api/v1/search", params={"q": "markdown tables", "format": "md"}).text
+    assert escaped in listed and name not in listed

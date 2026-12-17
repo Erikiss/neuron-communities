@@ -3,10 +3,10 @@
 // relative, so the page also works behind a path prefix or a notebook's port proxy.
 
 import { api, configure, getApiKey, setApiKey } from './js/api.js';
-import { h, icon, replace, clear, isTyping, skeleton } from './js/dom.js';
+import { h, icon, replace, clear, isTyping, skeleton, showControls } from './js/dom.js';
 import { t, getLang, setLang } from './js/i18n.js';
-import { toast, initTooltips, promptDialog, openDialog, errorBox, closePopovers, hideTip } from './js/ui.js';
-import { parseRoute } from './js/state.js';
+import { toast, initTooltips, promptDialog, openDialog, errorBox, closePopovers, hideTip, notice } from './js/ui.js';
+import { parseRoute, intendLink, navigate, takeIntent } from './js/state.js';
 import { createSearchView } from './js/search.js';
 import { communityPage } from './js/community.js';
 import { neuronPage } from './js/neuron.js';
@@ -26,8 +26,39 @@ let route = null;
 let searchScroll = 0;
 let backSteps = 0; // history entries between this page and the list (0: opened directly)
 let booted = false;
+let toInput = false; // "/" on a page: the list that comes next gets the focus in its search box
 
 if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+
+// Notebooks show this page in a frame, and so can any web page; a page of another site can also open
+// it in a window of its own (window.open).  Such a page can set the address (#c/<id>) as often as it
+// likes, and every community opened makes this server load its detail file, from Goodfire when it
+// is not mirrored.  There, a community or a neuron therefore opens by itself only where the page
+// went itself: a click on one of its links, its own code, or back and forward to an entry it opened.
+// Any other address shows a button that opens it.  The list (#q=...) reads only the index and opens
+// as always; a page in a tab of its own works as always.
+const STEERABLE = (() => {
+  try {
+    if (window.top !== window) return true; // in a frame
+  } catch {
+    return true; // a browser that does not say counts as a frame
+  }
+  try {
+    // opened by a page of another site: reading where that page is fails
+    return !!window.opener && window.opener.location.origin !== location.origin;
+  } catch {
+    return true;
+  }
+})();
+
+if (STEERABLE) {
+  // Runs after the handlers of the links themselves: a link whose default they prevented goes nowhere.
+  document.addEventListener('click', (ev) => {
+    if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    const a = ev.target instanceof Element ? ev.target.closest('a[href]') : null;
+    if (a instanceof HTMLAnchorElement && (!a.target || a.target === '_self') && !a.hasAttribute('download')) intendLink(a.href);
+  });
+}
 
 // --------------------------------------------------------------------------- theme
 
@@ -218,12 +249,81 @@ const pageCtx = {
   },
 };
 
+function backNav() {
+  const a = h('a', { class: 'back', href: pageCtx.backHref() }, icon('back', 16), h('span', null, t('c.back')));
+  a.addEventListener('click', (ev) => {
+    if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    if (pageCtx.goBack()) ev.preventDefault();
+  });
+  return h('nav', { class: 'crumbs', 'aria-label': t('c.breadcrumb') }, a);
+}
+
+/** A community or neuron page; where others can steer, its history entry is noted as one the page opened. */
+function openPage(next) {
+  if (STEERABLE) {
+    try {
+      history.replaceState({ ...(history.state || {}), ncOwn: true }, '');
+    } catch {
+      /* not noted: back and forward to it ask again */
+    }
+  }
+  return next.name === 'community' ? communityPage(next.id, pageCtx) : neuronPage(next.ref, pageCtx);
+}
+
+/**
+ * In a frame (or a window another site opened), for an address the page did not go to itself: the
+ * community or neuron it names, as a button that opens it.  Nothing is requested before the click.
+ */
+function gatePage(next) {
+  const el = h('article', { class: 'view view-gate' });
+  const community = next.name === 'community';
+  const raw = String((community ? next.id : next.ref) || ''); // from the address: shown, never trusted
+  const name = showControls(raw.length > 40 ? `${raw.slice(0, 40)}…` : raw);
+  const title = () => (community ? `${t('gate.community')} #${name}` : `${t('n.kicker')} ${name}`);
+  const open = () => {
+    if (page !== gate) return;
+    gate.destroy();
+    page = openPage(next);
+    replace(pageHost, page.el);
+    main.focus({ preventScroll: true });
+    document.title = `${page.title()} – ${t('brand.name')}`;
+  };
+  const render = () => {
+    replace(el,
+      backNav(),
+      h('h1', { class: 'c-title', tabindex: '-1' }, title()),
+      notice('info', t('gate.title'),
+        h('p', null, t('gate.text')),
+        h('p', { class: 'notice-actions' },
+          h('button', { type: 'button', class: 'btn btn-primary', onclick: open },
+            community ? t('gate.openCommunity', { id: name }) : t('gate.openNeuron', { ref: name })))));
+  };
+  const gate = {
+    el,
+    title,
+    focus() {
+      el.querySelector('h1')?.focus({ preventScroll: true });
+    },
+    rerender: render,
+    reload() {
+      /* nothing was loaded: opening needs the click */
+    },
+    destroy() {},
+  };
+  render();
+  return gate;
+}
+
 function onRoute() {
   const next = parseRoute(location.hash);
+  // where the page went itself (a click on its links, its own code), or an entry it opened before
+  const own = takeIntent() || !!(history.state && history.state.ncOwn);
   closePopovers();
   hideTip();
   const from = route;
   route = next;
+  const wantInput = toInput;
+  toInput = false;
   if (next.name === 'search') {
     backSteps = 0;
     if (page) {
@@ -239,8 +339,9 @@ function onRoute() {
       // back from a community: the list is still there; restore where the reader was
       requestAnimationFrame(() => {
         window.scrollTo(0, searchScroll);
-        const link = searchView.lastCardLink();
-        if (link) link.focus({ preventScroll: true });
+        const link = wantInput ? null : searchView.lastCardLink();
+        if (wantInput) searchView.focusInput();
+        else if (link) link.focus({ preventScroll: true });
         else main.focus({ preventScroll: true });
       });
     }
@@ -262,7 +363,7 @@ function onRoute() {
   searchView.hide();
   searchHost.hidden = true;
   page?.destroy();
-  page = next.name === 'community' ? communityPage(next.id, pageCtx) : neuronPage(next.ref, pageCtx);
+  page = STEERABLE && !own ? gatePage(next) : openPage(next);
   replace(pageHost, page.el);
   pageHost.hidden = false;
   window.scrollTo(0, 0);
@@ -277,8 +378,8 @@ document.addEventListener('keydown', (ev) => {
   if (document.querySelector('dialog[open]')) return;
   ev.preventDefault();
   if (route && route.name !== 'search') {
-    location.hash = (searchView && searchView.hash && searchView.hash()) || '#';
-    requestAnimationFrame(() => searchView?.focusInput());
+    toInput = true; // the list takes the focus to its search box when it is back (onRoute)
+    navigate((searchView && searchView.hash && searchView.hash()) || '#');
   } else searchView?.focusInput();
 });
 

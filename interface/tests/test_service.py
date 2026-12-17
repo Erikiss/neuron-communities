@@ -1,6 +1,7 @@
 import gzip
 import json
 import os
+import re
 import shutil
 import threading
 
@@ -8,10 +9,12 @@ import pytest
 from pydantic import ValidationError
 
 from nc_interface import deep as deep_module
+from nc_interface import search as search_module
+from nc_interface import service as service_module
 from nc_interface.catalog import NotFound
 from nc_interface.mirror import TYPICAL_DETAIL_BYTES, MirrorJobs
 from nc_interface.search import SearchQuery
-from nc_interface.service import Communities, MirrorRequest
+from nc_interface.service import NO_DETAIL_FILE, Communities, MirrorRequest, MirrorTooLarge
 from nc_interface.upstream import PRESENT, UNKNOWN, DamagedFile, NotMirrored, UpstreamError
 
 from . import fakerelease as fr
@@ -143,7 +146,8 @@ def test_hub_neurons_are_marked_and_belong_to_no_community(mirrored):
         # No advice to mirror more: no detail file can ever list a hub as a member.
         assert report.note and "removed from every community" in report.note
         assert "no community contains it" in report.note and "mirror" not in report.note.lower()
-    assert "mirror the rest" in mirrored.neuron("L1:77").note  # an ordinary neuron: 13 of 14 searched
+    # an ordinary neuron: 13 of 14 searched
+    assert "cover only the 13 of 14 communities" in mirrored.neuron("L1:77").note
 
 
 def test_bad_neurons_are_value_errors(nc):
@@ -405,8 +409,8 @@ def test_a_refused_mirror_job_says_why_and_what_to_do(nc, settings):
         nc.mirror_in_background(MirrorRequest(query="class:grammar"))  # the hits of a search count too
     text = str(refused.value)
     assert text.startswith("3 communities requested; this server mirrors at most 2 per job")
-    assert "command line is not limited" in text and "communities mirror" in text
-    assert "Goodfire's consent" in text and "raise NC_MAX_MIRROR_COMMUNITIES" in text
+    assert "command line, which is not limited" in text and "communities mirror" in text
+    assert "Goodfire's consent" in text and "a higher NC_MAX_MIRROR_COMMUNITIES" in text
     assert nc.mirror_in_background(MirrorRequest(query="class:grammar", top=2)).plan.size == 2
     assert nc.jobs.list()[0].plan.communities == [fr.BIG, fr.INNER]
     with pytest.raises(ValueError, match="14 communities requested"):
@@ -657,3 +661,157 @@ def test_upstream_failures_reach_the_caller(nc, release):
     with pytest.raises(UpstreamError, match="HTTP 502"):
         nc.community(fr.BIG)
     assert nc.community(fr.BIG).id == fr.BIG  # the next try works
+
+
+# --------------------------------------------------------------------------- second review round
+
+#: How the web page reads a coverage note (web/js/i18n.js NOTE_RE): the notes must keep this beginning.
+NOTE_RE = re.compile(
+    r"^(.+?) cover(?:s)? only the ([\d,.]+) of ([\d,.]+) communities whose detail files are mirrored", re.I
+)
+
+
+def test_coverage_notes_leave_a_full_mirror_to_the_operator(mirrored):
+    note = mirrored.neuron("L1:77").note
+    assert NOTE_RE.match(note).groups() == ("neuron look-ups", "13", "14")
+    assert note.endswith(
+        "; a complete answer needs the detail files of all communities, and mirroring all of them is the "
+        "operator's decision (on the command line) and needs Goodfire's consent"
+    )
+    for advice in ("POST", "/api/v1/mirror", "MCP", "mirror_communities", "--all"):
+        assert advice not in note  # no person or agent is told to mirror everything through the API or MCP
+    prompt_note = mirrored.search(SearchQuery(q="plural in:prompts")).notes[0]
+    assert NOTE_RE.match(prompt_note).groups() == ("prompt search", "13", "14")
+
+
+def test_the_mirror_status_says_what_a_mirror_job_may_do(nc, settings):
+    status = nc.mirror_status()
+    assert (status["max_per_job"], status["allowed"]) == (200, True)
+    assert nc.info()["mirror"]["max_per_job"] == 200
+    nc.settings = settings.with_overrides(allow_mirror=False, max_mirror_communities=7)
+    assert (nc.mirror_status()["max_per_job"], nc.mirror_status()["allowed"]) == (7, False)
+    nc.settings = settings.with_overrides(offline=True)
+    assert nc.mirror_status()["allowed"] is False and nc.info()["mirror"]["allowed"] is False
+
+
+def test_one_method_decides_about_mirror_jobs(nc, settings, release, monkeypatch):
+    nc.settings = settings.with_overrides(max_mirror_communities=2)
+    with pytest.raises(
+        MirrorTooLarge, match="14 communities requested; this server mirrors at most 2 per job"
+    ):
+        nc.mirror_job_plan(MirrorRequest(all=True))
+    assert issubclass(MirrorTooLarge, ValueError)  # callers that catch ValueError keep working
+    assert nc.mirror_job_plan(MirrorRequest(ids=[fr.BIG, fr.INNER])).communities == [fr.BIG, fr.INNER]
+    nc.settings = settings.with_overrides(allow_mirror=False)
+    with pytest.raises(PermissionError, match=r"NC_ALLOW_MIRROR=0"):
+        nc.mirror_job_plan(MirrorRequest(ids=[fr.BIG]))
+    nc.settings = settings.with_overrides(offline=True)
+    with pytest.raises(PermissionError, match=r"offline \(NC_OFFLINE=1\)"):
+        nc.mirror_job_plan(MirrorRequest(ids=[fr.BIG]))
+    nc.settings = settings
+
+    def refused(request):
+        raise PermissionError("decided in one place")
+
+    monkeypatch.setattr(nc, "mirror_job_plan", refused)  # the job asks the same method
+    with pytest.raises(PermissionError, match="decided in one place"):
+        nc.mirror_in_background(MirrorRequest(ids=[fr.BIG]))
+    assert release.count(BIG_FILE) == 0
+
+
+def test_compare_with_one_readable_community_compares_nothing(nc):
+    rep = nc.compare([fr.BIG, fr.PERCENT])  # the release has no detail file for 9001
+    assert [c.id for c in rep.communities] == [fr.BIG] and rep.unavailable == {fr.PERCENT: NO_DETAIL_FILE}
+    # one community alone shares nothing with anyone: not its whole neuron list
+    assert rep.shared_by_all == [] and rep.pairs == []
+    assert rep.note == (
+        "nothing was compared: fewer than two of these communities have a detail file that can be read"
+    )
+    both = nc.compare([fr.BIG, fr.INNER])
+    assert both.note is None and both.shared_by_all and both.unavailable == {}
+
+
+def test_compare_names_the_communities_it_cannot_read_instead_of_failing(nc, settings):
+    nc.community(fr.BIG)
+    nc.community(fr.INNER)
+    nc.deep.save()
+    with Communities(settings.with_overrides(offline=True)) as off:
+        rep = off.compare([fr.BIG, fr.INNER, fr.CAFE])  # CAFE is not mirrored, and offline nothing is fetched
+        assert [c.id for c in rep.communities] == [fr.BIG, fr.INNER] and rep.shared_by_all
+        assert rep.unavailable[fr.CAFE].startswith(f"communities/{fr.CAFE}.json is not in the local mirror")
+        assert "NC_OFFLINE=1" in rep.unavailable[fr.CAFE] and rep.note is None
+        # the same reason as the batch read gives
+        assert off.communities([fr.CAFE]).unavailable == {fr.CAFE: rep.unavailable[fr.CAFE]}
+
+
+def test_search_takes_the_servers_regex_time(nc, settings):
+    nc.settings = settings.with_overrides(regex_seconds=0)
+    with pytest.raises(ValueError, match=r"too slow on this data \(one search may match for 0 s in total\)"):
+        nc.search(SearchQuery(q="plural", match="regex"))
+    nc.settings = settings
+    assert nc.search(SearchQuery(q="plural", match="regex")).total == 2
+
+
+def test_a_random_order_says_its_seed(nc, monkeypatch):
+    monkeypatch.setattr(search_module.secrets, "randbelow", lambda _n: 4242)
+    res = nc.search("sort:random")
+    assert res.query.seed == 4242
+    assert res.notes == ["random order, seed 4242; add seed:4242 to repeat it"]
+    assert nc.search("sort:random seed:7").notes == []  # a given seed needs no note
+
+
+def test_every_page_of_a_random_export_keeps_one_order(nc, monkeypatch):
+    seeds = iter(range(100, 200))
+    monkeypatch.setattr(search_module.secrets, "randbelow", lambda _n: next(seeds))
+    ids = [h.community.id for h in nc.iter_search("sort:random", page=3)]
+    assert len(ids) == len(set(ids)) == 14  # no community twice, none left out
+    one_page = nc.search(SearchQuery(q="sort:random", seed=100, limit=100))
+    assert ids == [h.community.id for h in one_page.hits]  # the order of the first page's seed
+
+
+def test_a_batch_shares_one_regex_time(nc, settings, monkeypatch):
+    def charged(self, rx, text):  # every match costs one "second", whatever it really takes
+        if self.seconds - self.spent <= 0:
+            raise self._too_slow(rx)
+        self.spent += 1.0
+        return rx.search(text)
+
+    monkeypatch.setattr(search_module.RegexBudget, "search", charged)
+    query = SearchQuery(q="plural", match="regex", ids=[fr.BIG])
+    nc.settings = settings.with_overrides(regex_seconds=10_000)
+    nc.search(query)  # the index is made: the next search counts only the matching
+    budget = search_module.RegexBudget(10_000)
+    nc.search(query, regex_budget=budget)
+    one = int(budget.spent)
+    assert one >= 2
+    nc.settings = settings.with_overrides(regex_seconds=one + 0.5)
+    assert nc.search(query).total == 1 and nc.batch_search([query])[0].total == 1  # one search fits
+    with pytest.raises(ValueError, match=r"one batch of searches may match for"):
+        nc.batch_search([query, query])  # two do not: the batch shares one search's time
+
+
+def test_a_new_detail_file_joins_the_search_without_a_rebuild(nc, monkeypatch):
+    assert nc.search("coffee").total == 0  # the word is in the description of 300302 only
+    made = []
+    plain_init = service_module.SearchIndex.__init__
+
+    def counting(self, docs):
+        made.append(1)
+        plain_init(self, docs)
+
+    monkeypatch.setattr(service_module.SearchIndex, "__init__", counting)
+    before = nc._search
+    nc.community(fr.CAFE)  # fetched now: its description becomes searchable
+    assert [h.community.id for h in nc.search("coffee").hits] == [fr.CAFE]
+    assert made == [] and nc._search is not before  # taken in, not made anew
+    nc.mirror(MirrorRequest(ids=[fr.CASTLES]))  # a mirror run: the same
+    assert [h.community.id for h in nc.search("defences").hits] == [fr.CASTLES]
+    assert made == []
+    rebuilt = Communities(nc.settings)  # a fresh service makes the index once, with the same answers
+    try:
+        for q in ("coffee", "defences", "plural", "castles OR cake", "medieval*", "zurich -coffee"):
+            assert [h.community.id for h in rebuilt.search(q).hits] == [
+                h.community.id for h in nc.search(q).hits
+            ]
+    finally:
+        rebuilt.close()

@@ -112,15 +112,19 @@ class Cancelled(CommunitiesError):
         super().__init__("cancelled")
 
 
-class NotMirrored(CommunitiesError):
-    """The file is not in the local mirror and fetching it is not allowed."""
+#: Why a file that is not mirrored is not fetched (see :meth:`CommunitySource.no_fetch_reason`).
+OFFLINE_REASON = "offline mode is on (NC_OFFLINE=1 / --offline): nothing is downloaded"
+NO_REMOTE_FETCH_REASON = "fetching files on demand is switched off on this server (NC_ALLOW_REMOTE_FETCH=0)"
+MIRROR_ONLY_REASON = "this request reads only the local mirror (it downloads nothing)"
 
-    def __init__(self, relpath: str):
-        super().__init__(
-            f"{relpath} is not in the local mirror and remote fetching is disabled "
-            "(offline mode / NC_ALLOW_REMOTE_FETCH=0)"
-        )
+
+class NotMirrored(CommunitiesError):
+    """The file is not in the local mirror and fetching it is not allowed; ``reason`` says why not."""
+
+    def __init__(self, relpath: str, reason: str = NO_REMOTE_FETCH_REASON):
+        super().__init__(f"{relpath} is not in the local mirror and {reason}")
         self.relpath = relpath
+        self.reason = reason
 
 
 # --------------------------------------------------------------------------- rate limiting
@@ -311,18 +315,20 @@ class Store:
             )
             self._db.commit()
 
-    def _record_damage(self, info: FileInfo) -> None:
-        """The file behind the present row ``info`` has another size than recorded: remember it as damaged.
+    def record_damage(self, info: FileInfo) -> bool:
+        """The file behind the present row ``info`` is damaged (another size than recorded, cut short,
+        unreadable): remember it as damaged.  Whether the row was marked.
 
         Only that very row changes, so a fresh copy that another thread or process recorded
-        meanwhile stays present.  The file stays until a fresh copy replaces it.
+        meanwhile stays present (and False is returned).  The file stays until a fresh copy replaces it.
         """
         with self._lock:
-            self._db.execute(
+            cursor = self._db.execute(
                 "UPDATE files SET status=? WHERE relpath=? AND status=? AND stored_bytes=? AND sha256=?",
                 (DAMAGED, info.relpath, PRESENT, info.stored_bytes, info.sha256),
             )
             self._db.commit()
+            return cursor.rowcount > 0
 
     def info(self, relpath: str) -> FileInfo:
         info = self._row(relpath)
@@ -334,7 +340,7 @@ class Store:
                 self._drop_row(relpath)  # deleted behind our back
                 return FileInfo(relpath, UNKNOWN)
             if state == DAMAGED:
-                self._record_damage(info)
+                self.record_damage(info)
                 return replace(info, status=DAMAGED)
         return info
 
@@ -366,7 +372,7 @@ class Store:
                 if state == UNKNOWN:
                     self._drop_row(relpath)
                 elif state == DAMAGED:
-                    self._record_damage(info)
+                    self.record_damage(info)
                 out[relpath] = state
             else:
                 out[relpath] = info.status
@@ -395,7 +401,7 @@ class Store:
             elif state == UNKNOWN:
                 self._drop_row(relpath)
             else:
-                self._record_damage(info)
+                self.record_damage(info)
         for relpath in self._on_disk(prefix):
             if relpath in rows:  # known: checked above (a damaged or absent mark stays as it is)
                 continue
@@ -455,9 +461,23 @@ class Store:
     def mark_absent(self, relpath: str) -> None:
         self._record(FileInfo(check_relpath(relpath), ABSENT, fetched_at=time.time()))
 
-    def mark_damaged(self, relpath: str) -> None:
-        """Remember that the stored copy is unusable; the file stays until a fresh copy replaces it."""
-        self._record(FileInfo(check_relpath(relpath), DAMAGED, fetched_at=time.time()))
+    def mark_damaged(self, relpath: str, *, sha256: str | None = None) -> bool:
+        """Remember that the stored copy is unusable; the file stays until a fresh copy replaces it.
+
+        With ``sha256`` (the checksum of the content found unusable) only a present row with that
+        checksum is marked, so a fresh copy recorded meanwhile stays present.  Whether a row was marked.
+        """
+        check_relpath(relpath)
+        if sha256 is None:
+            self._record(FileInfo(relpath, DAMAGED, fetched_at=time.time()))
+            return True
+        with self._lock:
+            cursor = self._db.execute(
+                "UPDATE files SET status=? WHERE relpath=? AND status=? AND sha256=?",
+                (DAMAGED, relpath, PRESENT, sha256),
+            )
+            self._db.commit()
+            return cursor.rowcount > 0
 
     def _drop_row(self, relpath: str) -> None:
         with self._lock:
@@ -790,6 +810,12 @@ class CommunitySource:
             return False
         return self.settings.allow_remote_fetch if remote is None else remote
 
+    def no_fetch_reason(self, remote: bool | None = None) -> str:
+        """Why :meth:`can_fetch` says no for ``remote`` (completes :class:`NotMirrored` messages)."""
+        if self.settings.offline:
+            return OFFLINE_REASON
+        return NO_REMOTE_FETCH_REASON if remote is None else MIRROR_ONLY_REASON
+
     def get_bytes(
         self,
         relpath: str,
@@ -815,7 +841,7 @@ class CommunitySource:
         if not self.can_fetch(remote):
             if state == DAMAGED:
                 raise DamagedFile(relpath)
-            raise NotMirrored(relpath)
+            raise NotMirrored(relpath, self.no_fetch_reason(remote))
         self._check_unparseable(relpath)
         with self._inflight_guard(relpath):
             if not refresh:  # another thread may have fetched it meanwhile
@@ -841,28 +867,30 @@ class CommunitySource:
         store = self.store
         if relpath in self._absent_now:
             return None, ABSENT
-        info = store.info(relpath)
-        status = info.status
-        if status == ABSENT and relpath not in _INDEX_PATHS:
-            return None, ABSENT
-        if status == PRESENT:
+        for _ in range(2):  # a second look when a fresh copy replaced the one found damaged
+            info = store.info(relpath)
+            status = info.status
+            if status == ABSENT and relpath not in _INDEX_PATHS:
+                return None, ABSENT
+            if status != PRESENT:
+                return None, (DAMAGED if status == DAMAGED else UNKNOWN)
             try:
-                raw = store.read(relpath)
+                raw: bytes | None = store.read(relpath)
             except FileNotFoundError:
                 store.forget(relpath)  # gone between the check and the read
                 return None, UNKNOWN
             except _DAMAGED:
-                store.mark_damaged(relpath)  # cut short or overwritten: fetch a fresh copy when possible
-                self._json.drop(relpath)
+                raw = None  # cut short or overwritten
+            if raw is not None and (info.sha256 or _json_like(raw)):
+                if not info.sha256:  # adopted without reading it: its content was checked just now
+                    store.complete(relpath, raw)
+                return raw, PRESENT
+            self._json.drop(relpath)
+            # Only the row that was read is marked (a fresh copy is fetched when possible).  When the
+            # mark does not take, another writer stored a fresh copy meanwhile: that one is read instead.
+            if store.record_damage(info):
                 return None, DAMAGED
-            if not info.sha256:  # adopted without reading it: check the content now
-                if not _json_like(raw):
-                    store.mark_damaged(relpath)
-                    self._json.drop(relpath)
-                    return None, DAMAGED
-                store.complete(relpath, raw)
-            return raw, PRESENT
-        return None, (DAMAGED if status == DAMAGED else UNKNOWN)
+        return None, DAMAGED
 
     def get_json(self, relpath: str, *, remote: bool | None = None, refresh: bool = False) -> Any:
         """Parsed JSON of ``relpath`` or ``None`` when upstream has no such file."""
@@ -870,22 +898,27 @@ class CommunitySource:
             cached = self._json.get(relpath)
             if cached is not None:
                 return cached
-        raw = self.get_bytes(relpath, remote=remote, refresh=refresh)
-        if raw is None:
-            return None
-        try:
-            value = parse_json(raw)
-        except ValueError as exc:
-            self.store.mark_damaged(relpath)
-            self._json.drop(relpath)
-            if refresh:
-                # Upstream's own copy is unusable: asking again on every read would cost two requests
-                # each time, so it is left alone for a while (see _check_unparseable).
-                self._unparseable[relpath] = time.monotonic()
-                raise UpstreamError(f"{relpath} is not valid JSON: {exc}") from exc
-            if not self.can_fetch(remote):
-                raise DamagedFile(relpath) from exc
-            return self.get_json(relpath, remote=remote, refresh=True)  # one fresh copy
+        for attempt in range(2):
+            raw = self.get_bytes(relpath, remote=remote, refresh=refresh)
+            if raw is None:
+                return None
+            try:
+                value = parse_json(raw)
+                break
+            except ValueError as exc:
+                self._json.drop(relpath)
+                # Only the copy that was read is marked: a fresh copy stored meanwhile stays present.
+                marked = self.store.mark_damaged(relpath, sha256=hashlib.sha256(raw).hexdigest())
+                if refresh:
+                    # Upstream's own copy is unusable: asking again on every read would cost two requests
+                    # each time, so it is left alone for a while (see _check_unparseable).
+                    self._unparseable[relpath] = time.monotonic()
+                    raise UpstreamError(f"{relpath} is not valid JSON: {exc}") from exc
+                if marked or attempt:
+                    if not self.can_fetch(remote):
+                        raise DamagedFile(relpath) from exc
+                    return self.get_json(relpath, remote=remote, refresh=True)  # one fresh copy
+                # not marked: the copy that was read is no longer the stored one; read the stored one
         self._unparseable.pop(relpath, None)
         self._json.put(relpath, value)
         return value
