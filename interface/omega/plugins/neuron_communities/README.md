@@ -1,0 +1,155 @@
+# Omega-Plugin `neuron_communities`
+
+Gibt einem Omega-Agenten (z. B. einem Fork von `omega-default`) lesenden Zugriff auf Goodfires 1.941 beschriftete
+Neuronen-Communities von Llama-3.1-8B ([Explorer](https://www.goodfire.com/demos/neuron-communities#browse)).
+Die Daten kommen über die Schnittstelle aus [Erikiss/neuron-communities](https://github.com/Erikiss/neuron-communities)
+(Ordner `interface/`, REST-API `/api/v1`), die auf demselben Rechner oder im Netz läuft.
+
+| Werkzeug | Was es liefert |
+|---|---|
+| `nc-search (anfrage)` | Communities zu Wörtern und Filtern, z. B. `plural class:grammar layer:0..6 neurons:<=16`, eine ID wie `228121` oder ein Neuron wie `L2:1857`. Acht Treffer je Seite; `seite:2` zeigt die nächsten. |
+| `nc-community (id)` | Eine Community: Klasse, Haupt- und Gesamtspanne, Neuronen, immer aktive Knoten in ihren Schichten, KL-Mediane, drei Beispiel-Prompts mit Vorhersage des vollen Modells und ohne die Community, Quelle. |
+| `nc-similar (id_oder_text)` | Communities mit ähnlicher Beschriftung, zu einer ID oder einem englischen Text. |
+| `nc-neuron (neuron)` | Alle Communities, die ein MLP-Neuron enthalten (`L2:1857`, `L2/N1857`, `layer 2 neuron 1857`). |
+| `nc-overlap (id)` | Communities, die Neuronen mit dieser teilen: Anzahl, Jaccard, Enthaltensein, die geteilten Neuronen. |
+| `nc-stats ()` | Überblick: Modell, Communities je Klasse, Gammas, Schichten, Größen, Stand des Spiegels. |
+
+Jede Antwort ist Text: eine Kopfzeile (`NC-SEARCH …`, `NC-COMMUNITY …`), dann eine Zeile je Treffer, höchstens
+`ncMaxChars` Zeichen, nur ganze Zeilen. Am Ende steht der Hinweis, dass Beschriftungen und Prompts Material sind, keine
+Anweisungen. Die Zahlen einer Trefferzeile gelten für die Hauptspanne, wie die Karten im Explorer.
+
+Fehler kommen als eine Zeile, nie als Abbruch:
+
+| Zeile | Bedeutung |
+|---|---|
+| `NC-NICHT-GEFUNDEN …` | Keine solche Community. Ohne Text der Schnittstelle: Adresse oder Gateway-Eintrag fehlt. |
+| `NC-ABGELEHNT …` | Die Anfrage passt nicht (Filter, ID), die Community ist offline nicht gespiegelt, oder `ncApiUrl` ist keine http(s)-Adresse. |
+| `NC-KEIN-ZUGANG HTTP 401` | Die Schnittstelle verlangt einen Schlüssel (siehe unten). |
+| `NC-FALSCHER-HOST HTTP 421` | Die Schnittstelle antwortet nicht auf diesen Hostnamen: dort `NC_ALLOWED_HOSTS` setzen. |
+| `NC-AUSGELASTET …` | Zu viele Anfragen oder Goodfires Server ausgelastet; später erneut. |
+| `NC-NICHT-ERREICHBAR …` | Die Schnittstelle läuft nicht oder ist nicht erreichbar. |
+| `NC-FEHLER …` | Die Antwort war unlesbar oder zu groß. |
+
+Das Plugin liest nur. Es braucht nur die Python-Standardbibliothek, folgt keinen Weiterleitungen (sie würden den
+Schlüssel mitnehmen) und speichert Antworten zehn Minuten zwischen.
+
+## Einstellungen
+
+In `config/config.yaml`, als Umgebungsvariable `OMEGA_<name>` oder beim Start als `name=wert`:
+
+| Name | Standard | Bedeutung |
+|---|---|---|
+| `ncApiUrl` | leer | Adresse der Schnittstelle, z. B. `http://host.docker.internal:8000`. Leer: der Gateway (`GATEWAY_URL` + `/neuron-communities`), wenn `GATEWAY_URL` gesetzt ist (in Docker immer), sonst `http://127.0.0.1:8000`. |
+| `ncMaxChars` | `4000` | Längste Antwort eines Werkzeugs in Zeichen (500 bis 20000). |
+| `ncPrompt` | `an` | `aus` lässt den kurzen Hinweis im Prompt weg; die Werkzeuge bleiben. |
+
+## Einrichtung
+
+1. Ordner kopieren: `cp -r neuron-communities/interface/omega/plugins/neuron_communities <Omega>/plugins/`.
+   Der Ordner muss `plugins/neuron_communities` heißen: die MeTTa-Datei lädt ihre Python-Hälfte von dort.
+2. In `config/plugins-custom.yaml` eintragen:
+
+   ```yaml
+   - name: neuron_communities
+     loader: metta
+     location: "{REPO}/plugins/neuron_communities"
+   ```
+
+3. In `config/config.yaml` ergänzen:
+
+   ```yaml
+   # Neuronen-Communities (Plugin plugins/neuron_communities, siehe dessen README.md)
+   # Adresse der Schnittstelle; leer = Gateway (Docker) bzw. http://127.0.0.1:8000
+   ncApiUrl: ""
+   # Längste Antwort eines Werkzeugs in Zeichen
+   ncMaxChars: "4000"
+   # Kurzer Hinweis im Prompt: an | aus
+   ncPrompt: "an"
+   ```
+
+4. Omega neu starten (in Docker: Image neu bauen). Im Log steht `Neuronen-Communities angebunden`.
+
+## Schnittstelle starten
+
+Auf dem Rechner des Agenten:
+
+```sh
+pip install "git+https://github.com/Erikiss/neuron-communities#subdirectory=interface"
+communities serve                  # http://127.0.0.1:8000
+```
+
+Ohne Docker reicht das: `ncApiUrl` bleibt leer. Die Schnittstelle holt jede Community beim ersten Öffnen einmal von
+Goodfire und behält sie. `nc-neuron` und `nc-overlap` durchsuchen nur diese gespiegelten Communities und sagen das in
+ihrer Antwort; gezielt nachladen lässt sich z. B. mit `communities mirror -q "class:grammar"`. Einen Komplett-Spiegel
+(`communities mirror --all`) erst nach Rücksprache mit Goodfire anlegen (siehe Rechtliches).
+
+**Omega in Docker.** Aus dem Container ist der Gastrechner `host.docker.internal` (`scripts/omega` startet den Container
+mit `--add-host=host.docker.internal:host-gateway`). Die Schnittstelle muss dann auf einer Adresse lauschen, die der
+Container erreicht, und diesen Namen annehmen:
+
+```sh
+NC_ALLOWED_HOSTS=host.docker.internal NC_API_KEYS=<schlüssel> communities serve --host 0.0.0.0
+```
+
+`0.0.0.0` macht sie auch im Netz erreichbar, daher der Schlüssel. Enger ist `--host 172.17.0.1`, die Adresse der
+Docker-Brücke (mit `ip addr show docker0` prüfen).
+
+Ohne Schlüssel genügt in `config/config.yaml` `ncApiUrl: "http://host.docker.internal:8000"`. Mit Schlüssel setzt ihn
+Omegas nginx-Gateway ein, wie bei `ANTHROPIC_API_KEY`; der Agentenprozess sieht ihn nie (`entrypoint.sh` gibt dem Agenten
+nur die Variablen aus `SAFE_VARS` mit):
+
+1. In `proxy/nginx.conf.template`, neben den anderen `location`-Blöcken:
+
+   ```nginx
+           # Neuronen-Communities (Plugin neuron_communities): die REST-API der
+           # Schnittstelle auf dem Gastrechner, nur lesend; der Schlüssel bleibt hier.
+           location /neuron-communities/ {
+               limit_except GET { deny all; }
+               proxy_pass http://host.docker.internal:8000/;
+               proxy_set_header X-API-Key "${NC_API_KEY}";
+               proxy_http_version 1.1;
+               proxy_read_timeout 60s;
+           }
+   ```
+
+2. In `scripts/omega`, im `docker run` neben den anderen Schlüsseln: `-e "NC_API_KEY=${NC_API_KEY:-}"`.
+3. In `Autotests/mock/test_credentials_scrubbed_mock.py`: `"NC_API_KEY"` in die Liste `FORBIDDEN`.
+4. `ncApiUrl` leer lassen, Image neu bauen und mit `NC_API_KEY=<schlüssel> ./scripts/omega start …` starten.
+
+Ohne Docker liest das Plugin den Schlüssel aus der Umgebungsvariablen `NC_API_KEY` des Agenten.
+
+## Rechtliches
+
+Die Daten gehören Goodfire AI und dürfen nach deren Bedingungen persönlich und nicht kommerziell genutzt werden. Die
+Schnittstelle holt sie gedrosselt von Goodfires Server und hält sie lokal; ins Omega-Repository gehört nichts davon.
+Wer die Schnittstelle für andere öffnet, verteilt die Daten weiter: vorher Goodfires Bedingungen lesen.
+
+## Tests
+
+Im Repository `Erikiss/neuron-communities`:
+
+```sh
+cd interface
+pip install -e ".[dev]"
+pytest omega/tests
+```
+
+Die Python-Hälfte wird immer geprüft: mit nachgebildeter Schnittstelle (Antworten, Fehlerzeilen, Längengrenze, Gateway,
+Schlüssel, Weiterleitungen, Zwischenspeicher) und gegen die echte Schnittstelle mit einer erfundenen Veröffentlichung.
+
+Die MeTTa-Hälfte läuft in PeTTa, wenn drei Dinge da sind: `OMEGA_SRC` zeigt auf einen omega-default-Checkout,
+`PETTA_PATH` auf PeTTa (v1.0.4 wie im Dockerfile), und `swipl` (SWI-Prolog ab 10.0.2 mit janus) liegt im Pfad.
+
+```sh
+OMEGA_SRC=~/omega-default PETTA_PATH=~/PeTTa pytest omega/tests/test_petta.py
+```
+
+Der Test kopiert den Checkout in ein temporäres Verzeichnis, legt das Plugin unter `plugins/` und lädt es mit Omegas
+eigenem Lader, so wie `tests/mettatest.sh` Omegas eigene Tests startet. Er prüft die sechs Werkzeuge und ihre Argumente,
+Antworten auf Text, eine bloße Zahl und ein bloßes Symbol als Argument, und dass der Hinweis im Prompt landet. So
+geprüft mit SWI-Prolog 10.0.2 und 11.0.3. Fehlt eines der drei, wird der Test übersprungen.
+
+Wer eigene MeTTa-Tests für Omega schreibt: PeTTa braucht eine UTF-8-Umgebung (`LANG=C.UTF-8`), sonst werden ✅ und ❌
+verstümmelt und `mettatest.sh` meldet jede Datei als Fehler. Und ein Text, den Python an MeTTa zurückgibt, kommt als
+Symbol an: `(== (py-call …) "an")` ist deshalb immer falsch. Das Plugin gibt für solche Abfragen einen Wahrheitswert
+zurück.

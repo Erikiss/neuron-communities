@@ -1,0 +1,437 @@
+// The page shell: header, language and colour scheme, the hash router (#q=…, #c/<id>, #n/L2:1857),
+// the API key, the glossary and the footer.  Plain ES modules, no build step; every URL is
+// relative, so the page also works behind a path prefix or a notebook's port proxy.
+
+import { api, configure, getApiKey, setApiKey } from './js/api.js';
+import { h, icon, replace, clear, isTyping, skeleton, showControls } from './js/dom.js';
+import { t, getLang, setLang } from './js/i18n.js';
+import { toast, initTooltips, promptDialog, openDialog, errorBox, closePopovers, hideTip, notice } from './js/ui.js';
+import { parseRoute, intendLink, navigate, takeIntent } from './js/state.js';
+import { createSearchView } from './js/search.js';
+import { communityPage } from './js/community.js';
+import { neuronPage } from './js/neuron.js';
+import { createMirrorStatus, rerenderMirror, onMirrorChange } from './js/mirror.js';
+
+const THEME_KEY = 'nc.theme';
+
+const $ = (id) => document.getElementById(id);
+const main = $('main');
+const searchHost = $('view-search');
+const pageHost = $('view-page');
+
+let info = null;
+let searchView = null;
+let page = null;
+let route = null;
+let searchScroll = 0;
+let backSteps = 0; // history entries between this page and the list (0: opened directly)
+let booted = false;
+let toInput = false; // "/" on a page: the list that comes next gets the focus in its search box
+
+if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+
+// Notebooks show this page in a frame, and so can any web page; a page of another site can also open
+// it in a window of its own (window.open).  Such a page can set the address (#c/<id>) as often as it
+// likes, and every community opened makes this server load its detail file, from Goodfire when it
+// is not mirrored.  There, a community or a neuron therefore opens by itself only where the page
+// went itself: a click on one of its links, its own code, or back and forward to an entry it opened.
+// Any other address shows a button that opens it.  The list (#q=...) reads only the index and opens
+// as always; a page in a tab of its own works as always.
+const STEERABLE = (() => {
+  try {
+    if (window.top !== window) return true; // in a frame
+  } catch {
+    return true; // a browser that does not say counts as a frame
+  }
+  try {
+    // opened by a page of another site: reading where that page is fails
+    return !!window.opener && window.opener.location.origin !== location.origin;
+  } catch {
+    return true;
+  }
+})();
+
+if (STEERABLE) {
+  // Runs after the handlers of the links themselves: a link whose default they prevented goes nowhere.
+  document.addEventListener('click', (ev) => {
+    if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    const a = ev.target instanceof Element ? ev.target.closest('a[href]') : null;
+    if (a instanceof HTMLAnchorElement && (!a.target || a.target === '_self') && !a.hasAttribute('download')) intendLink(a.href);
+  });
+}
+
+// --------------------------------------------------------------------------- theme
+
+function storedTheme() {
+  try {
+    return localStorage.getItem(THEME_KEY) || 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+function applyTheme(mode) {
+  const root = document.documentElement;
+  if (mode === 'light' || mode === 'dark') root.dataset.theme = mode;
+  else delete root.dataset.theme;
+  try {
+    if (mode === 'auto') localStorage.removeItem(THEME_KEY);
+    else localStorage.setItem(THEME_KEY, mode);
+  } catch {
+    /* not stored: this page only */
+  }
+}
+
+function cycleTheme() {
+  const order = ['auto', 'light', 'dark'];
+  const next = order[(order.indexOf(storedTheme()) + 1) % order.length];
+  applyTheme(next);
+  renderChrome();
+  toast(t('theme.now', { mode: t(`theme.${next}`) }));
+}
+
+// --------------------------------------------------------------------------- header and footer
+
+function safeUrl(u) {
+  try {
+    const url = new URL(String(u || ''));
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function renderChrome() {
+  const lang = getLang();
+  document.documentElement.lang = lang;
+  const skip = $('skip');
+  skip.textContent = t('skip');
+
+  $('brand-tag').textContent = t('brand.tag');
+  $('brand').setAttribute('aria-label', `${t('brand.name')} – ${t('brand.home')}`);
+
+  // links and toggles of the top bar
+  const theme = storedTheme();
+  const nav = $('topnav');
+  nav.setAttribute('aria-label', t('nav.label'));
+  const langGroup = h('div', { class: 'lang-toggle', role: 'group', 'aria-label': t('lang.label') },
+    ['de', 'en'].map((l) => h('button', {
+      type: 'button', class: 'lang-btn', lang: l, 'aria-pressed': String(l === lang),
+      title: l === 'de' ? 'Deutsch' : 'English', onclick: () => switchLang(l),
+    }, l.toUpperCase())));
+  replace(nav,
+    h('a', { class: 'navlink', href: 'docs', target: '_blank', rel: 'noopener', title: t('nav.apiTip') }, icon('code', 16), h('span', null, t('nav.api'))),
+    h('a', { class: 'navlink', href: 'llms.txt', target: '_blank', rel: 'noopener', title: t('nav.llmsTip') }, icon('doc', 16), h('span', null, 'llms.txt')),
+    h('button', { type: 'button', class: 'navlink', onclick: showGlossary, title: t('nav.glossaryTip') }, icon('help', 16), h('span', null, t('nav.glossary'))),
+    getApiKey() ? h('button', { type: 'button', class: 'iconbtn', onclick: manageKey, 'aria-label': t('key.manage'), title: t('key.manage') }, icon('key', 17)) : null,
+    langGroup,
+    h('button', {
+      type: 'button', class: 'iconbtn', onclick: cycleTheme,
+      'aria-label': `${t('theme.label')}: ${t(`theme.${theme}`)}`, title: `${t('theme.label')}: ${t(`theme.${theme}`)}`,
+    }, icon(theme === 'dark' ? 'moon' : theme === 'light' ? 'sun' : 'contrast', 17)));
+
+  // subtitle with the links from GET api/v1/info
+  const explorer = safeUrl(info && info.explorer_url) || 'https://www.goodfire.com/demos/neuron-communities';
+  const research = safeUrl(info && info.research_url);
+  const n = info && info.communities ? new Intl.NumberFormat(lang === 'de' ? 'de-DE' : 'en-US').format(info.communities) : '1,941';
+  replace($('subtitle'),
+    t('sub.text', { n, model: (info && info.model) || 'Llama-3.1-8B' }), ' ',
+    h('span', { class: 'sub-data' }, t('sub.data'), ' ', h('strong', null, 'Goodfire AI')), ' · ',
+    h('a', { href: explorer, target: '_blank', rel: 'noopener noreferrer' }, t('sub.explorer'), icon('external', 13)),
+    research ? [' · ', h('a', { href: research, target: '_blank', rel: 'noopener noreferrer' }, t('sub.research'), icon('external', 13))] : null);
+
+  // footer
+  replace($('attribution'), t('foot.attribution'));
+  const release = info && info.release_id ? info.release_id : null;
+  replace($('footer-links'),
+    release ? h('span', null, t('foot.release'), ' ', h('span', { class: 'mono' }, release)) : null,
+    release ? ' · ' : null,
+    h('a', { href: explorer, target: '_blank', rel: 'noopener noreferrer' }, t('sub.explorer'), icon('external', 12)),
+    research ? [' · ', h('a', { href: research, target: '_blank', rel: 'noopener noreferrer' }, t('sub.research'), icon('external', 12))] : null,
+    // relative links (they work behind a path prefix); openapi.json is the API's description on its own
+    ' · ', h('a', { href: 'docs', target: '_blank', rel: 'noopener', title: t('nav.apiTip') }, t('nav.api')),
+    ' · ', h('a', { href: 'openapi.json', target: '_blank', rel: 'noopener', title: t('nav.openapiTip') }, 'openapi.json'),
+    ' · ', h('a', { href: 'llms.txt', target: '_blank', rel: 'noopener' }, 'llms.txt'),
+    info && info.mcp ? [' · ', h('span', { title: t('foot.mcpTip') }, 'MCP: ', h('code', null, 'mcp'))] : null,
+    info && info.version ? [' · ', h('span', null, `v${info.version}`)] : null);
+  replace($('key-box'),
+    icon('key', 14), ' ',
+    getApiKey()
+      ? [h('span', null, t('key.stored')), ' ',
+         h('button', { type: 'button', class: 'linkbtn', onclick: () => askAndStoreKey() }, t('key.change')), ' · ',
+         h('button', { type: 'button', class: 'linkbtn', onclick: clearKey }, t('key.clear'))]
+      : h('button', { type: 'button', class: 'linkbtn', onclick: () => askAndStoreKey() }, t('key.enter')));
+
+}
+
+function switchLang(lang) {
+  if (lang === getLang()) return;
+  const y = window.scrollY;
+  setLang(lang);
+  renderChrome();
+  searchView?.onLang();
+  page?.rerender();
+  rerenderMirror();
+  if (page) document.title = `${page.title()} – ${t('brand.name')}`;
+  else document.title = t('doc.title');
+  window.scrollTo(0, y);
+}
+
+// --------------------------------------------------------------------------- API key
+
+function askKey() {
+  return promptDialog({
+    title: t('key.title'), text: t('key.text'), label: t('key.label'), type: 'password', okLabel: t('key.save'),
+  });
+}
+
+async function askAndStoreKey() {
+  const key = await askKey();
+  if (key) {
+    setApiKey(key);
+    toast(t('key.saved'), { kind: 'ok' });
+  }
+}
+
+function clearKey() {
+  setApiKey('');
+  toast(t('key.cleared'));
+}
+
+function manageKey() {
+  const dlg = openDialog({ title: t('key.manage'), cls: 'dialog-small' });
+  dlg.body.append(
+    h('p', { class: 'muted' }, t('key.storedLong')),
+    h('div', { class: 'dialog-actions' },
+      h('button', { type: 'button', class: 'btn', onclick: () => { dlg.close(); clearKey(); } }, t('key.clear')),
+      h('button', { type: 'button', class: 'btn btn-primary', onclick: () => { dlg.close(); askAndStoreKey(); } }, t('key.change'))));
+}
+
+configure({
+  askKey,
+  onKey: () => {
+    renderChrome();
+  },
+  onRateLimit: (s) => toast(s ? `${t('error.rateLimited')} – ${t('error.retryAfter', { s })}` : t('error.rateLimited'), { kind: 'warn', timeout: 6000 }),
+});
+
+// --------------------------------------------------------------------------- glossary
+
+async function showGlossary() {
+  const dlg = openDialog({ title: t('glossary.title'), cls: 'dialog-wide' });
+  dlg.body.appendChild(skeleton(6));
+  try {
+    const g = await api('api/v1/glossary', { params: { lang: getLang() } });
+    replace(dlg.body,
+      h('p', { class: 'muted small' }, t('glossary.intro')),
+      h('dl', { class: 'glossary' }, (g.terms || []).flatMap((x) => [h('dt', null, x.term), h('dd', null, x.text)])));
+  } catch (err) {
+    replace(dlg.body, errorBox(err));
+  }
+}
+
+// --------------------------------------------------------------------------- router
+
+const pageCtx = {
+  getInfo: () => info,
+  backHref: () => (searchView && searchView.hash ? searchView.hash() : '') || '#',
+  goBack: () => {
+    if (backSteps > 0) {
+      history.go(-backSteps);
+      return true;
+    }
+    return false;
+  },
+  onTitle: (title) => {
+    document.title = `${title} – ${t('brand.name')}`;
+    const active = document.activeElement;
+    if (!active || active === document.body || active === main) page?.focus();
+  },
+};
+
+function backNav() {
+  const a = h('a', { class: 'back', href: pageCtx.backHref() }, icon('back', 16), h('span', null, t('c.back')));
+  a.addEventListener('click', (ev) => {
+    if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    if (pageCtx.goBack()) ev.preventDefault();
+  });
+  return h('nav', { class: 'crumbs', 'aria-label': t('c.breadcrumb') }, a);
+}
+
+/** A community or neuron page; where others can steer, its history entry is noted as one the page opened. */
+function openPage(next) {
+  if (STEERABLE) {
+    try {
+      history.replaceState({ ...(history.state || {}), ncOwn: true }, '');
+    } catch {
+      /* not noted: back and forward to it ask again */
+    }
+  }
+  return next.name === 'community' ? communityPage(next.id, pageCtx) : neuronPage(next.ref, pageCtx);
+}
+
+/**
+ * In a frame (or a window another site opened), for an address the page did not go to itself: the
+ * community or neuron it names, as a button that opens it.  Nothing is requested before the click.
+ */
+function gatePage(next) {
+  const el = h('article', { class: 'view view-gate' });
+  const community = next.name === 'community';
+  const raw = String((community ? next.id : next.ref) || ''); // from the address: shown, never trusted
+  const name = showControls(raw.length > 40 ? `${raw.slice(0, 40)}…` : raw);
+  const title = () => (community ? `${t('gate.community')} #${name}` : `${t('n.kicker')} ${name}`);
+  const open = () => {
+    if (page !== gate) return;
+    gate.destroy();
+    page = openPage(next);
+    replace(pageHost, page.el);
+    main.focus({ preventScroll: true });
+    document.title = `${page.title()} – ${t('brand.name')}`;
+  };
+  const render = () => {
+    replace(el,
+      backNav(),
+      h('h1', { class: 'c-title', tabindex: '-1' }, title()),
+      notice('info', t('gate.title'),
+        h('p', null, t('gate.text')),
+        h('p', { class: 'notice-actions' },
+          h('button', { type: 'button', class: 'btn btn-primary', onclick: open },
+            community ? t('gate.openCommunity', { id: name }) : t('gate.openNeuron', { ref: name })))));
+  };
+  const gate = {
+    el,
+    title,
+    focus() {
+      el.querySelector('h1')?.focus({ preventScroll: true });
+    },
+    rerender: render,
+    reload() {
+      /* nothing was loaded: opening needs the click */
+    },
+    destroy() {},
+  };
+  render();
+  return gate;
+}
+
+function onRoute() {
+  const next = parseRoute(location.hash);
+  // where the page went itself (a click on its links, its own code), or an entry it opened before
+  const own = takeIntent() || !!(history.state && history.state.ncOwn);
+  closePopovers();
+  hideTip();
+  const from = route;
+  route = next;
+  const wantInput = toInput;
+  toInput = false;
+  if (next.name === 'search') {
+    backSteps = 0;
+    if (page) {
+      page.destroy();
+      page = null;
+    }
+    clear(pageHost);
+    pageHost.hidden = true;
+    searchHost.hidden = false;
+    searchView.show(next.params);
+    document.title = t('doc.title');
+    if (from && from.name !== 'search') {
+      // back from a community: the list is still there; restore where the reader was
+      requestAnimationFrame(() => {
+        window.scrollTo(0, searchScroll);
+        const link = wantInput ? null : searchView.lastCardLink();
+        if (wantInput) searchView.focusInput();
+        else if (link) link.focus({ preventScroll: true });
+        else main.focus({ preventScroll: true });
+      });
+    }
+    return;
+  }
+
+  // a community or a neuron
+  const known = history.state && typeof history.state.ncBack === 'number' ? history.state.ncBack : null;
+  if (known != null) backSteps = known;
+  else {
+    backSteps = !from ? 0 : from.name === 'search' ? 1 : backSteps > 0 ? backSteps + 1 : 0;
+    try {
+      history.replaceState({ ...(history.state || {}), ncBack: backSteps }, '');
+    } catch {
+      /* state not stored: "back" uses the link */
+    }
+  }
+  if (from && from.name === 'search') searchScroll = window.scrollY;
+  searchView.hide();
+  searchHost.hidden = true;
+  page?.destroy();
+  page = STEERABLE && !own ? gatePage(next) : openPage(next);
+  replace(pageHost, page.el);
+  pageHost.hidden = false;
+  window.scrollTo(0, 0);
+  main.focus({ preventScroll: true });
+  document.title = `${page.title()} – ${t('brand.name')}`;
+}
+
+// --------------------------------------------------------------------------- keyboard
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key !== '/' || ev.ctrlKey || ev.metaKey || ev.altKey || isTyping(ev.target)) return;
+  if (document.querySelector('dialog[open]')) return;
+  ev.preventDefault();
+  if (route && route.name !== 'search') {
+    toInput = true; // the list takes the focus to its search box when it is back (onRoute)
+    navigate((searchView && searchView.hash && searchView.hash()) || '#');
+  } else searchView?.focusInput();
+});
+
+$('skip').addEventListener('click', (ev) => {
+  ev.preventDefault(); // a hash link would be taken for a route
+  main.focus();
+  main.scrollIntoView();
+});
+
+$('brand').addEventListener('click', (ev) => {
+  if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+  if (route && route.name === 'search' && !location.hash) {
+    ev.preventDefault();
+    window.scrollTo(0, 0);
+  }
+});
+
+// --------------------------------------------------------------------------- start
+
+async function boot() {
+  applyTheme(storedTheme());
+  renderChrome();
+  replace(searchHost, h('div', { class: 'boot' }, h('p', { class: 'muted', role: 'status' }, t('boot.loading')), skeleton(5)));
+  try {
+    info = await api('api/v1/info');
+  } catch (err) {
+    replace(searchHost, errorBox(err, () => boot()));
+    return;
+  }
+  renderChrome();
+  clear(searchHost);
+  searchView = createSearchView({ getInfo: () => info });
+  searchHost.appendChild(searchView.el);
+  replace($('mirror-host'), createMirrorStatus(info));
+  if (!booted) {
+    booted = true;
+    window.addEventListener('hashchange', onRoute);
+    onMirrorChange((status) => {
+      // merged: GET api/v1/mirror may lack what GET api/v1/info says about mirror jobs (max_per_job, allowed)
+      if (status && info) info.mirror = { ...(info.mirror || {}), ...status };
+      if (route && route.name === 'search') searchView.refresh();
+    });
+    configure({
+      onKey: () => {
+        renderChrome();
+        if (route && route.name === 'search') searchView.refresh();
+        else page?.reload();
+      },
+    });
+  }
+  onRoute();
+}
+
+initTooltips();
+boot();

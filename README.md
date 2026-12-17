@@ -6,6 +6,8 @@ This repo finds small groups of MLP neurons in Llama-3.1-8B that work together. 
 
 [Explore the 1,941 labelled communities](https://goodfire.com/demos/neuron-communities), with prompts, interventions, and statistics.
 
+**Interface** (unofficial, in [`interface/`](interface/README.md), documented in German): search page, REST API, MCP server and command line for the published communities, plus an app and an Omega module that let agent swarms in an OmegaHive read them ([`interface/hive/`](interface/hive/README.md)), and a plugin for a single Omega agent ([`interface/omega/`](interface/omega/README.md)).
+
 ## How it works
 
 1. **Sample prompts** from FineWeb-Edu, Wikipedia, and FineMath. Remove duplicates and keep a separate held-out set for evaluation.

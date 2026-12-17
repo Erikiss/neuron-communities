@@ -1,0 +1,1245 @@
+"""Search over the communities: query language, filters, ranking, facets, paging.
+
+Everything runs in memory: the release has under two thousand communities, so a
+small BM25 index over their texts answers in milliseconds and needs no database.
+
+Query syntax (the search box of the web page, ``GET /api/v1/search?q=…``, the
+``search`` command and the MCP tool ``search_communities`` all accept it):
+
+==========================  ===========================================================
+``plural``                  word search, ranked; whole words first, then word starts
+``"for the first time"``    exact phrase, on word boundaries (``"art"`` does not find "start")
+``plural -verb``            must contain "plural", must not contain "verb"
+``suffix* OR ending``       prefix, OR (operators in capitals; ``or`` is an ordinary word)
+``NOT german``              exclude
+``'s'``, ``%``, ``->``      text with punctuation is searched as a substring
+``228121``, ``#c/228121``   open one community directly (``id:1,2,3`` for several)
+``L2:1857``, ``L2/N1857``   communities that contain this neuron (needs mirrored details)
+``class:grammar,topic``     filter by class (id or name: ``class:suppression``)
+``-class:topic``            leave classes out (also ``NOT class:topic``; only ``class`` can be negated)
+``gamma:64,256``            Leiden resolution(s)
+``neurons:<=16``            size of the main span (alias ``size:``); ``4..16``, ``>8``
+``layers:>=3``              number of layers in the main span
+``layer:10..14``            main span overlaps these layers (``span:`` = lies inside them)
+``prompts:>=1000``          held-out prompts explained
+``nec:>=1.5`` ``suff:<0.1`` median KL of the necessity / sufficiency test
+``curated:yes``             only the hand-curated topic communities
+``has:detail``              detail file is mirrored (``lacks:detail`` = not yet)
+``in:prompts``              also search the prompt texts of mirrored communities (``in:labels``: labels only)
+``sort:prompts``            relevance, prompts, neurons, layers, layer, nec, suff, name, id, random
+``seed:7``                  the order of ``sort:random``; without it a seed is drawn and named in the notes
+``match:substring``         how bare terms match: words (default), substring or regex
+==========================  ===========================================================
+
+Filters must be written without a space after the colon; inside quotes they are text.  An unknown
+filter (``frobnicate:1``) and a reversed range (``layer:14..10``) are errors, not empty results.  In
+ranges ``>`` and ``<`` are strict, ``>=`` and ``<=`` include the bound.
+
+Limits keep every search cheap: a query has at most 1,000 characters and 64 different terms, a filter
+value at most 200 characters, and the regular expressions of one search (of a whole batch of
+searches) may match for ``Settings.regex_seconds`` (``NC_REGEX_SECONDS``, 2 s) in total.
+"""
+
+from __future__ import annotations
+
+import bisect
+import copy
+import math
+import random as _random
+import re
+import secrets
+import time
+import unicodedata
+from collections import Counter
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from typing import Annotated, Any, Literal
+
+import regex
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .models import CommunitySummary, NeuronRef, parse_neuron
+
+try:  # the parser of the standard re module (private since Python 3.11), used to vet regex patterns
+    from re import _parser as _re_parser
+except ImportError:  # pragma: no cover - Python 3.10
+    import sre_parse as _re_parser  # type: ignore[no-redef]
+
+SortKey = Literal["relevance", "prompts", "neurons", "layers", "layer", "nec", "suff", "name", "id", "random"]
+SORT_KEYS: tuple[str, ...] = (
+    "relevance",
+    "prompts",
+    "neurons",
+    "layers",
+    "layer",
+    "nec",
+    "suff",
+    "name",
+    "id",
+    "random",
+)
+SCOPES: tuple[str, ...] = ("labels", "prompts")
+MATCH_MODES: tuple[str, ...] = ("words", "substring", "regex")
+
+#: Natural direction of each sort key (True = largest first).
+_DESC_DEFAULT = {
+    "relevance": True,
+    "prompts": True,
+    "neurons": True,
+    "layers": True,
+    "layer": False,
+    "nec": True,
+    "suff": False,
+    "name": False,
+    "id": False,
+    "random": False,
+}
+
+#: Limits of one search, so that no request can keep a worker busy for long.
+MAX_QUERY_CHARS = 1000
+#: Different text terms (words, phrases, prefixes, ...) in one query; repeated terms count once.
+MAX_TERMS = 64
+#: Length of one filter value (``class:…``) and of every text in the structured fields.
+MAX_VALUE_CHARS = 200
+#: Entries of the structured lists: ids, neuron references, and classes / gammas / scopes.
+MAX_IDS = 2000
+MAX_NEURON_REFS = 200
+MAX_LIST_ITEMS = 64
+#: Length of one regular expression.
+MAX_REGEX_CHARS = 200
+#: Items the regex engine may lay out for counted repeats when it compiles a pattern: it writes
+#: ``(?:a{100}){100}`` out as 10,000 items, which costs memory.
+MAX_REGEX_UNROLL = 2000
+#: Matching time the regular expressions of one search may take in total, unless the caller passes
+#: its own (the service passes ``Settings.regex_seconds``, which has the same default).
+DEFAULT_REGEX_SECONDS = 2.0
+
+_Value = Annotated[str, Field(max_length=MAX_VALUE_CHARS)]
+
+#: Structured lower / upper bounds that must not be reversed.
+_RANGES = (
+    ("min_neurons", "max_neurons"),
+    ("min_layers", "max_layers"),
+    ("layer_from", "layer_to"),
+    ("min_prompts", "max_prompts"),
+    ("min_nec", "max_nec"),
+    ("min_suff", "max_suff"),
+)
+
+
+# --------------------------------------------------------------------------- the request
+
+
+class SearchQuery(BaseModel):
+    """One search: free text plus structured filters.  Inline filters in ``q`` fill the same fields.
+
+    Unknown fields are refused (a misspelt field must not silently widen the search), and every text
+    and list has a maximum length, so a request stays small.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    q: str = Field(
+        default="",
+        max_length=MAX_QUERY_CHARS,
+        description="free text, ids, neurons and inline filters (at most 1,000 characters, 64 terms)",
+    )
+    ids: list[_Value] | None = Field(default=None, max_length=MAX_IDS)
+    classes: list[_Value] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    exclude_classes: list[_Value] | None = Field(
+        default=None,
+        max_length=MAX_LIST_ITEMS,
+        description="classes to leave out (id or name), like -class: in the query",
+    )
+    gammas: list[int] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    min_neurons: int | None = None
+    max_neurons: int | None = None
+    min_layers: int | None = None
+    max_layers: int | None = None
+    #: The main span overlaps ``layer_from``..``layer_to`` (``span_within``: lies inside it).
+    layer_from: int | None = None
+    layer_to: int | None = None
+    span_within: bool = False
+    min_prompts: int | None = None
+    max_prompts: int | None = None
+    min_nec: float | None = None
+    max_nec: float | None = None
+    min_suff: float | None = None
+    max_suff: float | None = None
+    curated: bool | None = None
+    mirrored: bool | None = None
+    neurons: list[_Value] | None = Field(
+        default=None,
+        max_length=MAX_NEURON_REFS,
+        description="neuron references the community must contain, e.g. L2:1857",
+    )
+    scopes: list[_Value] | None = Field(
+        default=None,
+        max_length=8,
+        description="labels (the default) or prompts: prompts also searches the prompt texts of mirrored "
+        "communities, besides the labels",
+    )
+    match: str = Field(default="words", max_length=MAX_VALUE_CHARS)
+    sort: str = Field(default="relevance", max_length=MAX_VALUE_CHARS)
+    desc: bool | None = None
+    limit: int = Field(default=20, ge=0)
+    offset: int = Field(default=0, ge=0)
+    #: Order of ``sort=random``; without one the search draws a seed and names it in its notes.
+    seed: int | None = None
+    facets: bool = True
+
+    @field_validator("sort")
+    @classmethod
+    def _sort(cls, v: str) -> str:
+        v = (v or "relevance").strip().lower()
+        if v not in SORT_KEYS:
+            raise ValueError(f"unknown sort {v!r}; use one of {', '.join(SORT_KEYS)}")
+        return v
+
+    @field_validator("match")
+    @classmethod
+    def _match(cls, v: str) -> str:
+        v = (v or "words").strip().lower()
+        if v not in MATCH_MODES:
+            raise ValueError(f"unknown match mode {v!r}; use one of {', '.join(MATCH_MODES)}")
+        return v
+
+    @field_validator("scopes")
+    @classmethod
+    def _scopes(cls, v: list[str] | None) -> list[str] | None:
+        """``labels`` = the labels only; ``prompts`` = the prompt texts as well as the labels."""
+        if v is None:
+            return None
+        out = []
+        for s in v:
+            s = s.strip().lower()
+            if s not in SCOPES:
+                raise ValueError(f"unknown search scope {s!r}; use labels and/or prompts")
+            if s not in out:
+                out.append(s)
+        if "prompts" in out:
+            return ["labels", "prompts"]  # the prompt texts are searched in addition to the labels
+        return out or None
+
+    @model_validator(mode="after")
+    def _no_reversed_ranges(self) -> SearchQuery:
+        for low, high in _RANGES:
+            lo, hi = getattr(self, low), getattr(self, high)
+            if lo is not None and hi is not None and lo > hi:
+                raise ValueError(f"{low} ({lo}) is larger than {high} ({hi}); nothing could match")
+        return self
+
+
+class PromptMatch(BaseModel):
+    prompt_id: str
+    snippet: str
+
+
+class SearchHit(BaseModel):
+    community: CommunitySummary
+    score: float | None = None
+    #: Fields the text matched in (name, description, taxonomy, class, example, prompts).
+    matched: list[str] = Field(default_factory=list)
+    #: A piece of the best matching text with the match marked «like this».
+    snippet: str | None = None
+    prompts: list[PromptMatch] = Field(default_factory=list)
+
+
+class SearchResponse(BaseModel):
+    query: SearchQuery
+    total: int
+    offset: int
+    limit: int
+    next_offset: int | None = None
+    hits: list[SearchHit] = Field(default_factory=list)
+    #: Counts over all matches (not only this page): class id -> n, gamma -> n.
+    facets: dict[str, dict[str, int]] = Field(default_factory=dict)
+    notes: list[str] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- texts
+
+
+@dataclass
+class Doc:
+    """The searchable texts of one community, by field."""
+
+    cid: str
+    fields: dict[str, str]
+    #: Prompt texts (only for mirrored communities, only when the prompts scope is used).
+    prompts: list[tuple[str, str]] = field(default_factory=list)
+
+
+#: Weight of each field in the ranking.
+FIELD_WEIGHTS: dict[str, float] = {
+    "name": 3.0,
+    "taxonomy": 1.5,
+    "description": 1.5,
+    "class": 1.0,
+    "tokens": 0.7,
+    "example": 0.5,
+}
+
+_WORD = re.compile(r"\w+", re.UNICODE)
+
+
+def fold(text: str) -> str:
+    """Lower case, accents removed, whitespace collapsed: the form all matching works on."""
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return " ".join(text.lower().split())
+
+
+def words(text: str) -> list[str]:
+    return _WORD.findall(fold(text))
+
+
+# --------------------------------------------------------------------------- regular expressions
+
+
+class RegexBudget:
+    """The matching time the regular expressions of one search may take, shared by all of its regex calls.
+
+    Every call gets the time that is left as its timeout; a call that runs out raises ValueError.
+    ``per`` names what shares the budget in that message (a batch shares one between its searches).
+    """
+
+    def __init__(self, seconds: float = DEFAULT_REGEX_SECONDS, *, per: str = "one search") -> None:
+        self.seconds = float(seconds)
+        self.spent = 0.0
+        self.per = per
+
+    def search(self, rx: regex.Pattern[str], text: str) -> regex.Match[str] | None:
+        left = self.seconds - self.spent
+        if left <= 0:
+            raise self._too_slow(rx)
+        started = time.perf_counter()
+        try:
+            return rx.search(text, timeout=left)
+        except TimeoutError:
+            raise self._too_slow(rx) from None
+        finally:
+            self.spent += time.perf_counter() - started
+
+    def _too_slow(self, rx: regex.Pattern[str]) -> ValueError:
+        return ValueError(
+            f"regex: {rx.pattern!r} is too slow on this data ({self.per} may match for {self.seconds:g} s "
+            "in total); simplify it, e.g. avoid nested repeats such as (a+)+ or (a|aa)+"
+        )
+
+
+_REGEX_CACHE: dict[str, regex.Pattern[str]] = {}
+
+
+def _regex(pattern: str) -> regex.Pattern[str]:
+    """Compile a user's pattern (standard ``re`` syntax) for matching with a timeout."""
+    rx = _REGEX_CACHE.get(pattern)
+    if rx is None:
+        if len(pattern) > MAX_REGEX_CHARS:
+            raise ValueError(f"regex: pattern longer than {MAX_REGEX_CHARS} characters")
+        try:
+            tree = _re_parser.parse(pattern)
+        except re.error as exc:
+            raise ValueError(f"regex: {exc}") from None
+        except RecursionError:
+            raise ValueError("regex: the pattern nests too deeply") from None
+        if _unrolled(tree) > MAX_REGEX_UNROLL:
+            raise ValueError(
+                f"regex: the counted repeats ({{m}}, {{m,n}}) of {pattern!r} are too large; "
+                f"they may add up to {MAX_REGEX_UNROLL:,} repetitions"
+            )
+        try:
+            rx = regex.compile(pattern, regex.IGNORECASE, cache_pattern=False)
+        except regex.error as exc:
+            raise ValueError(f"regex: {exc}") from None
+        if len(_REGEX_CACHE) >= 64:
+            _REGEX_CACHE.clear()
+        _REGEX_CACHE[pattern] = rx
+    return rx
+
+
+def _unrolled(items: Any) -> int:
+    """How many items the regex engine lays out for a parsed pattern: a counted repeat writes its body out
+    once per required repetition (``{m}``, ``{m,n}``, ``{m,}``: m times), nested repeats multiply."""
+    total = 0
+    for op, av in items:
+        name = str(op)
+        if name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
+            low, _high, body = av
+            total += (low + 1) * _unrolled(body)
+        elif name == "SUBPATTERN":
+            total += _unrolled(av[-1])
+        elif name == "BRANCH":
+            total += sum(_unrolled(b) for b in av[1])
+        elif name in ("ASSERT", "ASSERT_NOT"):
+            total += _unrolled(av[1])
+        elif name == "ATOMIC_GROUP":
+            total += _unrolled(av)
+        elif name == "GROUPREF_EXISTS":
+            total += sum(_unrolled(b) for b in av[1:] if b is not None)
+        else:
+            total += 1
+        if total > MAX_REGEX_UNROLL:
+            break
+    return total
+
+
+# --------------------------------------------------------------------------- parsing
+
+
+@dataclass
+class Term:
+    text: str
+    kind: str  # word | prefix | phrase | substring | regex
+    negate: bool = False
+
+    @property
+    def key(self) -> tuple[str, str]:
+        """What makes two terms the same term."""
+        return self.kind, self.text
+
+
+@dataclass
+class ParsedQuery:
+    #: Groups of alternatives: every group must match (AND), inside a group one term is enough (OR).
+    groups: list[list[Term]] = field(default_factory=list)
+    excluded: list[Term] = field(default_factory=list)
+    query: SearchQuery = field(default_factory=SearchQuery)
+    #: Remarks for the caller's notes, e.g. the seed drawn for ``sort:random``.
+    notes: list[str] = field(default_factory=list)
+    #: The matching time that the regular expressions of this search may still take.
+    regex: RegexBudget = field(default_factory=RegexBudget)
+
+    @property
+    def has_text(self) -> bool:
+        return bool(self.groups)
+
+    @property
+    def terms(self) -> list[Term]:
+        """Every term of the groups (not the excluded ones), each once."""
+        return list({t.key: t for g in self.groups for t in g}.values())
+
+
+def _number(text: str, cast: Callable[[str], Any]) -> Any:
+    x = cast(text)
+    if x != x:  # NaN: never in range
+        raise ValueError(text)
+    return x
+
+
+def _split_range(v: str) -> tuple[str, str] | None:
+    """``a..b``, ``a–b`` or ``a-b`` (either side may be empty) -> the two sides; None when ``v`` is no range."""
+    for sep in ("..", "–"):
+        i = v.find(sep)
+        if i >= 0:
+            return v[:i].strip(), v[i + len(sep) :].strip()
+    i = v.find("-", 1)  # a leading "-" is the sign of the first number
+    if i > 0 and v[i + 1 : i + 2].isdigit():
+        return v[:i].strip(), v[i + 1 :].strip()
+    return None
+
+
+def _bounds(value: str, name: str, cast: Callable[[str], Any] = int) -> tuple[Any, Any]:
+    """``>=3``, ``<5``, ``3..8``, ``3-8``, ``..8``, ``4`` -> (low, high), both inclusive.
+
+    ``>`` and ``<`` are strict: a whole-number bound moves by one, a decimal bound to the next float, so
+    ``nec:>1.5`` leaves out a median of exactly 1.5.  A reversed range is an error.
+    """
+    v = value.strip()
+    try:
+        for op in (">=", "<=", ">", "<", "="):
+            if v.startswith(op):
+                x = _number(v[len(op) :], cast)
+                if op == ">=":
+                    return x, None
+                if op == "<=":
+                    return None, x
+                if op == ">":
+                    return (x + 1 if cast is int else math.nextafter(x, math.inf)), None
+                if op == "<":
+                    return None, (x - 1 if cast is int else math.nextafter(x, -math.inf))
+                return x, x
+        sides = _split_range(v)
+        if sides is None:
+            x = _number(v, cast)
+            return x, x
+        lo = _number(sides[0], cast) if sides[0] else None
+        hi = _number(sides[1], cast) if sides[1] else None
+    except ValueError:
+        raise ValueError(f"{name}: cannot read {value!r} (use e.g. 8, >=8, <8 or 4..16)") from None
+    if lo is not None and hi is not None and lo > hi:
+        raise ValueError(f"{name}: the range {value!r} is reversed; write {sides[1]}..{sides[0]}")
+    return lo, hi
+
+
+def _yes(value: str, name: str) -> bool:
+    v = value.strip().lower()
+    if v in ("1", "yes", "y", "true", "on", "ja"):
+        return True
+    if v in ("0", "no", "n", "false", "off", "nein"):
+        return False
+    raise ValueError(f"{name}: use yes or no, not {value!r}")
+
+
+def _int_list(value: str, name: str) -> list[int]:
+    out = []
+    for part in value.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            out.append(int(part))
+        except ValueError:
+            raise ValueError(f"{name}: {part!r} is not a number") from None
+    if not out:
+        raise ValueError(f"{name}: no value given")
+    return out
+
+
+def _resolve_classes(values: Iterable[str], class_id: Callable[[str], str | None] | None) -> list[str]:
+    """Class ids for ids, names or aliases (``grammar``, ``Token suppression``, ``suppression``)."""
+    out: list[str] = []
+    for v in values:
+        v = v.strip()
+        if not v:
+            continue
+        cid = class_id(v) if class_id else v
+        if cid is None:
+            raise ValueError(f"class: unknown class {v!r}")
+        if cid not in out:
+            out.append(cid)
+    return out
+
+
+def _extend(q: SearchQuery, name: str, values: list[Any]) -> None:
+    """Append to a list field of ``q`` in place (a long query must not copy the list again for every token)."""
+    current = getattr(q, name)
+    if current is None:
+        setattr(q, name, list(values))
+    else:
+        current.extend(values)
+
+
+FILTER_KEYS = (
+    "id",
+    "class",
+    "cls",
+    "gamma",
+    "neurons",
+    "size",
+    "layers",
+    "layer",
+    "span",
+    "prompts",
+    "nec",
+    "suff",
+    "curated",
+    "has",
+    "lacks",
+    "neuron",
+    "in",
+    "sort",
+    "seed",
+    "match",
+)
+#: The only filter that can be negated (``-class:topic``, ``NOT class:topic``).
+_NEGATABLE = ("class", "cls")
+
+_TOKEN = re.compile(r'(-?)"([^"]*)"|(\S+)')
+_NEURON_SHAPE = re.compile(r"^L\d{1,3}(?::|/N|_N|\.)\d{1,6}$", re.IGNORECASE)
+_ID_SHAPE = re.compile(r"^(?:#c/|#|c/)?(\d{1,10})$")
+#: ``key:value`` or ``-key:value`` where the key is a word of letters: a filter, or a mistyped one.
+_FILTER_SHAPE = re.compile(r"(-?)([^\W\d_]+):(.*)", re.DOTALL)
+
+
+def _unknown_filter(key: str, val: str) -> bool:
+    """``frobnicate:1`` reads as a filter; ``http://x``, ``std::map``, ``Q:A`` and ``note:`` read as text."""
+    return len(key) > 1 and bool(val) and not val.startswith(("/", ":", "\\"))
+
+
+def apply_filter(
+    q: SearchQuery,
+    key: str,
+    val: str,
+    class_id: Callable[[str], str | None] | None = None,
+    *,
+    negate: bool = False,
+) -> None:
+    """Set the field of ``q`` that the inline filter ``key:val`` names (raises ValueError on a bad value).
+
+    ``negate`` (``-key:val``, ``NOT key:val``) leaves the named classes out; no other filter can be negated.
+    """
+    key = key.lower()
+    if negate and key not in _NEGATABLE:
+        raise ValueError(f"-{key}: only class can be negated (e.g. -class:grammar)")
+    if not val:
+        raise ValueError(f"{key}: no value given (write the value right after the colon, e.g. {key}:…)")
+    if len(val) > MAX_VALUE_CHARS:
+        raise ValueError(f"{key}: the value is longer than {MAX_VALUE_CHARS} characters")
+    if key == "id":
+        _extend(q, "ids", [v.strip().lstrip("#") for v in val.split(",") if v.strip()])
+    elif key in _NEGATABLE:
+        _extend(q, "exclude_classes" if negate else "classes", _resolve_classes(val.split(","), class_id))
+    elif key == "gamma":
+        _extend(q, "gammas", _int_list(val, "gamma"))
+    elif key in ("neurons", "size"):
+        q.min_neurons, q.max_neurons = _bounds(val, key)
+    elif key == "layers":
+        q.min_layers, q.max_layers = _bounds(val, key)
+    elif key in ("layer", "span"):
+        lo, hi = _bounds(val, key)
+        q.layer_from, q.layer_to = lo, hi
+        q.span_within = key == "span"
+    elif key == "prompts":
+        q.min_prompts, q.max_prompts = _bounds(val, key)
+    elif key == "nec":
+        q.min_nec, q.max_nec = _bounds(val, key, float)
+    elif key == "suff":
+        q.min_suff, q.max_suff = _bounds(val, key, float)
+    elif key == "curated":
+        q.curated = _yes(val, key)
+    elif key in ("has", "lacks"):
+        if val.lower() not in ("detail", "details", "mirrored", "mirror"):
+            raise ValueError(f"{key}: only 'detail' is known (has:detail = detail file is mirrored)")
+        q.mirrored = key == "has"
+    elif key == "neuron":
+        parse_neuron(val)  # validates
+        _extend(q, "neurons", [val])
+    elif key == "in":
+        q.scopes = SearchQuery._scopes([s for s in val.split(",") if s.strip()])
+    elif key == "sort":
+        q.sort = SearchQuery._sort(val)
+    elif key == "seed":
+        try:
+            q.seed = int(val)
+        except ValueError:
+            raise ValueError(f"seed: {val!r} is not a whole number") from None
+    elif key == "match":
+        q.match = SearchQuery._match(val)
+    else:  # pragma: no cover - guarded by FILTER_KEYS
+        raise ValueError(f"unknown filter {key!r}")
+
+
+def parse_query(
+    query: SearchQuery,
+    class_id: Callable[[str], str | None] | None = None,
+    is_id: Callable[[str], bool] | None = None,
+    *,
+    regex_seconds: float | None = None,
+    regex_budget: RegexBudget | None = None,
+) -> ParsedQuery:
+    """Split ``query.q`` into text terms and inline filters (the filters are applied to a copy of ``query``).
+
+    ``#228121`` and ``c/228121`` always name a community; a bare number does only when ``is_id`` says
+    such a community exists (otherwise it is searched as text).  Repeated terms count once.
+
+    ``regex_seconds`` is the matching time the regular expressions of this search may take in total
+    (default :data:`DEFAULT_REGEX_SECONDS`); pass ``regex_budget`` instead to share one budget between
+    several searches.  ``sort:random`` without a seed draws one and names it in ``notes``.
+    """
+    text = query.q or ""
+    if len(text) > MAX_QUERY_CHARS:
+        raise ValueError(f"the query has {len(text):,} characters; at most {MAX_QUERY_CHARS:,} are allowed")
+    q = query.model_copy(deep=True)
+    q.q = ""
+    if class_id is not None:
+        # structured classes (REST ``class=``, request bodies) take ids, names and aliases like ``class:``
+        if q.classes:
+            q.classes = _resolve_classes(q.classes, class_id)
+        if q.exclude_classes:
+            q.exclude_classes = _resolve_classes(q.exclude_classes, class_id)
+    budget = regex_budget or RegexBudget(DEFAULT_REGEX_SECONDS if regex_seconds is None else regex_seconds)
+    parsed = ParsedQuery(query=q, regex=budget)
+    pending_or = False
+    pending_not = False
+    for m in _TOKEN.finditer(text):
+        neg_quote, quoted, bare = m.group(1), m.group(2), m.group(3)
+        term: Term | None = None
+        if quoted is not None:
+            folded = fold(quoted)
+            if not folded:
+                continue
+            if q.match == "regex":
+                term = Term(quoted, "regex", negate=bool(neg_quote))
+            else:
+                term = Term(
+                    folded, "substring" if q.match == "substring" else "phrase", negate=bool(neg_quote)
+                )
+        else:
+            tok = bare
+            if tok == "OR":
+                pending_or = bool(parsed.groups)
+                continue
+            if tok == "NOT":
+                pending_not = True
+                continue
+            negate, pending_not = pending_not, False
+            # inline filter key:value (no space after the colon); -class:… and NOT class:… leave classes out
+            fm = None if _NEURON_SHAPE.match(tok) else _FILTER_SHAPE.fullmatch(tok)
+            if fm is not None:
+                minus, key, val = fm.groups()
+                if key.lower() in FILTER_KEYS:
+                    apply_filter(q, key, val, class_id, negate=negate or bool(minus))
+                    continue
+                if q.match != "regex" and _unknown_filter(key, val):
+                    raise ValueError(
+                        f"unknown filter {key + ':'!r} in {tok!r}; the filters are "
+                        f"{', '.join(k + ':' for k in FILTER_KEYS)} (to search for the text itself, "
+                        "put it in quotes)"
+                    )
+            if not negate:  # a negated neuron or id is text, like -L2:1857
+                if _NEURON_SHAPE.match(tok):
+                    _extend(q, "neurons", [tok])
+                    continue
+                idm = _ID_SHAPE.match(tok)
+                if idm and (tok.startswith(("#", "c/")) or (is_id is not None and is_id(idm.group(1)))):
+                    _extend(q, "ids", [idm.group(1)])
+                    continue
+            if tok.startswith("-") and len(tok) > 1 and (tok[1].isalnum() or tok[1] == '"'):
+                negate, tok = True, tok[1:]
+            if q.match == "regex":
+                term = Term(tok, "regex", negate)
+            elif q.match == "substring" or not _WORD.fullmatch(tok.rstrip("*")):
+                if tok.endswith("*") and _WORD.fullmatch(tok[:-1] or "-"):
+                    term = Term(fold(tok[:-1]), "prefix", negate)
+                else:
+                    term = Term(fold(tok), "substring", negate)
+            elif tok.endswith("*"):
+                term = Term(fold(tok[:-1]), "prefix", negate)
+            else:
+                term = Term(fold(tok), "word", negate)
+        if term is None or not term.text:
+            continue
+        if pending_not:
+            term.negate = True
+            pending_not = False
+        if term.negate:
+            parsed.excluded.append(term)
+            pending_or = False
+            continue
+        if pending_or and parsed.groups:
+            parsed.groups[-1].append(term)
+        else:
+            parsed.groups.append([term])
+        pending_or = False
+    _merge_repeats(parsed)
+    distinct = {t.key for g in parsed.groups for t in g} | {t.key for t in parsed.excluded}
+    if len(distinct) > MAX_TERMS:
+        raise ValueError(
+            f"the query has {len(distinct)} different search terms; at most {MAX_TERMS} are allowed"
+        )
+    if q.sort == "random" and q.seed is None:
+        q.seed = secrets.randbelow(1_000_000)
+        parsed.notes.append(f"random order, seed {q.seed}; add seed:{q.seed} to repeat it")
+    return parsed
+
+
+def _merge_repeats(parsed: ParsedQuery) -> None:
+    """Count a repeated term once: inside a group, as a whole group, and among the excluded terms."""
+    groups: list[list[Term]] = []
+    seen: set[frozenset[tuple[str, str]]] = set()
+    for group in parsed.groups:
+        unique = list({t.key: t for t in group}.values())
+        signature = frozenset(t.key for t in unique)
+        if signature not in seen:
+            seen.add(signature)
+            groups.append(unique)
+    parsed.groups = groups
+    parsed.excluded = list({t.key: t for t in parsed.excluded}.values())
+
+
+# --------------------------------------------------------------------------- matching one term
+
+
+def _is_word(ch: str) -> bool:
+    """The character class ``\\w`` of the re module (letters, digits and the underscore of any script)."""
+    return ch.isalnum() or ch == "_"
+
+
+def _bounded(needle: str, *, end: bool = True) -> Callable[[str], bool]:
+    """Does a text contain ``needle`` beginning (and, with ``end``, stopping) on a word boundary wherever its
+    first (last) character is part of a word?  ``art`` is not found in ``start``, ``'s`` is in ``team's``.
+
+    The same as the pattern ``(?<!\\w)needle(?!\\w)``, but it jumps from one occurrence to the next with
+    ``str.find``, which stays fast on long texts.
+    """
+    n = len(needle)
+    check_start = _is_word(needle[0])
+    check_end = end and _is_word(needle[-1])
+
+    def test(text: str) -> bool:
+        i = text.find(needle)
+        while i >= 0:
+            if (not check_start or i == 0 or not _is_word(text[i - 1])) and (
+                not check_end or i + n == len(text) or not _is_word(text[i + n])
+            ):
+                return True
+            i = text.find(needle, i + 1)
+        return False
+
+    return test
+
+
+def _folded_test(term: Term, budget: RegexBudget) -> Callable[[str], bool]:
+    """Does a folded text contain ``term``?  Words and phrases on word boundaries, prefixes at word starts."""
+    needle = term.text
+    if term.kind == "regex":
+        rx = _regex(needle)
+        return lambda text: budget.search(rx, text) is not None
+    if term.kind == "substring":
+        return lambda text: needle in text
+    return _bounded(needle, end=term.kind != "prefix")
+
+
+@dataclass
+class _Prepared:
+    """A term made ready for one search: looked up, expanded and compiled once, not once per community."""
+
+    term: Term
+    #: Does a folded text (a label field, a prompt) contain the term?
+    test: Callable[[str], bool]
+    #: Word and prefix terms: community id -> (BM25 score over the labels, bit mask of the fields matched).
+    scores: dict[str, tuple[float, int]] | None = None
+
+
+# --------------------------------------------------------------------------- the index
+
+
+class SearchIndex:
+    """BM25 over the texts of every community, plus filters, sorting and facets.
+
+    Word and prefix terms are looked up in an inverted index (word -> communities), so a search costs time
+    in proportion to the matches of its words, not to the number of communities times its terms.
+    """
+
+    k1 = 1.2
+    b = 0.75
+
+    def __init__(self, docs: Iterable[Doc]):
+        self.docs: dict[str, Doc] = {}
+        self._len: dict[str, float] = {}
+        self._df: Counter[str] = Counter()
+        self._folded: dict[str, dict[str, str]] = {}
+        #: word -> {community id: (field-weighted term frequency, bit mask of the fields it occurs in)}
+        self._postings: dict[str, dict[str, tuple[float, int]]] = {}
+        #: field name -> its bit in those masks (in the order the fields first appear)
+        self._bits: dict[str, int] = {}
+        #: Prompt texts of a community, each filled when a search first needs it:
+        #: folded and joined by newlines (a folded text has none, so no phrase or substring matches across two
+        #: prompts), their distinct words as " word word … " (for word and prefix terms), and one by one
+        #: (for regular expressions).
+        self._prompt_blob: dict[str, str] = {}
+        self._prompt_words: dict[str, str] = {}
+        self._prompt_list: dict[str, list[str]] = {}
+        #: Words whose postings this index may change in place: all of them (None) in an index made from
+        #: scratch; in a copy made by :meth:`updated` only those it copied (it shares the others).
+        self._own: set[str] | None = None
+        for d in docs:
+            self._add(d)
+        self._refresh()
+
+    def _refresh(self) -> None:
+        self._avg = (sum(self._len.values()) / len(self._len)) if self._len else 1.0
+        self._vocab = sorted(self._df)
+        self._norm = {
+            cid: self.k1 * (1 - self.b + self.b * length / self._avg) for cid, length in self._len.items()
+        }
+
+    def _add(self, d: Doc) -> None:
+        self.docs[d.cid] = d
+        folded: dict[str, str] = {}
+        found: dict[str, list[Any]] = {}  # word -> [weighted term frequency, field mask]
+        length = 0.0
+        for name, text in d.fields.items():
+            if not text:
+                continue
+            f = fold(text)
+            folded[name] = f
+            ws = _WORD.findall(f)
+            weight = FIELD_WEIGHTS.get(name, 1.0)
+            bit = self._bits.setdefault(name, 1 << len(self._bits))
+            for w, count in Counter(ws).items():
+                entry = found.get(w)
+                if entry is None:
+                    found[w] = [weight * count, bit]
+                else:
+                    entry[0] += weight * count
+                    entry[1] |= bit
+            length += weight * len(ws)
+        self._folded[d.cid] = folded
+        self._len[d.cid] = max(length, 1.0)
+        for w, (wtf, mask) in found.items():
+            self._posting(w)[d.cid] = (wtf, mask)
+        self._df.update(found.keys())
+
+    def _posting(self, word: str) -> dict[str, tuple[float, int]]:
+        """The posting of ``word`` to change, copied first while it is shared with another index."""
+        posting = self._postings.get(word)
+        if posting is None or (self._own is not None and word not in self._own):
+            posting = self._postings[word] = dict(posting or {})
+            if self._own is not None:
+                self._own.add(word)
+        return posting
+
+    def _remove(self, cid: str) -> None:
+        """Take one community's texts out (part of :meth:`updated`)."""
+        old = self._folded.pop(cid, None)
+        if old is not None:
+            for w in {w for text in old.values() for w in _WORD.findall(text)}:
+                if w in self._postings:
+                    posting = self._posting(w)
+                    posting.pop(cid, None)
+                    if not posting:
+                        del self._postings[w]
+                self._df[w] -= 1
+                if self._df[w] <= 0:
+                    del self._df[w]
+        self.docs.pop(cid, None)
+        self._len.pop(cid, None)
+        for cache in (self._prompt_blob, self._prompt_words, self._prompt_list):
+            cache.pop(cid, None)
+
+    def updated(self, docs: Iterable[Doc]) -> SearchIndex:
+        """A copy in which ``docs`` replace the texts of their communities (after detail files arrived).
+
+        This index stays as it is, so searches that run on it meanwhile are not disturbed; the copy
+        shares the postings of every word the change leaves alone.  That costs time in proportion to
+        the vocabulary and the changed texts, not to every text of every community.
+        """
+        new = copy.copy(self)
+        new.docs = dict(self.docs)
+        new._len = dict(self._len)
+        new._df = Counter(self._df)
+        new._folded = dict(self._folded)
+        new._postings = dict(self._postings)
+        new._bits = dict(self._bits)
+        new._prompt_blob = dict(self._prompt_blob)
+        new._prompt_words = dict(self._prompt_words)
+        new._prompt_list = dict(self._prompt_list)
+        new._own = set()
+        for d in docs:
+            new._remove(d.cid)
+            new._add(d)
+        new._refresh()
+        return new
+
+    # ------------------------------------------------------------------ term matching
+
+    def _idf(self, word: str) -> float:
+        n = len(self._len) or 1
+        df = self._df.get(word, 0)
+        return math.log(1 + (n - df + 0.5) / (df + 0.5))
+
+    def _expand(self, term: Term) -> list[tuple[str, float]]:
+        """Index words a word/prefix term stands for, with a weight (whole word 1.0, word start 0.5)."""
+        if term.kind == "word":
+            out = [(term.text, 1.0)] if term.text in self._df else []
+            if len(term.text) >= 3:
+                out += [(w, 0.5) for w in self._prefixed(term.text) if w != term.text]
+            return out
+        if term.kind == "prefix":
+            return [(w, 1.0) for w in self._prefixed(term.text)]
+        return []
+
+    def _prefixed(self, prefix: str) -> list[str]:
+        i = bisect.bisect_left(self._vocab, prefix)
+        out = []
+        while i < len(self._vocab) and self._vocab[i].startswith(prefix):
+            out.append(self._vocab[i])
+            i += 1
+            if len(out) >= 500:
+                break
+        return out
+
+    def _prepare(self, term: Term, budget: RegexBudget) -> _Prepared:
+        prepared = _Prepared(term, _folded_test(term, budget))
+        if term.kind in ("word", "prefix"):
+            scores: dict[str, tuple[float, int]] = {}
+            factor = self.k1 + 1
+            for word, weight in self._expand(term):
+                posting = self._postings.get(word)
+                if not posting:
+                    continue
+                w = weight * self._idf(word)
+                for cid, (wtf, mask) in posting.items():
+                    s = w * wtf * factor / (wtf + self._norm[cid])
+                    before = scores.get(cid)
+                    scores[cid] = (s, mask) if before is None else (before[0] + s, before[1] | mask)
+            prepared.scores = scores
+        return prepared
+
+    def _in_prompts(self, cid: str, p: _Prepared) -> bool:
+        """Does one of the community's prompt texts contain the term?  (Each text is folded once per index.)"""
+        doc = self.docs.get(cid)
+        if doc is None or not doc.prompts:
+            return False
+        blob = self._prompt_blob.get(cid)
+        if blob is None:
+            blob = self._prompt_blob[cid] = "\n".join(fold(t) for _, t in doc.prompts)
+        kind, needle = p.term.kind, p.term.text
+        if kind in ("word", "prefix", "phrase") and _WORD.fullmatch(needle):
+            # a whole word (a one-word phrase is one too) or a word start: look it up among the distinct words
+            vocab = self._prompt_words.get(cid)
+            if vocab is None:
+                vocab = self._prompt_words[cid] = f" {' '.join(set(_WORD.findall(blob)))} "
+            return (f" {needle}" if kind == "prefix" else f" {needle} ") in vocab
+        if kind != "regex":
+            return p.test(blob)
+        texts = self._prompt_list.get(cid)
+        if texts is None:
+            texts = self._prompt_list[cid] = blob.split("\n")
+        return any(p.test(t) for t in texts)
+
+    def _score(self, cid: str, p: _Prepared, prompts: bool) -> tuple[float, list[str]]:
+        """Score of one prepared term in one community and the fields it matched in (0 = no match)."""
+        matched: list[str] = []
+        score = 0.0
+        if p.scores is not None:
+            hit = p.scores.get(cid)
+            if hit is not None:
+                score, mask = hit
+                matched = [name for name, bit in self._bits.items() if mask & bit]
+        else:
+            for name, text in self._folded.get(cid, {}).items():
+                if p.test(text):
+                    score += FIELD_WEIGHTS.get(name, 1.0)
+                    matched.append(name)
+        if prompts and self._in_prompts(cid, p):
+            score += 0.3
+            matched.append("prompts")
+        return score, matched
+
+    # ------------------------------------------------------------------ search
+
+    def run(
+        self,
+        parsed: ParsedQuery,
+        candidates: list[CommunitySummary],
+        *,
+        prompts: bool = False,
+    ) -> list[tuple[CommunitySummary, float | None, list[str]]]:
+        """Text-match ``candidates`` (already filtered).  Without text every candidate matches (score None).
+
+        The labels are always searched; with the ``prompts`` scope (and ``prompts=True``: the prompt texts
+        are loaded) the prompt texts of mirrored communities count as well.
+        """
+        with_prompts = prompts and "prompts" in (parsed.query.scopes or ())
+        prepared: dict[tuple[str, str], _Prepared] = {}
+        for t in [*parsed.excluded, *(t for g in parsed.groups for t in g)]:
+            if t.key not in prepared:
+                prepared[t.key] = self._prepare(t, parsed.regex)
+        excluded = [prepared[t.key] for t in parsed.excluded]
+        groups = [[prepared[t.key] for t in g] for g in parsed.groups]
+        out: list[tuple[CommunitySummary, float | None, list[str]]] = []
+        for c in candidates:
+            # excluded terms: any match anywhere removes the community
+            if any(self._score(c.id, p, with_prompts)[0] > 0 for p in excluded):
+                continue
+            if not groups:
+                out.append((c, None, []))
+                continue
+            total = 0.0
+            fields: list[str] = []
+            ok = True
+            for group in groups:
+                best = 0.0
+                for p in group:
+                    s, m = self._score(c.id, p, with_prompts)
+                    if s > 0:
+                        best = max(best, s)
+                        fields.extend(x for x in m if x not in fields)
+                if best <= 0:
+                    ok = False
+                    break
+                total += best
+            if ok:
+                out.append((c, total, fields))
+        return out
+
+    def snippet(self, cid: str, parsed: ParsedQuery, fields: list[str], width: int = 160) -> str | None:
+        """The first matching field (in ranking order) cut around the first match, the match marked «…»."""
+        if not parsed.has_text:
+            return None
+        doc = self.docs.get(cid)
+        if doc is None:
+            return None
+        order = sorted((f for f in fields if f in doc.fields), key=lambda f: -FIELD_WEIGHTS.get(f, 1.0))
+        terms = parsed.terms
+        for name in order:
+            text = doc.fields[name]
+            span = _find(text, terms, parsed.regex)
+            if span is None:
+                continue
+            return _mark(text, span, width)
+        return None
+
+    def prompt_matches(self, cid: str, parsed: ParsedQuery, limit: int = 3) -> list[PromptMatch]:
+        doc = self.docs.get(cid)
+        if doc is None or not parsed.has_text:
+            return []
+        terms = parsed.terms
+        out = []
+        for pid, text in doc.prompts:
+            span = _find(text, terms, parsed.regex)
+            if span is not None:
+                out.append(PromptMatch(prompt_id=pid, snippet=_mark(text, span, 160)))
+                if len(out) >= limit:
+                    break
+        return out
+
+
+def _find(text: str, terms: list[Term], budget: RegexBudget | None = None) -> tuple[int, int] | None:
+    """Position of the first match of any term in the original ``text`` (case-insensitive)."""
+    best: tuple[int, int] | None = None
+    for t in terms:
+        if t.kind == "regex":
+            m = (budget or RegexBudget()).search(_regex(t.text), text)
+        elif t.kind == "word":
+            m = re.search(r"(?<!\w)" + re.escape(t.text) + r"(?!\w)", text, re.IGNORECASE) or (
+                re.search(r"(?<!\w)" + re.escape(t.text), text, re.IGNORECASE) if len(t.text) >= 3 else None
+            )
+        elif t.kind == "prefix":
+            m = re.search(r"(?<!\w)" + re.escape(t.text), text, re.IGNORECASE)
+        else:
+            pattern = r"\s+".join(re.escape(p) for p in t.text.split())
+            if t.kind == "phrase":  # on word boundaries, as in matching
+                if _WORD.match(t.text[:1]):
+                    pattern = r"(?<!\w)" + pattern
+                if _WORD.match(t.text[-1:]):
+                    pattern += r"(?!\w)"
+            m = re.search(pattern, text, re.IGNORECASE)
+        if m and (best is None or m.start() < best[0]):
+            best = (m.start(), m.end())
+    return best
+
+
+def _mark(text: str, span: tuple[int, int], width: int) -> str:
+    a, b = span
+    start = max(0, a - width // 2)
+    end = min(len(text), b + width // 2)
+    piece = text[start:a] + "«" + text[a:b] + "»" + text[b:end]
+    piece = " ".join(piece.split())
+    return ("…" if start > 0 else "") + piece + ("…" if end < len(text) else "")
+
+
+# --------------------------------------------------------------------------- filters and sorting
+
+
+def filter_communities(
+    communities: Iterable[CommunitySummary],
+    q: SearchQuery,
+    *,
+    mirrored: Callable[[str], bool],
+    neuron_members: Callable[[NeuronRef], set[str]] | None = None,
+) -> list[CommunitySummary]:
+    """The communities that pass every structured filter of ``q`` (text is matched later)."""
+    ids = {str(i).lstrip("#") for i in q.ids} if q.ids else None
+    classes = set(q.classes) if q.classes else None
+    left_out = set(q.exclude_classes) if q.exclude_classes else None
+    gammas = set(q.gammas) if q.gammas else None
+    need: set[str] | None = None
+    if q.neurons:
+        if neuron_members is None:
+            need = set()
+        else:
+            for ref in q.neurons:
+                members = neuron_members(parse_neuron(ref))
+                need = members if need is None else need & members
+    out = []
+    for c in communities:
+        if ids is not None and c.id not in ids:
+            continue
+        if classes is not None and c.class_id not in classes:
+            continue
+        if left_out is not None and c.class_id in left_out:
+            continue
+        if gammas is not None and not (set(c.gammas or [c.gamma]) & gammas):
+            continue
+        if not _within(c.n_neurons, q.min_neurons, q.max_neurons):
+            continue
+        if not _within(c.n_layers, q.min_layers, q.max_layers):
+            continue
+        if not _within(c.n_prompts, q.min_prompts, q.max_prompts):
+            continue
+        if not _within(c.nec_med, q.min_nec, q.max_nec):
+            continue
+        if not _within(c.suff_med, q.min_suff, q.max_suff):
+            continue
+        if q.layer_from is not None or q.layer_to is not None:
+            lo = c.layer_min if c.layer_min is not None else c.total.layer_min
+            hi = c.layer_max if c.layer_max is not None else c.total.layer_max
+            if lo is None or hi is None:
+                continue
+            a = q.layer_from if q.layer_from is not None else -(10**9)
+            b = q.layer_to if q.layer_to is not None else 10**9
+            if q.span_within:
+                if lo < a or hi > b:
+                    continue
+            elif hi < a or lo > b:
+                continue
+        if q.curated is not None and bool(c.curated) != q.curated:
+            continue
+        if q.mirrored is not None and mirrored(c.id) != q.mirrored:
+            continue
+        if need is not None and c.id not in need:
+            continue
+        out.append(c)
+    return out
+
+
+def _within(value: float | int | None, lo: float | int | None, hi: float | int | None) -> bool:
+    if lo is None and hi is None:
+        return True
+    if value is None:
+        return False
+    return (lo is None or value >= lo) and (hi is None or value <= hi)
+
+
+def _id_key(cid: str) -> tuple[int, int | str]:
+    return (0, int(cid)) if cid.isdigit() else (1, cid)
+
+
+def sort_hits(
+    hits: list[tuple[CommunitySummary, float | None, list[str]]], q: SearchQuery
+) -> list[tuple[CommunitySummary, float | None, list[str]]]:
+    key = q.sort
+    if key == "relevance" and not any(score is not None for _, score, _ in hits):
+        key = "prompts"  # nothing to rank by: most explained prompts first, as in the original explorer
+    desc = _DESC_DEFAULT[key] if q.desc is None else q.desc
+    if key == "random":
+        # parse_query has drawn a seed when the query named none; without one the order is not repeatable
+        rnd = _random.Random(q.seed)
+        out = list(hits)
+        rnd.shuffle(out)
+        return out
+
+    def value(h: tuple[CommunitySummary, float | None, list[str]]) -> Any:
+        c, score, _ = h
+        return {
+            "relevance": score or 0.0,
+            "prompts": c.n_prompts,
+            "neurons": c.n_neurons,
+            "layers": c.n_layers,
+            "layer": c.layer_min if c.layer_min is not None else 99,
+            "nec": c.nec_med if c.nec_med is not None else -1.0,
+            "suff": c.suff_med if c.suff_med is not None else 1e9,
+            "name": fold(c.name),
+            "id": _id_key(c.id),
+        }[key]
+
+    # Ties: more prompts first, then id - so pages are stable.
+    out = sorted(hits, key=lambda h: (-h[0].n_prompts, _id_key(h[0].id)))
+    return sorted(out, key=value, reverse=desc)
+
+
+def facets(items: Iterable[CommunitySummary]) -> dict[str, dict[str, int]]:
+    classes: Counter[str] = Counter()
+    gammas: Counter[str] = Counter()
+    for c in items:
+        classes[c.class_id] += 1
+        for g in c.gammas or ([c.gamma] if c.gamma is not None else []):
+            gammas[str(g)] += 1
+    return {
+        "classes": dict(classes.most_common()),
+        "gammas": dict(sorted(gammas.items(), key=lambda kv: int(kv[0]))),
+    }

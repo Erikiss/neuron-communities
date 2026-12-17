@@ -1,0 +1,406 @@
+// Shared widgets: toasts, dialogs, the help popover, the one tooltip, clipboard, links that
+// need the API key, notices and segmented controls.
+
+import { api, getApiKey } from './api.js';
+import { h, icon, replace, showControls } from './dom.js';
+import { t } from './i18n.js';
+
+// --------------------------------------------------------------------------- toasts
+
+export function toast(message, { kind = 'info', timeout = 3500 } = {}) {
+  const host = document.getElementById('toasts');
+  if (!host) return;
+  const el = h('div', { class: `toast toast-${kind}`, role: kind === 'error' ? 'alert' : 'status' },
+    icon(kind === 'ok' ? 'check' : kind === 'error' || kind === 'warn' ? 'warn' : 'info', 16),
+    h('span', null, message));
+  host.appendChild(el);
+  // In the top layer, messages stay visible above an open modal dialog.
+  if (typeof host.showPopover === 'function') {
+    try {
+      host.setAttribute('popover', 'manual');
+      if (host.matches(':popover-open')) host.hidePopover();
+      host.showPopover();
+    } catch {
+      /* fixed positioning still works */
+    }
+  }
+  const remove = () => {
+    el.remove();
+    if (!host.firstChild && typeof host.hidePopover === 'function') {
+      try {
+        if (host.matches(':popover-open')) host.hidePopover();
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  if (timeout) setTimeout(remove, timeout);
+  el.addEventListener('click', remove);
+}
+
+// --------------------------------------------------------------------------- dialogs
+
+/** A modal <dialog>: Esc and the backdrop close it, focus returns to the opener.  -> { el, body, close } */
+export function openDialog({ title, cls = '', onClose } = {}) {
+  const opener = document.activeElement;
+  const body = h('div', { class: 'dialog-body' });
+  const titleId = `dlg-${Math.random().toString(36).slice(2, 8)}`;
+  const closeBtn = h('button', { type: 'button', class: 'iconbtn', 'aria-label': t('close'), title: t('close') }, icon('close', 18));
+  const el = h('dialog', { class: `dialog ${cls}`.trim(), 'aria-labelledby': titleId },
+    h('header', { class: 'dialog-head' }, h('h2', { id: titleId }, title || ''), closeBtn),
+    body);
+  document.body.appendChild(el);
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    try {
+      el.close();
+    } catch {
+      /* already closed */
+    }
+    el.remove();
+    onClose?.();
+    if (opener && document.contains(opener)) opener.focus?.({ preventScroll: true });
+  };
+  closeBtn.addEventListener('click', close);
+  el.addEventListener('cancel', (ev) => {
+    ev.preventDefault();
+    close();
+  });
+  el.addEventListener('mousedown', (ev) => {
+    if (ev.target === el) close(); // a click on the backdrop
+  });
+  el.showModal();
+  return { el, body, close };
+}
+
+/** Ask for a line of text (the API key).  Resolves to the text or null. */
+export function promptDialog({ title, text, label, type = 'text', okLabel, extra }) {
+  return new Promise((resolve) => {
+    let result = null;
+    const dlg = openDialog({ title, cls: 'dialog-small', onClose: () => resolve(result) });
+    const input = h('input', { type, class: 'input', autocomplete: 'off', spellcheck: 'false' });
+    const form = h('form', { class: 'stack' },
+      text ? h('p', { class: 'muted' }, text) : null,
+      h('label', { class: 'field' }, h('span', { class: 'field-label' }, label), input),
+      extra || null,
+      h('div', { class: 'dialog-actions' },
+        h('button', { type: 'button', class: 'btn', onclick: () => dlg.close() }, t('cancel')),
+        h('button', { type: 'submit', class: 'btn btn-primary' }, okLabel || t('ok'))));
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      result = input.value.trim() || null;
+      dlg.close();
+    });
+    dlg.body.appendChild(form);
+    input.focus();
+  });
+}
+
+/**
+ * Ask yes or no in a dialog of the page (window.confirm does nothing in a sandboxed frame, as a
+ * notebook may show this page in).  Resolves to true for `okLabel`, false otherwise.
+ */
+export function confirmDialog({ title, text, note, okLabel }) {
+  return new Promise((resolve) => {
+    let result = false;
+    const dlg = openDialog({ title, cls: 'dialog-small', onClose: () => resolve(result) });
+    const cancel = h('button', { type: 'button', class: 'btn', onclick: () => dlg.close() }, t('cancel'));
+    dlg.body.appendChild(h('div', { class: 'stack' },
+      text ? h('p', null, text) : null,
+      note ? h('p', { class: 'muted small' }, note) : null,
+      h('div', { class: 'dialog-actions' },
+        cancel,
+        h('button', { type: 'button', class: 'btn btn-primary', onclick: () => { result = true; dlg.close(); } }, okLabel || t('ok')))));
+    cancel.focus();
+  });
+}
+
+// --------------------------------------------------------------------------- popover
+
+let openPopover = null;
+
+/** Attach a popover panel to a button; `build(panel, close)` fills it each time it opens. */
+export function popover(button, build, { cls = '', align = 'start', label } = {}) {
+  const id = `pop-${Math.random().toString(36).slice(2, 8)}`;
+  button.setAttribute('aria-haspopup', 'dialog');
+  button.setAttribute('aria-expanded', 'false');
+  button.setAttribute('aria-controls', id);
+  let panel = null;
+
+  const close = (refocus = false) => {
+    if (!panel) return;
+    panel.remove();
+    panel = null;
+    button.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('mousedown', onDocDown, true);
+    document.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('resize', place);
+    if (openPopover === close) openPopover = null;
+    if (refocus) button.focus();
+  };
+  const onDocDown = (ev) => {
+    if (panel && !panel.contains(ev.target) && !button.contains(ev.target)) close();
+  };
+  const onKey = (ev) => {
+    if (ev.key === 'Escape') {
+      ev.stopPropagation();
+      close(true);
+    }
+  };
+  const place = () => {
+    if (!panel) return;
+    const r = button.getBoundingClientRect();
+    const pw = panel.offsetWidth;
+    const vw = document.documentElement.clientWidth;
+    let left = align === 'end' ? r.right - pw : r.left;
+    left = Math.max(8, Math.min(left, vw - pw - 8));
+    panel.style.left = `${left + window.scrollX}px`;
+    panel.style.top = `${r.bottom + window.scrollY + 6}px`;
+    // use the room below the button (the panel scrolls only when the window is short)
+    panel.style.maxHeight = `${Math.max(240, window.innerHeight - r.bottom - 6 - 12)}px`;
+  };
+  const open = () => {
+    openPopover?.();
+    panel = h('div', { class: `popover ${cls}`.trim(), id, role: 'dialog', 'aria-label': label || button.getAttribute('aria-label') || '' });
+    build(panel, close);
+    document.body.appendChild(panel);
+    button.setAttribute('aria-expanded', 'true');
+    place();
+    document.addEventListener('mousedown', onDocDown, true);
+    document.addEventListener('keydown', onKey, true);
+    window.addEventListener('resize', place);
+    openPopover = close;
+    panel.querySelector('button, a[href], input, select, textarea')?.focus({ preventScroll: true });
+  };
+  button.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    if (panel) close();
+    else open();
+  });
+  return { open, close, isOpen: () => !!panel };
+}
+
+export function closePopovers() {
+  openPopover?.();
+}
+
+// --------------------------------------------------------------------------- tooltip
+
+let tipEl = null;
+let tipOwner = null;
+
+/** One shared tooltip for dense marks (chart bars, heat-map cells, tokens): `data-tip` on the element. */
+export function initTooltips() {
+  tipEl = document.getElementById('tooltip');
+  if (!tipEl) return;
+  document.addEventListener('pointerover', (ev) => {
+    const target = ev.target instanceof Element ? ev.target.closest('[data-tip]') : null;
+    if (target === tipOwner) return;
+    if (target) showTipFor(target);
+    else hideTip();
+  });
+  document.addEventListener('focusin', (ev) => {
+    const target = ev.target instanceof Element ? ev.target.closest('[data-tip]') : null;
+    if (target) showTipFor(target);
+  });
+  document.addEventListener('focusout', () => hideTip());
+  document.addEventListener('scroll', () => hideTip(), true);
+  document.addEventListener('pointerdown', (ev) => {
+    if (ev.pointerType !== 'mouse' && !(ev.target instanceof Element && ev.target.closest('[data-tip]'))) hideTip();
+  });
+}
+
+/** Show the tooltip above (or below) an element; `text` defaults to its data-tip. */
+export function showTipFor(target, text) {
+  if (!tipEl || !target) return;
+  tipOwner = target;
+  tipEl.textContent = showControls(text ?? target.getAttribute('data-tip') ?? '');
+  tipEl.hidden = false;
+  const r = target.getBoundingClientRect();
+  const tw = tipEl.offsetWidth;
+  const th = tipEl.offsetHeight;
+  const vw = document.documentElement.clientWidth;
+  const left = Math.max(6, Math.min(r.left + r.width / 2 - tw / 2, vw - tw - 6));
+  let top = r.top - th - 8;
+  if (top < 4) top = r.bottom + 8;
+  tipEl.style.left = `${left}px`;
+  tipEl.style.top = `${top}px`;
+}
+
+export function hideTip() {
+  tipOwner = null;
+  if (tipEl) tipEl.hidden = true;
+}
+
+// --------------------------------------------------------------------------- clipboard
+
+function legacyCopy(text) {
+  const ta = h('textarea', { class: 'offscreen', readonly: true, 'aria-hidden': 'true' });
+  ta.value = text;
+  document.body.appendChild(ta);
+  ta.select();
+  let done = false;
+  try {
+    done = document.execCommand('copy');
+  } catch {
+    done = false;
+  }
+  ta.remove();
+  return done;
+}
+
+/**
+ * Copy text that may still be loading (`source`: a string or a promise of one).  Falls back to
+ * writeText, execCommand and finally a dialog with the text selected for copying by hand.
+ */
+export async function copyText(source) {
+  const promise = Promise.resolve(source);
+  if (navigator.clipboard && window.ClipboardItem && typeof source !== 'string') {
+    try {
+      const item = new ClipboardItem({ 'text/plain': promise.then((s) => new Blob([s], { type: 'text/plain' })) });
+      await navigator.clipboard.write([item]);
+      return true;
+    } catch {
+      /* fall through */
+    }
+  }
+  const text = await promise;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      /* fall through */
+    }
+  }
+  if (legacyCopy(text)) return true;
+  const dlg = openDialog({ title: t('copy.manualTitle'), cls: 'dialog-wide' });
+  const ta = h('textarea', { class: 'input copy-area', readonly: true, rows: 14, 'aria-label': t('copy.manualTitle') });
+  ta.value = text;
+  dlg.body.append(h('p', { class: 'muted' }, t('copy.manualHint')), ta);
+  ta.focus();
+  ta.select();
+  return false;
+}
+
+/** A button that copies and confirms visibly ("Copied"). */
+export function copyButton(label, getText, { cls = 'btn btn-small', iconName = 'copy', title } = {}) {
+  const span = h('span', null, label);
+  const ico = h('span', { class: 'btn-ico' }, icon(iconName, 15));
+  const btn = h('button', { type: 'button', class: cls, title: title || null }, ico, span);
+  let timer = 0;
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    try {
+      const done = await copyText(getText());
+      if (done) {
+        span.textContent = t('copied');
+        replace(ico, icon('check', 15));
+        btn.classList.add('is-done');
+      }
+    } catch (err) {
+      toast(`${t('copy.failed')}: ${(err && (err.detail || err.message)) || err}`, { kind: 'error', timeout: 6000 });
+    } finally {
+      btn.disabled = false;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        span.textContent = label;
+        replace(ico, icon(iconName, 15));
+        btn.classList.remove('is-done');
+      }, 2000);
+    }
+  });
+  return btn;
+}
+
+/**
+ * A link to an API document (JSON, Markdown) that also works when the server wants a key:
+ * without a stored key it is an ordinary link; with one, a click fetches the document with the
+ * key as a header and opens it from memory, so the key never appears in a URL.
+ */
+export function keyedLink(a, { as = 'blob' } = {}) {
+  a.addEventListener('click', async (ev) => {
+    if (!getApiKey() || ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
+    ev.preventDefault();
+    const win = window.open('', '_blank');
+    try {
+      const blob = await api(a.getAttribute('href'), { as });
+      const url = URL.createObjectURL(blob);
+      if (win) win.location.href = url;
+      else window.location.href = url;
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (err) {
+      win?.close();
+      toast(`${t('error.generic')}: ${err.detail || err.message || err}`, { kind: 'error', timeout: 6000 });
+    }
+  });
+  return a;
+}
+
+// --------------------------------------------------------------------------- notices
+
+/** Inline message box.  kind: info | warn | error | empty */
+export function notice(kind, title, ...children) {
+  return h('div', { class: `notice notice-${kind}`, role: kind === 'error' ? 'alert' : 'note' },
+    h('span', { class: 'notice-ico' }, icon(kind === 'info' || kind === 'empty' ? 'info' : 'warn', 18)),
+    h('div', { class: 'notice-body' }, title ? h('strong', { class: 'notice-title' }, title) : null, ...children));
+}
+
+/** Title of an error, by HTTP status. */
+export function errorTitle(err) {
+  const status = err && err.status;
+  if (status === 400) return t('error.badRequest');
+  if (status === 401) return t('error.unauthorized');
+  if (status === 403) return t('error.forbidden');
+  if (status === 404) return t('error.notFound');
+  if (status === 409) return t('error.conflict');
+  if (status === 429) return t('error.rateLimited');
+  if (status === 502 || status === 503) return t('error.upstream');
+  if (status === 0) return t('error.network');
+  return t('error.generic');
+}
+
+/** Error box for a failed request: the server's own message (its JSON "detail") and a retry button. */
+export function errorBox(err, retry, { title } = {}) {
+  const detail = (err && (err.detail || err.message)) || String(err);
+  return notice('error', title || errorTitle(err),
+    h('p', { class: 'notice-detail' }, detail),
+    err && err.status === 429 && err.retryAfter ? h('p', null, t('error.retryAfter', { s: err.retryAfter })) : null,
+    retry ? h('p', null, h('button', { type: 'button', class: 'btn btn-small', onclick: retry }, t('retry'))) : null);
+}
+
+/** Segmented control (a radio group).  options: [{ value, label, title }] */
+export function segmented({ label, options, value, onChange, cls = '' }) {
+  const group = h('div', { class: `segmented ${cls}`.trim(), role: 'radiogroup', 'aria-label': label });
+  const buttons = [];
+  const set = (v, fire) => {
+    for (const b of buttons) {
+      const on = b.dataset.value === String(v);
+      b.setAttribute('aria-checked', String(on));
+      b.tabIndex = on ? 0 : -1;
+    }
+    if (!buttons.some((b) => b.tabIndex === 0) && buttons[0]) buttons[0].tabIndex = 0;
+    if (fire) onChange?.(v);
+  };
+  options.forEach((opt, i) => {
+    const b = h('button', { type: 'button', role: 'radio', class: 'seg', dataset: { value: String(opt.value) }, title: opt.title || null },
+      opt.label, opt.count != null ? h('span', { class: 'seg-count' }, opt.count) : null);
+    b.addEventListener('click', () => set(opt.value, true));
+    b.addEventListener('keydown', (ev) => {
+      const dir = ev.key === 'ArrowRight' || ev.key === 'ArrowDown' ? 1 : ev.key === 'ArrowLeft' || ev.key === 'ArrowUp' ? -1 : 0;
+      if (!dir) return;
+      ev.preventDefault();
+      const next = (i + dir + options.length) % options.length;
+      buttons[next].focus();
+      set(options[next].value, true);
+    });
+    buttons.push(b);
+    group.appendChild(b);
+  });
+  set(value, false);
+  group._set = (v) => set(v, false);
+  group._buttons = buttons;
+  return group;
+}

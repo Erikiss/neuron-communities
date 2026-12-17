@@ -1,0 +1,757 @@
+"""Command line: ``nc-interface`` (alias ``communities``).
+
+Every command is a thin layer over :class:`nc_interface.service.Communities`,
+the same object the HTTP API, the MCP server and the hive bridge use.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Annotated, Any
+
+import typer
+from pydantic import ValidationError
+from rich.console import Console, Group, RenderableType
+from rich.markup import escape
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
+from rich.table import Table
+from rich.text import Text
+
+from .catalog import NotFound
+from .config import Settings
+from .models import CommunitySummary
+from .search import SearchQuery
+from .service import NO_DETAIL_FILE, Communities, MirrorRequest
+from .upstream import CommunitiesError, NotMirrored
+
+app = typer.Typer(
+    name="nc-interface",
+    help="Search, read, export and mirror Goodfire's neuron communities of Llama-3.1-8B.",
+    no_args_is_help=True,
+    add_completion=False,
+    rich_markup_mode="rich",
+)
+
+out = Console()
+err = Console(stderr=True)
+
+_state: dict[str, Any] = {}
+
+POLITENESS = (
+    "Downloads are rate limited and resumable. The data belongs to Goodfire AI and is subject to Goodfire's "
+    "terms of use (https://www.goodfire.com/legal/websitetos): keep mirrors for personal, non-commercial "
+    "research; a full mirror and any redistribution need Goodfire's consent."
+)
+
+
+@app.callback()
+def main(
+    data_dir: Annotated[
+        Path | None, typer.Option("--data-dir", help="Where the mirror lives.", envvar="NC_DATA_DIR")
+    ] = None,
+    offline: Annotated[
+        bool, typer.Option("--offline", help="Never touch the network; use only what is mirrored.")
+    ] = False,
+    release_url: Annotated[
+        str | None,
+        typer.Option("--release-url", help="Pin a release instead of discovering the current one."),
+    ] = None,
+    rps: Annotated[
+        float | None, typer.Option("--rps", help="Upstream requests per second (politeness).")
+    ] = None,
+    concurrency: Annotated[
+        int | None, typer.Option("--concurrency", help="Upstream requests in flight at once.")
+    ] = None,
+) -> None:
+    settings = _guard(
+        lambda: Settings.from_env().with_overrides(
+            data_dir=data_dir,
+            release_url=release_url,
+            requests_per_second=rps,
+            max_concurrency=concurrency,
+            offline=True if offline else None,
+        )
+    )
+    _state["settings"] = settings
+
+
+def _settings() -> Settings:
+    return _state.get("settings") or _guard(Settings.from_env)
+
+
+def _service() -> Communities:
+    return Communities(_settings())
+
+
+def _message(exc: BaseException) -> str:
+    """An error as one readable line; pydantic's validation errors as ``field: problem; …``."""
+    if isinstance(exc, ValidationError):
+        parts = []
+        for e in exc.errors():
+            where = ".".join(str(x) for x in e.get("loc", ()))
+            what = str(e.get("msg", "")).removeprefix("Value error, ")
+            parts.append(f"{where}: {what}" if where else what)
+        text = "; ".join(parts)
+    else:
+        text = str(exc)
+    return " ".join(text.split()) or type(exc).__name__
+
+
+def _fail(message: str, code: int = 1) -> typer.Exit:
+    err.print(f"[red]error:[/red] {escape(' '.join(message.split()))}")
+    return typer.Exit(code)
+
+
+def _write(text: str, output: Path | None) -> None:
+    if output is None:
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+    else:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(text, encoding="utf-8")
+        err.print(f"wrote {escape(str(output))} ({len(text.encode('utf-8')):,} bytes)")
+
+
+def _json(obj: Any) -> None:
+    data = obj.model_dump(mode="json") if hasattr(obj, "model_dump") else obj
+    sys.stdout.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def _csv(value: str | None) -> list[str] | None:
+    return [v.strip() for v in value.split(",") if v.strip()] if value else None
+
+
+def _kl(value: float | None) -> str:
+    from .render import kl
+
+    return kl(value)
+
+
+#: Below this terminal width a hit list is printed as two lines per community instead of a table.
+WIDE = 118
+
+
+def _table(
+    rows: list[CommunitySummary], *, title: str | None = None, extra: dict[str, list[str]] | None = None
+) -> RenderableType:
+    """Hits as a table on a wide terminal, else as two readable lines each (the name never gets cut)."""
+    if out.width < WIDE:
+        return _listing(rows, title=title, extra=extra)
+    # Text objects throughout: a title (the user's query) or a cell (the release's data) is never read as markup.
+    table = Table(title=Text(title) if title else None, show_lines=False, header_style="bold")
+    table.add_column("id", style="cyan", no_wrap=True)
+    table.add_column("class", no_wrap=True)
+    table.add_column("γ", justify="right", no_wrap=True)
+    table.add_column("neurons", justify="right", no_wrap=True)
+    table.add_column("span", no_wrap=True)
+    table.add_column("prompts", justify="right", no_wrap=True)
+    table.add_column("nec", justify="right", no_wrap=True)
+    table.add_column("suff", justify="right", no_wrap=True)
+    for name in extra or {}:
+        table.add_column(name, justify="right", no_wrap=True)
+    table.add_column("name", ratio=1, overflow="fold")
+    for i, c in enumerate(rows):
+        cells = [
+            c.id + (" ★" if c.curated else ""),
+            c.class_id,
+            str(c.gamma or ""),
+            str(c.n_neurons),
+            c.span_label,
+            f"{c.n_prompts:,}",
+            _kl(c.nec_med),
+            _kl(c.suff_med),
+        ]
+        cells += [vals[i] for vals in (extra or {}).values()]
+        cells.append(c.name)
+        table.add_row(*(Text(cell) for cell in cells))
+    return table
+
+
+def _listing(
+    rows: list[CommunitySummary], *, title: str | None = None, extra: dict[str, list[str]] | None = None
+) -> RenderableType:
+    lines: list[RenderableType] = [Text(title, style="bold")] if title else []
+    for i, c in enumerate(rows):
+        head = Text(f"{c.id:>7}", style="cyan")
+        head.append("  " + c.name, style="bold")
+        if c.curated:
+            head.append(" ★")
+        facts = [
+            c.class_id,
+            f"γ{c.gamma}" if c.gamma else "",
+            f"{c.n_neurons} neuron{'' if c.n_neurons == 1 else 's'}",
+            c.span_label,
+            f"{c.n_prompts:,} prompts",
+            f"nec {_kl(c.nec_med)}",
+            f"suff {_kl(c.suff_med)}",
+        ]
+        facts += [f"{name} {vals[i]}" for name, vals in (extra or {}).items()]
+        lines.append(head)
+        for line in _pack([f for f in facts if f], max(20, out.width - 10)):  # a label stays with its value
+            lines.append(Text(" " * 9 + line, style="dim", no_wrap=True, overflow="ellipsis"))
+    return Group(*lines)
+
+
+def _pack(parts: list[str], width: int, sep: str = " · ") -> list[str]:
+    """Join ``parts`` into lines of at most ``width`` characters, never splitting a part."""
+    lines: list[str] = []
+    for part in parts:
+        if lines and len(lines[-1]) + len(sep) + len(part) <= width:
+            lines[-1] += sep + part
+        else:
+            lines.append(part)
+    return lines
+
+
+#: The errors a command reports as one red line (pydantic's ValidationError is a ValueError).
+_EXPECTED = (NotFound, CommunitiesError, ValueError, PermissionError)
+
+
+def _guard(fn: Any) -> Any:
+    """Turn the expected errors (bad options and settings, the service's errors) into one red line, exit 1."""
+    try:
+        return fn()
+    except _EXPECTED as exc:
+        raise _fail(_message(exc)) from None
+
+
+def _by_reason(reasons: dict[str, str]) -> list[tuple[list[str], str]]:
+    """Community ids grouped by why they were left out (offline, every file has the same reason)."""
+    groups: dict[str, list[str]] = {}
+    for cid, reason in reasons.items():
+        groups.setdefault(reason.replace(f"communities/{cid}.json", "communities/<id>.json"), []).append(cid)
+    return [(cids, reasons[cids[0]] if len(cids) == 1 else reason) for reason, cids in groups.items()]
+
+
+def _ids_text(ids: list[str], most: int = 20) -> str:
+    return ", ".join(ids[:most]) + (f" and {len(ids) - most:,} more" if len(ids) > most else "")
+
+
+# --------------------------------------------------------------------------- reading
+
+
+@app.command()
+def info(as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False) -> None:
+    """The release: model, number of communities, classes, gammas, what is mirrored."""
+    with _service() as nc:
+        data = _guard(nc.info)
+    if as_json:
+        _json(data)
+        return
+    stats = data.get("stats") or {}
+    # Everything below comes from the release's index: printed as text, never read as markup.
+    out.print(
+        Text.assemble((str(data.get("model", "?")), "bold"), f" · release {data.get('release_id', '?')}")
+    )
+    layers = data.get("layers") or ["?", "?"]
+    out.print(
+        Text(
+            f"{data.get('communities', 0):,} communities · gammas {', '.join(str(g) for g in data.get('gammas', []))} · "
+            f"layers {layers[0]}–{layers[-1]} · {data.get('curated', 0):,} curated"
+        )
+    )
+    if stats:
+        out.print(
+            Text(
+                f"prompts explained {stats.get('prompts_explained', 0):,} · coverage any {stats.get('coverage_any', '?')} % "
+                f"· ≥4 layers {stats.get('coverage_4', '?')} % · ≥12 layers {stats.get('coverage_12', '?')} %"
+            )
+        )
+    for c in data.get("classes", []):
+        out.print(Text(f"  {c['id']:<12} {c['count']:>5,}  {c['name']}"))
+    m = data.get("mirror") or {}
+    out.print(
+        Text(
+            f"mirrored: {m.get('mirrored', 0):,} of {m.get('communities', 0):,} detail files · "
+            f"data dir {_settings().data_dir}"
+        )
+    )
+
+
+@app.command()
+def search(
+    query: Annotated[
+        str,
+        typer.Argument(
+            help='Words, "phrases", -exclusions, ids, neurons (L2:1857) and filters like class:grammar.'
+        ),
+    ] = "",
+    limit: Annotated[int, typer.Option("--limit", "-n")] = 20,
+    offset: int = 0,
+    sort: Annotated[
+        str,
+        typer.Option(help="relevance | prompts | neurons | layers | layer | nec | suff | name | id | random"),
+    ] = "relevance",
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False,
+    as_md: Annotated[bool, typer.Option("--md", help="Print Markdown.")] = False,
+    examples: Annotated[
+        bool, typer.Option("--examples", help="With --md: add each hit's example prompt.")
+    ] = False,
+) -> None:
+    """Search the communities (query syntax: see `nc-interface search --help` or /llms.txt)."""
+    with _service() as nc:
+        res = _guard(lambda: nc.search(SearchQuery(q=query, limit=limit, offset=offset, sort=sort)))
+    if as_json:
+        _json(res)
+        return
+    if as_md:
+        from .render import search_markdown
+
+        _write(search_markdown(res, examples=examples), None)
+        return
+    shown = f"{res.offset + 1}–{res.offset + len(res.hits)} of " if res.hits else ""
+    out.print(
+        _table(
+            [h.community for h in res.hits], title=f"{shown}{res.total:,} communities for {query or '(all)'}"
+        )
+    )
+    for h in res.hits:
+        if h.snippet and h.matched and h.matched[0] != "name":
+            out.print(Text(f"{h.community.id}: {h.snippet}", style="dim"))
+    if res.next_offset is not None:
+        err.print(f"[dim]more: --offset {res.next_offset}[/dim]")
+    for note in res.notes:
+        err.print(f"[yellow]note:[/yellow] {escape(note)}")
+
+
+@app.command()
+def show(
+    ref: Annotated[str, typer.Argument(help="Community id (228121, #c/228121 or an explorer link).")],
+    prompts: Annotated[int, typer.Option("--prompts", "-p", help="Prompts to show.")] = 5,
+    sections: Annotated[
+        str | None, typer.Option(help="Comma list of overview, tests, neurons, family, coverage, prompts.")
+    ] = None,
+    fmt: Annotated[str, typer.Option("--format", "-f", help="md | txt | json | html | raw")] = "md",
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Write to a file instead of the terminal.")
+    ] = None,
+    lang: Annotated[str, typer.Option(help="Language of the html page: en | de")] = "en",
+) -> None:
+    """One community as Markdown, text, JSON, a printable HTML page or the raw upstream file."""
+    from . import render
+
+    with _service() as nc:
+        if fmt == "raw":
+            raw = _guard(lambda: nc.raw(ref))
+            _write(json.dumps(raw, ensure_ascii=False, indent=2), output)
+            return
+        detail = _guard(lambda: nc.community(ref))
+    chosen = _csv(sections)
+    if fmt == "json":
+        detail.prompts = detail.prompts[: max(0, prompts)]
+        _write(detail.model_dump_json(indent=2), output)
+    elif fmt == "md":
+        _write(
+            _guard(lambda: render.community_markdown(detail, sections=chosen, max_prompts=prompts)), output
+        )
+    elif fmt == "txt":
+        _write(_guard(lambda: render.community_text(detail, sections=chosen, max_prompts=prompts)), output)
+    elif fmt == "html":
+        # A file of its own: no links into a site that is not there (only out to Goodfire's explorer).
+        _write(render.community_html(detail, max_prompts=prompts, lang=lang, links=None), output)
+    else:
+        raise _fail("format must be one of md, txt, json, html, raw")
+
+
+@app.command()
+def neuron(
+    ref: Annotated[
+        str,
+        typer.Argument(help="Neuron as L<layer>:<index>, e.g. L2:1857 (L2:4786 is an always-on hub)."),
+    ],
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Communities that contain a neuron (searches the mirrored detail files)."""
+    with _service() as nc:
+        rep = _guard(lambda: nc.neuron(ref))
+    if as_json:
+        _json(rep)
+        return
+    hub = " · [bold]always-on hub[/bold]" if rep.always_on else ""
+    out.print(f"[bold]{escape(rep.neuron.id)}[/bold]: {len(rep.communities)} communities{hub}")
+    if rep.communities:
+        out.print(_table(rep.communities))
+    if rep.note:
+        err.print(f"[yellow]note:[/yellow] {escape(rep.note)}")
+
+
+@app.command()
+def overlap(
+    ref: Annotated[str, typer.Argument(help="Community id.")],
+    top: int = 15,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Communities that share neurons with this one (mirrored detail files)."""
+    with _service() as nc:
+        rep = _guard(lambda: nc.overlap(ref, top=top))
+    if as_json:
+        _json(rep)
+        return
+    out.print(
+        f"[bold]{escape(rep.community.id)}[/bold] {escape(rep.community.name)} · {rep.n_neurons} neurons"
+    )
+    if rep.neighbours:
+        extra = {
+            "shared": [str(n.shared) for n in rep.neighbours],
+            "jaccard": [f"{n.jaccard:.2f}" for n in rep.neighbours],
+            "contained": [f"{n.containment:.2f}" for n in rep.neighbours],
+        }
+        out.print(_table([n.community for n in rep.neighbours], extra=extra))
+    else:
+        out.print("no mirrored community shares a neuron with it")
+    if rep.note:
+        err.print(f"[yellow]note:[/yellow] {escape(rep.note)}")
+
+
+@app.command()
+def compare(
+    refs: Annotated[list[str], typer.Argument(help="2 to 12 community ids.")],
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Shared neurons and layers of several communities."""
+    with _service() as nc:
+        rep = _guard(lambda: nc.compare(refs))
+    if as_json:
+        _json(rep)
+        return
+    out.print(_table(rep.communities))
+    for p in rep.pairs:
+        out.print(Text(f"{p['a']} × {p['b']}: {p['shared']} shared neurons (Jaccard {p['jaccard']:.2f})"))
+    if rep.shared_by_all:
+        out.print(
+            Text(
+                "in all: " + ", ".join(rep.shared_by_all[:40]) + (" …" if len(rep.shared_by_all) > 40 else "")
+            )
+        )
+    if rep.missing:
+        err.print(f"[yellow]not compared:[/yellow] {escape(', '.join(rep.missing))} (no such community)")
+    for cids, reason in _by_reason(rep.unavailable):
+        err.print(f"[yellow]not compared:[/yellow] {escape(_ids_text(cids))} ({escape(reason)})")
+    if rep.note:
+        err.print(f"[yellow]note:[/yellow] {escape(rep.note)}")
+
+
+@app.command()
+def similar(
+    ref: Annotated[str | None, typer.Argument(help="Community id (or use --text).")] = None,
+    text: Annotated[str | None, typer.Option("--text", "-t", help="Free text (English).")] = None,
+    top: int = 10,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Communities whose label and description read alike."""
+    with _service() as nc:
+        hits = _guard(lambda: nc.similar(ref, text=text, top=top))
+    if as_json:
+        _json([h.model_dump(mode="json") for h in hits])
+        return
+    out.print(_table([h.community for h in hits], extra={"score": [f"{h.score:.3f}" for h in hits]}))
+
+
+@app.command("random")
+def random_(
+    n: Annotated[int, typer.Option("--n", "-n")] = 5,
+    seed: int | None = None,
+    query: Annotated[
+        str | None, typer.Option("--query", "-q", help="Pick among the hits of this search.")
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """A few random communities."""
+    with _service() as nc:
+        picks = _guard(lambda: nc.random(n, seed=seed, query=query))
+    if as_json:
+        _json([c.model_dump(mode="json") for c in picks])
+        return
+    out.print(_table(picks))
+
+
+@app.command()
+def glossary(lang: Annotated[str, typer.Option(help="en | de")] = "en") -> None:
+    """What the words mean."""
+    from .glossary import glossary as words
+
+    for term in words(lang)["terms"]:
+        out.print(f"[bold]{escape(term['term'])}[/bold]: {escape(term['text'])}")
+
+
+@app.command()
+def export(
+    query: Annotated[str, typer.Argument(help="Search query; empty = all communities.")] = "",
+    fmt: Annotated[
+        str,
+        typer.Option(
+            "--format",
+            "-f",
+            help="csv | ndjson | md. In CSV, a text cell that starts with = + - @ (or a tab) gets a leading "
+            "apostrophe, so that spreadsheets do not read tokens such as '-three' as formulas; NDJSON keeps "
+            "every value as it is.",
+        ),
+    ] = "csv",
+    output: Annotated[Path | None, typer.Option("--output", "-o")] = None,
+    details: Annotated[
+        bool, typer.Option("--details", help="ndjson/md: add the detail of mirrored communities.")
+    ] = False,
+    prompts: Annotated[int, typer.Option(help="With --details: prompts per community.")] = 3,
+) -> None:
+    """Every hit of a search as CSV, NDJSON or Markdown (no downloads: details only from the mirror).
+
+    CSV cells that a spreadsheet would compute (starting with = + - @ or a tab) start with an apostrophe.
+    """
+    from . import render
+
+    if fmt not in ("csv", "ndjson", "md"):
+        raise _fail("format must be one of csv, ndjson, md")
+    with _service() as nc:
+        q = _guard(lambda: SearchQuery(q=query, facets=False))
+        _guard(lambda: nc.search(q.model_copy(update={"limit": 0})))
+        if output:  # as `show -o` does
+            output.parent.mkdir(parents=True, exist_ok=True)
+        stream = open(output, "w", encoding="utf-8") if output else sys.stdout  # noqa: SIM115
+        n = 0
+        summary_only: dict[str, str] = {}  # with --details: community -> why its detail is not in the export
+        try:
+            if fmt == "csv":
+                stream.write(render.csv_header())
+            elif fmt == "md":
+                stream.write(f"# Neuron communities export\n\nQuery: {render.code(query or '(all)')}\n\n")
+            for hit in nc.iter_search(q):
+                c = hit.community
+                n += 1
+                if fmt == "csv":
+                    stream.write(render.csv_line(c))
+                    continue
+                d = None
+                if details:
+                    try:
+                        d = nc.community(c.id, max_prompts=prompts, remote=False)
+                    except NotFound:  # in the index, but the release has no detail file for it
+                        summary_only[c.id] = NO_DETAIL_FILE
+                    except NotMirrored:
+                        summary_only[c.id] = "not mirrored (an export reads only the local mirror)"
+                    except Exception as exc:  # noqa: BLE001 - damaged, an odd shape: export the summary
+                        summary_only[c.id] = _message(exc)
+                if fmt == "ndjson":
+                    stream.write(render.ndjson_line(d or c))
+                elif d is not None:
+                    stream.write(
+                        "#"
+                        + render.community_markdown(d, max_prompts=prompts).replace("\n## ", "\n### ")
+                        + "\n"
+                    )
+                else:
+                    stream.write(f"- {render.summary_line(c)}\n")
+        except _EXPECTED as exc:  # e.g. a later page of a regex search that runs out of time
+            raise _fail(_message(exc)) from None
+        finally:
+            if output:
+                stream.close()
+    if output:
+        err.print(f"wrote {n:,} communities to {escape(str(output))}")
+    for cids, reason in _by_reason(summary_only):
+        err.print(f"[yellow]summary only, no detail:[/yellow] {escape(_ids_text(cids))} ({escape(reason)})")
+
+
+# --------------------------------------------------------------------------- mirror
+
+
+@app.command()
+def mirror(
+    ids: Annotated[list[str] | None, typer.Argument(help="Community ids to mirror.")] = None,
+    everything: Annotated[
+        bool,
+        typer.Option(
+            "--all",
+            help="Every detail file of the release (1,941 files, about 28 MB download, 73 MB of JSON). "
+            "A full mirror needs Goodfire's consent.",
+        ),
+    ] = False,
+    query: Annotated[
+        str | None, typer.Option("--query", "-q", help="All communities this search finds.")
+    ] = None,
+    top: Annotated[int | None, typer.Option(help="Only the first N of the selection.")] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Only show what would be downloaded.")] = False,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask before large downloads.")] = False,
+) -> None:
+    """Download detail files into the local mirror (resumable). Neuron look-ups, overlaps and prompt search need them.
+
+    The command line has no per-job limit (mirror jobs started through the API or MCP have one,
+    NC_MAX_MIRROR_COMMUNITIES). Exit status: 0 = done, 2 = some files failed (run the same command
+    again to retry them), 1 = nothing could be fetched or the run stopped early.
+    """
+    if not (ids or everything or query is not None):
+        raise _fail("choose what to mirror: ids, --query or --all")
+    request = _guard(lambda: MirrorRequest(ids=ids or None, query=query, all=everything, top=top))
+    with _service() as nc:
+        plan = _guard(lambda: nc.plan_mirror(request))
+        est = plan.estimate()
+        out.print(
+            f"[bold]{est['communities']:,}[/bold] communities · {est['files_total']:,} files, "
+            f"{est['files_present']:,} already mirrored, [bold]{est['files_to_fetch']:,}[/bold] to fetch "
+            f"(about {est['estimated_download_bytes'] / 1e6:,.1f} MB download)"
+        )
+        if dry_run:
+            return
+        if est["files_to_fetch"] == 0:
+            out.print("nothing to download")
+            nc.index_mirrored(plan.communities)
+            return
+        if nc.settings.offline:
+            raise _fail("offline (--offline / NC_OFFLINE=1): nothing can be downloaded")
+        rate = nc.settings.requests_per_second
+        seconds = est["files_to_fetch"] / max(rate, 0.1)
+        duration = f"{seconds / 60:,.0f} min" if seconds >= 90 else f"{max(1, round(seconds))} s"
+        err.print(f"[dim]{POLITENESS}[/dim]")
+        err.print(f"[dim]at {rate:g} requests/s this takes at least {duration}[/dim]")
+        if (
+            est["files_to_fetch"] > 300
+            and not yes
+            and not typer.confirm("Start the download?", default=False, err=True)
+        ):
+            raise typer.Exit(1)
+        progress = Progress(
+            TextColumn("{task.description}"), BarColumn(), MofNCompleteColumn(), TimeElapsedColumn(), TimeRemainingColumn(),
+            console=err,
+        )  # fmt: skip
+        with progress:
+            task = progress.add_task("fetching", total=est["files_to_fetch"])
+            try:
+                report = nc.mirror(
+                    plan,
+                    on_progress=lambda rep, _res: progress.update(
+                        task,
+                        completed=rep.fetched + rep.skipped + rep.absent + rep.failed + rep.not_attempted,
+                    ),
+                )
+            except KeyboardInterrupt:
+                err.print("\ninterrupted - run the same command again to continue")
+                raise typer.Exit(130) from None
+        out.print(
+            f"fetched {report.fetched:,} files ({report.bytes_fetched / 1e6:,.1f} MB of JSON) in {report.seconds:,.0f} s"
+            + (f", {report.absent:,} not present upstream" if report.absent else "")
+            + (f", [red]{report.failed:,} failed[/red]" if report.failed else "")
+        )
+        for line in report.errors[:5]:
+            err.print(f"[red]{escape(line)}[/red]")
+        if report.stopped:
+            err.print(
+                f"[red]stopped early: {escape(report.stopped)}[/red]\n"
+                f"{report.not_attempted:,} files were not tried; run the same command again later to continue"
+            )
+        elif report.failed:
+            err.print(
+                f"{report.failed:,} files failed; run the same command again later to fetch them "
+                "(files already mirrored are not fetched again)"
+            )
+        if report.nothing_worked or report.stopped:
+            raise typer.Exit(1)
+        if report.failed:
+            raise typer.Exit(2)  # partly done: what arrived is mirrored, the rest can be fetched again
+
+
+@app.command()
+def status(as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    """How much of the release is mirrored, and where."""
+    with _service() as nc:
+        data = _guard(nc.mirror_status)
+        data["data_dir"] = str(nc.settings.data_dir)
+        data["release_url"] = nc.catalog.release_url
+    if as_json:
+        _json(data)
+        return
+    per_job = data.pop("max_per_job", None)
+    allowed = data.pop("allowed", None)
+    for key, value in data.items():
+        shown = f"{value:,}" if isinstance(value, int) and not isinstance(value, bool) else str(value)
+        out.print(Text(f"{key:>16}: {shown}"))  # paths and addresses are text, not markup
+    if per_job is not None:
+        # What a server with these settings lets the API and MCP do; `mirror` here is not limited.
+        jobs = (
+            f"at most {per_job:,} communities per job" if allowed else "none (NC_ALLOW_MIRROR=0, or offline)"
+        )
+        out.print(Text(f"{'API/MCP jobs':>16}: {jobs}"))
+
+
+# --------------------------------------------------------------------------- servers
+
+
+def _export_settings(settings: Settings) -> None:
+    """The server builds its service from the environment, so hand the command-line options on that way."""
+    os.environ["NC_DATA_DIR"] = str(settings.data_dir)
+    if settings.release_url:
+        os.environ["NC_RELEASE_URL"] = settings.release_url
+    if settings.offline:
+        os.environ["NC_OFFLINE"] = "1"
+    os.environ["NC_REQUESTS_PER_SECOND"] = str(settings.requests_per_second)
+    os.environ["NC_MAX_CONCURRENCY"] = str(settings.max_concurrency)
+
+
+@app.command()
+def serve(
+    host: Annotated[
+        str, typer.Option(help="Interface to bind; 0.0.0.0 makes the server reachable from other machines.")
+    ] = "127.0.0.1",
+    port: int = 8000,
+    reload: Annotated[bool, typer.Option(help="Restart on code changes (development).")] = False,
+    log_level: str = "info",
+) -> None:
+    """Run the web page, the HTTP API and the MCP endpoint (one process; download jobs and limits live in it).
+
+    In a container (NC_IN_CONTAINER=1, set by the image) the server must bind 0.0.0.0; who can reach it
+    is then decided by the published port, so the warning about other machines becomes a short note.
+    """
+    import uvicorn
+
+    from .api import mcp_available
+
+    settings = _settings()
+    in_container = settings.in_container
+    _export_settings(settings)
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        if not settings.allowed_hosts:
+            err.print(
+                "[yellow]note:[/yellow] the server answers only to the names localhost, 127.0.0.1 and ::1. "
+                "To reach it under another name or address (e.g. from hive containers), list that name: "
+                "NC_ALLOWED_HOSTS=communities.internal,host.docker.internal (or * for any; not advisable without an API key)."
+            )
+        if not settings.api_keys and in_container:
+            err.print(
+                "[yellow]note:[/yellow] in a container the published port decides who can reach the server "
+                "(docker-compose.yml publishes it on 127.0.0.1 unless NC_BIND says otherwise). Set NC_API_KEYS if "
+                "you publish it beyond 127.0.0.1; serving the data to others needs Goodfire's permission."
+            )
+        elif not settings.api_keys:
+            err.print(
+                "[yellow]warning:[/yellow] the server is reachable from other machines and has no API key "
+                "(set NC_API_KEYS). Re-serving the data publicly needs Goodfire's permission."
+            )
+    # The app mounts /mcp only when the MCP SDK imports (see api.create_app).
+    endpoints = "API docs: /docs, " + ("MCP: /mcp, " if mcp_available() else "") + "guide: /llms.txt"
+    err.print(f"Neuron Communities Interface on http://{escape(host)}:{port}  ({endpoints})")
+    uvicorn.run(
+        "nc_interface.api:create_app", factory=True, host=host, port=port, reload=reload, log_level=log_level
+    )
+
+
+@app.command()
+def mcp() -> None:
+    """Run the MCP server on stdin/stdout (for desktop MCP clients and other programs that start it)."""
+    try:
+        from .mcp_server import run_stdio
+    except ImportError:
+        raise _fail(
+            'the MCP SDK is missing (it belongs to the base install): pip install "mcp>=1.10"'
+        ) from None
+    run_stdio(_service())
+
+
+if __name__ == "__main__":  # pragma: no cover
+    app()

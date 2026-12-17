@@ -1,0 +1,66 @@
+# Lint and test the search interface in interface/ (the neuron_communities pipeline is not touched).
+# The tests use a synthetic release served by respx: no network, no data from Goodfire.
+name: interface
+
+on:
+  push:
+    paths:
+      - "interface/**"
+      - ".github/workflows/interface.yml"
+  pull_request:
+    paths:
+      - "interface/**"
+      - ".github/workflows/interface.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interface-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: interface
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      # One ruff version for everyone: the formatter's style can change between releases.
+      - name: Install ruff
+        run: python -m pip install "ruff==0.17.8"
+      - name: ruff check
+        run: ruff check .
+      - name: ruff format
+        run: ruff format --check .
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: interface/pyproject.toml
+      # CI-only guard: on Python 3.10 the newest FastAPI is 0.162.x, which calls
+      # opentelemetry._logs.get_logger() with positional arguments that opentelemetry-api 1.46.0
+      # rejects (TypeError on every request); 1.46.1 accepts them again.  Users get whatever pip
+      # resolves, which is a later release.
+      - name: Install
+        run: python -m pip install -e ".[dev]" "opentelemetry-api!=1.46.0"
+      # pyproject's addopts deselect the tests marked live (they would talk to static.goodfire.ai).
+      - name: Test
+        run: python -m pytest

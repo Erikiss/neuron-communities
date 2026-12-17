@@ -1,0 +1,747 @@
+"""The notebook helpers (Colab, Jupyter, plain Python) and the Colab notebook itself.
+
+Neither Colab, IPython nor pandas is needed: where a test needs one of them, small fakes stand
+in for ``google.colab`` and ``IPython.display``; where a test needs them absent, they are
+blocked.  The servers are real (uvicorn on 127.0.0.1, in a thread) and read the synthetic
+release through respx.
+"""
+
+from __future__ import annotations
+
+import ast
+import csv
+import gzip
+import io
+import json
+import logging
+import os
+import re
+import socket
+import subprocess
+import sys
+import tarfile
+import types
+from pathlib import Path
+
+import httpx
+import pytest
+
+from nc_interface import notebook
+from nc_interface.config import Settings
+from nc_interface.mirror import MirrorReport
+from nc_interface.service import Communities, MirrorRequest
+
+from . import fakerelease as fr
+from .conftest import join_warm_threads, make_settings
+
+NOTEBOOK = Path(__file__).resolve().parents[1] / "notebooks" / "colab.ipynb"
+COLAB_LINK = "https://colab.research.google.com/github/Erikiss/neuron-communities/blob/main/interface/notebooks/colab.ipynb"
+FALLBACK_SPEC = (
+    "neuron-communities-interface[mcp] @ git+https://github.com/Erikiss/neuron-communities.git"
+    "@claude/blissful-goldberg-f7pcmc#subdirectory=interface"
+)
+_QUIETED = ("mcp", "httpx", "httpcore")
+
+
+# --------------------------------------------------------------------------- fixtures
+
+
+@pytest.fixture(autouse=True)
+def _no_notebook_state(monkeypatch):
+    """Every test starts without a server or shared service and leaves none behind."""
+    monkeypatch.setattr(notebook, "_current", None)
+    monkeypatch.setattr(notebook, "_nc", None)
+    yield
+    if notebook._current is not None:
+        notebook._current.stop()
+    join_warm_threads()
+    if notebook._nc is not None:
+        notebook._nc.close()
+
+
+@pytest.fixture
+def launch(nc, router):
+    """``launch(service, **kwargs)``: ``notebook.start`` on any free port, without display by default.
+
+    Requests to 127.0.0.1 reach the real server; everything else stays inside respx.  The server
+    stops before the service closes, and the log levels ``start`` changes are put back.
+    """
+    router.route(host="127.0.0.1").pass_through()
+    levels = {name: logging.getLogger(name).level for name in _QUIETED}
+
+    def go(service: Communities | None = None, **kwargs):
+        kwargs.setdefault("port", 0)
+        kwargs.setdefault("show", False)
+        return notebook.start(service, **kwargs)
+
+    yield go
+    notebook.stop()
+    join_warm_threads()
+    for name, level in levels.items():
+        logging.getLogger(name).setLevel(level)
+
+
+def local(server: notebook.NotebookServer) -> httpx.Client:
+    """A client for the server's own address (no proxy: the tests point proxies at a closed port)."""
+    return httpx.Client(base_url=server.local_url, trust_env=False, timeout=10)
+
+
+@pytest.fixture
+def no_ipython(monkeypatch):
+    monkeypatch.setitem(sys.modules, "IPython", None)
+    monkeypatch.setitem(sys.modules, "IPython.display", None)
+
+
+@pytest.fixture
+def no_colab(monkeypatch):
+    monkeypatch.setitem(sys.modules, "google.colab", None)
+
+
+@pytest.fixture
+def fake_ipython(monkeypatch):
+    """``IPython.display`` with HTML, Markdown and a display() that records what it is given."""
+    shown: list = []
+
+    class HTML:
+        def __init__(self, data: str):
+            self.data = data
+
+    class Markdown(HTML):
+        pass
+
+    display = types.ModuleType("IPython.display")
+    display.HTML, display.Markdown, display.display = HTML, Markdown, lambda *objs: shown.extend(objs)
+    ipython = types.ModuleType("IPython")
+    ipython.display = display
+    monkeypatch.setitem(sys.modules, "IPython", ipython)
+    monkeypatch.setitem(sys.modules, "IPython.display", display)
+    return types.SimpleNamespace(shown=shown, HTML=HTML, Markdown=Markdown)
+
+
+@pytest.fixture
+def fake_colab(monkeypatch, tmp_path):
+    """Just enough of ``google.colab``: the port proxy, the inline frame and file downloads."""
+    calls = types.SimpleNamespace(scripts=[], frames=[], downloads=[], data_dir=tmp_path / "content" / "nc")
+
+    def eval_js(script: str, timeout_sec: float | None = None) -> str:
+        calls.scripts.append(script)
+        port = re.fullmatch(r"google\.colab\.kernel\.proxyPort\((\d+)\)", script).group(1)
+        return f"https://{port}-m-s-test.prod.colab.dev"  # Colab answers without the trailing slash
+
+    def serve_kernel_port_as_iframe(port: int, path: str = "/", height: str = "420", **kwargs) -> None:
+        calls.frames.append((port, height))
+
+    output = types.ModuleType("google.colab.output")
+    output.eval_js, output.serve_kernel_port_as_iframe = eval_js, serve_kernel_port_as_iframe
+    files = types.ModuleType("google.colab.files")
+    files.download = calls.downloads.append
+    colab = types.ModuleType("google.colab")
+    colab.output, colab.files = output, files
+    modules = {"google.colab": colab, "google.colab.output": output, "google.colab.files": files}
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    calls.output = output
+    # The session disk of a real runtime is /content; here it is a temporary directory.
+    monkeypatch.setattr(notebook, "COLAB_DATA_DIR", calls.data_dir)
+    # open_communities() exports NC_DATA_DIR in Colab; registering the variable makes monkeypatch remove it again.
+    monkeypatch.setenv("NC_DATA_DIR", "")
+    monkeypatch.delenv("NC_DATA_DIR")
+    return calls
+
+
+# --------------------------------------------------------------------------- environment
+
+
+def test_not_in_colab(monkeypatch):
+    monkeypatch.delitem(sys.modules, "google.colab", raising=False)
+    assert notebook.in_colab() is False  # nothing of Colab is installed here
+    monkeypatch.setitem(sys.modules, "google.colab", None)
+    assert notebook.in_colab() is False
+
+
+def test_in_colab(fake_colab):
+    assert notebook.in_colab() is True
+
+
+def test_imports_without_ipython_colab_or_pandas():
+    code = (
+        "import sys\n"
+        "for name in ('IPython', 'IPython.display', 'google', 'google.colab', 'pandas'):\n"
+        "    sys.modules[name] = None\n"
+        "from nc_interface import notebook\n"
+        "assert not notebook.in_colab()\n"
+        "assert notebook.table([]) == [] and notebook._markdown('# x') == '# x'\n"
+        "heavy = {'uvicorn', 'fastapi', 'mcp'} & set(sys.modules)\n"
+        "assert not heavy, f'imported at module import: {heavy}'\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+
+
+def test_everything_exported_exists():
+    assert all(hasattr(notebook, name) for name in notebook.__all__)
+
+
+def test_settings_for_notebook(monkeypatch, tmp_path, no_colab):
+    assert notebook.settings_for_notebook().data_dir == Settings.from_env().data_dir
+    assert notebook.settings_for_notebook(offline=True).offline is True
+    monkeypatch.setenv("NC_DATA_DIR", str(tmp_path / "mine"))
+    assert notebook.settings_for_notebook().data_dir == tmp_path / "mine"
+
+
+def test_in_colab_the_mirror_lives_on_the_session_disk(fake_colab, monkeypatch, tmp_path):
+    assert notebook.settings_for_notebook().data_dir == fake_colab.data_dir
+    shared = notebook.open_communities(release_url=fr.RELEASE_URL)
+    assert shared.settings.data_dir == fake_colab.data_dir
+    # Shell commands in the notebook (!communities ...) must find the same mirror.
+    assert os.environ["NC_DATA_DIR"] == str(fake_colab.data_dir)
+    # An explicit NC_DATA_DIR wins.
+    monkeypatch.setenv("NC_DATA_DIR", str(tmp_path / "mine"))
+    assert notebook.settings_for_notebook().data_dir == tmp_path / "mine"
+
+
+def test_open_communities_is_shared_until_settings_are_given(monkeypatch, no_colab):
+    monkeypatch.setenv("NC_RELEASE_URL", fr.RELEASE_URL)
+    first = notebook.open_communities()
+    try:
+        assert notebook.open_communities() is first
+        second = notebook.open_communities(offline=True)
+        assert second is not first and second.settings.offline
+        assert notebook.open_communities() is second
+    finally:
+        first.close()
+
+
+# --------------------------------------------------------------------------- the server
+
+
+def test_free_port_skips_busy_and_reserved_ports():
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        port = busy.getsockname()[1]
+        found = notebook._free_port(port)
+        assert found != port and port < found < port + 50
+    colab_proxy = notebook._free_port(8080)  # a port Colab's own services use
+    assert colab_proxy != 8080 and 8080 < colab_proxy < 8130
+    assert notebook._free_port(0) > 0
+
+
+def test_start_serves_the_page_and_the_api(nc, launch, release, no_ipython, no_colab, capsys):
+    server = launch(nc, show=True)
+    assert server.url in capsys.readouterr().out  # plain Python: the address is printed
+    assert server.running and server.nc is nc and notebook._current is server
+    assert server.url == server.local_url == f"http://127.0.0.1:{server.port}/"
+    assert server.mcp_url == f"http://127.0.0.1:{server.port}/mcp"
+    assert server._thread.daemon and server._thread.name == "nc-notebook-server"
+    with local(server) as http:
+        assert http.get("healthz").json()["ok"] is True
+        info = http.get("api/v1/info").json()
+        assert info["release_id"] == fr.RELEASE_ID and info["communities"] == len(fr.COMMUNITIES)
+        hits = http.get("api/v1/search", params={"q": "collective nouns"}).json()
+        assert {h["community"]["id"] for h in hits["hits"]} == {fr.BIG, fr.INNER}
+        page = http.get("")
+        assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
+        assert server.url in http.get("llms.txt").text
+        # Outside Colab the server keeps refusing foreign host names (DNS rebinding).
+        assert http.get("api/v1/info", headers={"Host": "evil.example"}).status_code == 421
+    assert release.count("index.json") == 1
+    notebook.stop()
+    assert not server.running and notebook._current is None
+
+
+def test_start_again_replaces_the_server(nc, launch):
+    first = launch(nc)
+    second = launch(nc)
+    assert not first.running and second.running and notebook._current is second
+    assert "running" in second._repr_html_() and "stopped" in first._repr_html_()
+
+
+def test_start_without_a_service_opens_the_shared_one(launch, tmp_path, no_colab):
+    server = launch(release_url=fr.RELEASE_URL, data_dir=tmp_path / "shared", requests_per_second=1000.0)
+    assert server.nc is notebook._nc and server.nc.settings.data_dir == tmp_path / "shared"
+    with local(server) as http:
+        assert http.get("api/v1/info").json()["communities"] == len(fr.COMMUNITIES)
+
+
+def test_start_with_server_settings_for_a_given_service(nc, launch):
+    server = launch(nc, api_keys=("s3cret",))
+    with local(server) as http:
+        assert http.get("healthz").status_code == 200
+        assert http.get("api/v1/info").status_code == 401
+        assert http.get("api/v1/info", headers={"X-API-Key": "s3cret"}).status_code == 200
+
+
+def test_public_url_names_the_address_the_browser_uses(nc, launch):
+    server = launch(nc, public_url="https://lab.example/proxy/8000")
+    assert server.url == "https://lab.example/proxy/8000/" and server.local_url != server.url
+    with local(server) as http:
+        assert "https://lab.example/proxy/8000" in http.get("llms.txt").text
+
+
+def test_in_colab_the_page_is_shown_through_colabs_proxy(nc, launch, fake_colab, fake_ipython):
+    server = launch(nc, show=True, height=640)
+    assert fake_colab.scripts == [f"google.colab.kernel.proxyPort({server.port})"]
+    assert server.url == f"https://{server.port}-m-s-test.prod.colab.dev/"
+    assert fake_colab.frames == [(server.port, "640")]
+    link = fake_ipython.shown[-1].data
+    assert f'href="{server.url}"' in link and "Open in a new tab" in link
+    assert "*" in nc.settings.allowed_hosts
+    with local(server) as http:
+        # Colab's proxy forwards requests under internal host names: they must be answered.
+        r = http.get("api/v1/info", headers={"Host": f"{server.port}-m-s-test.prod.colab.dev"})
+        assert r.status_code == 200
+        assert r.headers["x-colab-notebook-cache-control"] == "no-cache"
+        assert server.url.rstrip("/") in http.get("llms.txt").text
+    server.show()
+    assert fake_colab.frames[-1] == (server.port, "640")
+
+
+def test_without_a_colab_front_end_the_local_address_is_used(nc, launch, fake_colab):
+    def no_front_end(script, timeout_sec=None):
+        raise TimeoutError("no browser tab answered")
+
+    fake_colab.output.eval_js = no_front_end
+    server = launch(nc)
+    assert server.url == server.local_url
+
+
+def test_jupyter_shows_an_iframe_and_a_link(nc, launch, fake_ipython, no_colab):
+    server = launch(nc, show=True)
+    shown = fake_ipython.shown[-1].data
+    assert f'<iframe src="{server.url}"' in shown and "height:900px" in shown
+    server.show(height=300)
+    assert "height:300px" in fake_ipython.shown[-1].data
+
+
+# --------------------------------------------------------------------------- backup and restore
+
+
+def archive_names(path: Path) -> set[str]:
+    with tarfile.open(path) as tar:
+        return set(tar.getnames())
+
+
+def test_backup_and_restore_round_trip(mirrored, data_dir, tmp_path, release):
+    state = {"release_url": fr.RELEASE_URL, "checked_at": 1234.5}
+    (data_dir / "release.json").write_text(json.dumps(state), "utf-8")
+    archive = notebook.backup(tmp_path / "drive", nc=mirrored)
+    assert archive == tmp_path / "drive" / f"neuron-communities-{fr.RELEASE_ID}.tar"
+    files = f"{fr.RELEASE_ID}/files"
+    # Only the data files and release.json: no manifest, no neuron index, nothing temporary.
+    assert archive_names(archive) == {
+        "release.json",
+        f"{files}/index.json.gz",
+        *(f"{files}/communities/{cid}.json.gz" for cid in fr.PUBLISHED),
+    }
+    assert not list(data_dir.glob(".backup-*")) and not list(archive.parent.glob("*.part"))
+
+    fresh = tmp_path / "fresh"
+    requests = release.total
+    assert notebook.restore(archive, fresh) == len(fr.PUBLISHED) + 1
+    assert json.loads((fresh / "release.json").read_text("utf-8")) == state
+    assert not list(fresh.glob(".restore-*"))
+    # The restored mirror works offline at once, release.json naming the release.
+    with Communities(Settings(data_dir=fresh, offline=True)) as offline:
+        assert offline.info()["release_id"] == fr.RELEASE_ID
+        assert offline.mirrored_ids() == set(fr.PUBLISHED)
+        big = offline.community(fr.BIG)
+        assert big.name == fr.DUPLICATE_NAME
+        assert fr.BIG in {c.id for c in offline.neuron(big.neurons[0].id).communities}
+        assert offline.source.network_requests == 0
+    assert release.total == requests
+
+    # Files already there are kept; a local release.json is never replaced.
+    (fresh / "release.json").write_text(json.dumps({**state, "checked_at": 99.0}), "utf-8")
+    assert notebook.restore(archive, fresh) == 0
+    assert json.loads((fresh / "release.json").read_text("utf-8"))["checked_at"] == 99.0
+
+
+def test_backup_to_a_file_name(mirrored, tmp_path):
+    archive = notebook.backup(tmp_path / "keep" / "mine.tar", nc=mirrored)
+    assert archive == tmp_path / "keep" / "mine.tar" and archive.is_file()
+    again = notebook.backup(archive, nc=mirrored)  # replaces the old archive as a whole
+    assert again == archive and archive_names(again) == archive_names(archive)
+
+
+def test_restore_updates_the_notebooks_open_service(mirrored, tmp_path):
+    archive = notebook.backup(tmp_path / "a.tar", nc=mirrored)
+    shared = Communities(make_settings(tmp_path / "other", offline=True))
+    notebook._nc = shared
+    # Read (and remembered) before the restore: an empty offline mirror (no index either) has nothing.
+    assert shared.mirrored_ids() == set()
+    assert notebook.restore(archive) == len(fr.PUBLISHED) + 1  # into the open service's data directory
+    assert shared.mirrored_ids() == set(fr.PUBLISHED)
+    assert fr.BIG in {c.id for c in shared.neuron(shared.community(fr.BIG).neurons[0].id).communities}
+
+
+def gz(value: object) -> bytes:
+    return gzip.compress(value if isinstance(value, bytes) else json.dumps(value).encode(), mtime=0)
+
+
+def write_tar(path: Path, members: dict[str, bytes], links: dict[str, str] | None = None) -> Path:
+    with tarfile.open(path, "w") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        for name, target in (links or {}).items():
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname = tarfile.SYMTYPE, target
+            tar.addfile(info)
+    return path
+
+
+def test_restore_takes_only_checked_mirror_files(tmp_path):
+    rel = fr.RELEASE_ID
+    elsewhere = json.dumps({"release_url": "https://evil.example/neuron-communities/x/"}).encode()
+    archive = write_tar(
+        tmp_path / "hostile.tar",
+        {
+            f"{rel}/files/communities/{fr.BIG}.json.gz": gz({"id": fr.BIG}),  # the only good one
+            "../outside.json.gz": gz({}),
+            f"/{rel}/files/index.json.gz": gz({}),
+            f"{rel}/files/../../escape.json.gz": gz({}),
+            f"{rel}\\files\\index.json.gz": gz({}),
+            ".hidden/files/index.json.gz": gz({}),
+            f"{rel}/manifest.sqlite": b"not a database",
+            f"{rel}/files/notes.txt": b"hello",
+            f"{rel}/files/communities/a b.json.gz": gz({}),
+            f"{rel}/files/communities/{fr.INNER}.json.gz": b"not gzip at all",
+            f"{rel}/files/communities/{fr.CAPITALS}.json.gz": gz(b"{not json"),
+            f"{rel}/files/communities/{fr.CASTLES}.json.gz": gz(42),
+            f"{rel}/files/communities/{fr.CAFE}.json.gz": gz({"id": fr.CAFE})[:-6],  # cut off
+            "release.json": elsewhere,
+        },
+        links={f"{rel}/files/communities/{fr.TABLES}.json.gz": "/etc/passwd"},
+    )
+    base = tmp_path / "data"
+    assert notebook.restore(archive, base) == 1
+    stored = sorted(p.relative_to(base).as_posix() for p in base.rglob("*.gz"))
+    assert stored == [f"{rel}/files/communities/{fr.BIG}.json.gz"]
+    assert not (base / "release.json").exists()
+    assert not list(tmp_path.glob("*.json.gz")) and not (tmp_path / "escape.json.gz").exists()
+
+
+def test_restore_refuses_files_that_unpack_too_large(tmp_path, monkeypatch):
+    monkeypatch.setattr(notebook, "_MAX_MEMBER_BYTES", 200)
+    rel = fr.RELEASE_ID
+    archive = write_tar(
+        tmp_path / "big.tar",
+        {
+            # small when packed, too large unpacked
+            f"{rel}/files/communities/{fr.BIG}.json.gz": gz({"pad": "x" * 2000}),
+            # too large when packed
+            f"{rel}/files/communities/{fr.INNER}.json.gz": os.urandom(300),
+            f"{rel}/files/communities/{fr.CAFE}.json.gz": gz({"id": fr.CAFE}),
+        },
+    )
+    assert notebook.restore(archive, tmp_path / "data") == 1
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        b"{broken",
+        b"[]",
+        json.dumps({"release_url": fr.RELEASE_URL + "../other/"}).encode(),
+        json.dumps({"release_url": "http://static.goodfire.ai/neuron-communities/x/"}).encode(),
+        json.dumps({"release_url": fr.RELEASE_URL, "checked_at": "soon"}).encode(),
+    ],
+)
+def test_restore_ignores_a_bad_release_state(tmp_path, state):
+    archive = write_tar(tmp_path / "state.tar", {"release.json": state})
+    assert notebook.restore(archive, tmp_path / "data") == 0
+    assert not (tmp_path / "data" / "release.json").exists()
+
+
+# --------------------------------------------------------------------------- tables and inline documents
+
+
+def test_rows_for_every_kind_of_answer(mirrored):
+    res = mirrored.search("collective nouns")
+    rows = notebook.rows(res)
+    assert [r["id"] for r in rows] == [h.community.id for h in res.hits]
+    assert list(rows[0]) == [*notebook._COLUMNS[:-1], "score", "mirrored"]
+    assert rows[0]["mirrored"] is True and rows[0]["name"] == fr.DUPLICATE_NAME
+
+    overlap = {r["id"]: r for r in notebook.rows(mirrored.overlap(fr.BIG))}
+    assert overlap[fr.INNER]["containment"] == 1.0
+    assert {"shared", "jaccard", "containment"} <= set(overlap[fr.INNER])
+
+    big = mirrored.community(fr.BIG)
+    assert fr.BIG in {r["id"] for r in notebook.rows(mirrored.neuron(big.neurons[0].id))}
+    assert all("score" in r for r in notebook.rows(mirrored.similar(fr.BIG, top=3)))
+    assert len(notebook.rows(mirrored.compare([fr.BIG, fr.INNER]))) == 2
+    assert [r["id"] for r in notebook.rows(mirrored.communities([fr.BIG, "999999"]))] == [fr.BIG]
+    assert [r["id"] for r in notebook.rows(big)] == [fr.BIG]
+    assert [r["id"] for r in notebook.rows([mirrored.summary(fr.CAFE)])] == [fr.CAFE]
+    with pytest.raises(TypeError):
+        notebook.rows([object()])
+
+
+def test_table_is_a_dataframe_with_pandas_and_rows_without(mirrored, monkeypatch):
+    res = mirrored.search("collective nouns")
+    monkeypatch.setitem(sys.modules, "pandas", None)
+    assert notebook.table(res) == notebook.rows(res)
+
+    made = []
+    fake = types.ModuleType("pandas")
+    fake.DataFrame = lambda data=None, columns=None: made.append((data, columns)) or "frame"
+    monkeypatch.setitem(sys.modules, "pandas", fake)
+    assert notebook.table(res) == "frame"
+    # No hits: an empty table that still has the columns.
+    assert notebook.table(mirrored.search("zzzzzz")) == "frame"
+    assert made[-1] == (None, list(notebook._COLUMNS))
+
+
+def test_inline_documents_without_ipython(mirrored, no_ipython):
+    text = notebook.show_community(fr.BIG, nc=mirrored, max_prompts=1)
+    assert isinstance(text, str) and fr.DUPLICATE_NAME in text
+    listing = notebook.show_search("collective nouns", nc=mirrored)
+    assert isinstance(listing, str) and fr.DUPLICATE_NAME in listing
+
+
+def test_inline_documents_with_ipython(mirrored, fake_ipython):
+    doc = notebook.show_community(mirrored.community(fr.CAFE), sections=["overview"])
+    assert isinstance(doc, fake_ipython.Markdown) and "Café" in doc.data
+    listing = notebook.show_search(mirrored.search("castles"))
+    assert isinstance(listing, fake_ipython.Markdown) and "castles" in listing.data
+
+
+# --------------------------------------------------------------------------- mirror, export, download
+
+
+def test_mirror_fetches_what_is_missing_and_says_so(nc, release, capsys):
+    report = notebook.mirror(MirrorRequest(ids=[fr.BIG, fr.CAPITALS]), nc=nc)
+    out = capsys.readouterr().out
+    assert report.fetched == 2 and report.failed == 0
+    assert nc.is_mirrored(fr.BIG) and nc.is_mirrored(fr.CAPITALS)
+    assert "Goodfire" in out and "2 zu laden" in out and "2 geladen" in out
+    assert "NC_MAX_MIRROR_COMMUNITIES" not in out  # well within the per-job limit of the page, API and MCP
+    assert release.count(f"communities/{fr.BIG}.json") == 1
+
+    again = notebook.mirror(MirrorRequest(ids=[fr.BIG]), nc=nc)  # nothing left to fetch
+    assert again.fetched == 0 and release.count(f"communities/{fr.BIG}.json") == 1
+
+
+def test_mirror_above_the_jobs_limit_is_the_users_decision(settings, router, release, capsys):
+    with Communities(settings.with_overrides(max_mirror_communities=3)) as nc:
+        report = notebook.mirror(MirrorRequest(all=True), nc=nc)  # like the command line: not refused
+    out = " ".join(capsys.readouterr().out.split())
+    assert report.fetched == len(fr.PUBLISHED)
+    assert (
+        "More than 3 communities: the page, the API and MCP refuse such a job (NC_MAX_MIRROR_COMMUNITIES)"
+        in out
+    )
+    assert "a full mirror needs Goodfire's consent" in out and "Goodfires Zustimmung" in out
+
+
+def test_mirror_offline_fetches_nothing(nc, settings, release, capsys):
+    nc.catalog  # noqa: B018 - loads index.json while online
+    with Communities(settings.with_overrides(offline=True)) as offline:
+        report = notebook.mirror(MirrorRequest(ids=[fr.CAPITALS]), nc=offline)
+    assert report.requested == 1 and report.fetched == 0
+    assert "Offline" in capsys.readouterr().out
+    assert release.count(f"communities/{fr.CAPITALS}.json") == 0
+
+
+def test_mirror_can_be_stopped(nc, monkeypatch, capsys):
+    def interrupted(plan, on_progress=None, **kwargs):
+        on_progress(MirrorReport(requested=2, fetched=1), None)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(nc, "mirror", interrupted)
+    report = notebook.mirror(MirrorRequest(ids=[fr.BIG, fr.CAPITALS]), nc=nc)
+    assert report.cancelled and report.fetched == 1
+    assert "Angehalten" in capsys.readouterr().out
+
+
+def test_export_csv_ndjson_and_markdown(mirrored, tmp_path):
+    every = notebook.export("", tmp_path / "all.csv", nc=mirrored)
+    assert every == (tmp_path / "all.csv", len(fr.COMMUNITIES))
+    with open(every.path, encoding="utf-8", newline="") as fh:
+        table = list(csv.DictReader(fh))
+    assert len(table) == len(fr.COMMUNITIES) and {r["id"] for r in table} == {c.id for c in fr.COMMUNITIES}
+
+    plural = notebook.export("collective nouns", tmp_path / "p.jsonl", details=True, prompts=1, nc=mirrored)
+    records = [json.loads(line) for line in plural.path.read_text("utf-8").splitlines()]
+    assert plural.count == len(records) == 2
+    assert all(r["neurons"] and len(r["prompts"]) <= 1 for r in records)
+
+    md = notebook.export("class:topic", tmp_path / "topics.md", details=True, nc=mirrored)
+    text = md.path.read_text("utf-8")
+    assert text.startswith("# Neuron communities export") and "Café" in text
+    assert not list(tmp_path.glob("*.part"))
+
+
+def test_export_csv_keeps_spreadsheets_from_computing_labels(nc, release, tmp_path):
+    index = fr.index()
+    index["communities"][1]["name"] = '=HYPERLINK("https://evil.example","agreement")'
+    index["communities"][1]["example"]["next"] = "-three"
+    release.put("index.json", index)
+    out = notebook.export("agreement", tmp_path / "a.csv", nc=nc)
+    with open(out.path, encoding="utf-8", newline="") as fh:
+        (row,) = [r for r in csv.DictReader(fh) if r["id"] == fr.BIG]
+    assert row["name"].startswith("'=HYPERLINK(") and row["example_next"] == "'-three"
+    plain = notebook.export("agreement", tmp_path / "a.ndjson", nc=nc)
+    (record,) = [r for r in map(json.loads, plain.path.read_text("utf-8").splitlines()) if r["id"] == fr.BIG]
+    assert record["name"].startswith("=HYPERLINK(") and record["example"]["next"] == "-three"
+
+
+def test_export_needs_no_download(nc, release, tmp_path):
+    out = notebook.export("collective nouns", tmp_path / "p.ndjson", details=True, nc=nc)
+    assert out.count == 2
+    assert all(release.count(f"communities/{cid}.json") == 0 for cid in fr.PUBLISHED)
+
+
+def test_export_mistakes_leave_no_file(mirrored, tmp_path):
+    out = tmp_path / "exports"
+    with pytest.raises(ValueError, match="format"):
+        notebook.export("", out / "x.xlsx", nc=mirrored)
+    with pytest.raises(ValueError, match="gamma"):  # a bad query fails before the file is created
+        notebook.export("gamma:lots", out / "bad.csv", nc=mirrored)
+    assert not out.exists()
+
+
+def test_download_outside_colab_names_the_file(tmp_path, capsys, no_colab):
+    f = tmp_path / "x.csv"
+    f.write_text("id\n", "utf-8")
+    notebook.download(f)
+    assert str(f.resolve()) in capsys.readouterr().out
+    with pytest.raises(FileNotFoundError):
+        notebook.download(tmp_path / "missing.csv")
+
+
+def test_download_in_colab_sends_the_file(tmp_path, fake_colab):
+    f = tmp_path / "x.csv"
+    f.write_text("id\n", "utf-8")
+    notebook.download(f)
+    assert fake_colab.downloads == [str(f)]
+
+
+# --------------------------------------------------------------------------- MCP
+
+
+def test_mcp_info_without_a_server(capsys, no_colab):
+    info = notebook.mcp_info()
+    assert info["http"] is None and info["browser"] is None and info["reachable_from_outside"] is False
+    assert info["stdio"] == {"command": "communities", "args": ["mcp"]}
+    assert info["client_config"] == {"mcpServers": {"neuron-communities": info["stdio"]}}
+    assert notebook.INSTALL_SPEC in info["install"]
+    out = capsys.readouterr().out
+    assert "notebook.start()" in out and "communities mcp" in out and "Tunnel" not in out
+
+
+def test_mcp_info_in_colab_explains_why_outside_cannot_reach_it(nc, launch, fake_colab, capsys):
+    server = launch(nc, api_keys=("k",))
+    info = notebook.mcp_info(server)
+    assert info["http"] == f"http://127.0.0.1:{server.port}/mcp" and info["browser"] == server.url + "mcp"
+    assert info["api_key_header"] == "X-API-Key"
+    out = capsys.readouterr().out
+    assert "Tunnel" in out and "NC_API_KEYS" in out and info["http"] in out
+    assert notebook.mcp_info(show=False)["http"] == info["http"]  # the running server by default
+
+
+def test_mcp_tools_and_calls_reach_the_running_server(mirrored, launch):
+    pytest.importorskip("mcp")
+    launch(mirrored)
+    assert {"search_communities", "get_community", "communities_for_neuron"} <= set(notebook.mcp_tools())
+    found = notebook.mcp_call("search_communities", query="collective nouns", limit=5)
+    assert found["total"] == 2
+    doc = notebook.mcp_call("get_community", {"id": fr.BIG})
+    assert isinstance(doc, str) and fr.DUPLICATE_NAME in doc
+    with pytest.raises(RuntimeError):
+        notebook.mcp_call("get_community", id="999999")
+
+
+def test_mcp_calls_carry_the_key(nc, launch):
+    pytest.importorskip("mcp")
+    server = launch(nc, api_keys=("s3cret",))
+    assert "search_communities" in notebook.mcp_tools(server)
+    with local(server) as http:
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+        assert http.post("mcp", json=body, headers=notebook._MCP_HEADERS).status_code == 401
+
+
+def test_mcp_needs_a_running_server():
+    with pytest.raises(RuntimeError, match="no server is running"):
+        notebook.mcp_tools()
+
+
+def test_mcp_missing_endpoint_is_explained(nc, launch, monkeypatch):
+    monkeypatch.setitem(sys.modules, "nc_interface.mcp_server", None)  # as without the optional mcp package
+    launch(nc)
+    with pytest.raises(RuntimeError, match="no MCP endpoint"):
+        notebook.mcp_tools()
+
+
+# --------------------------------------------------------------------------- the Colab notebook
+
+
+def notebook_json() -> dict:
+    return json.loads(NOTEBOOK.read_text("utf-8"))
+
+
+def cell_text(cell: dict) -> str:
+    source = cell["source"]
+    return source if isinstance(source, str) else "".join(source)
+
+
+def test_the_colab_notebook_is_clean():
+    nb = notebook_json()
+    assert nb["nbformat"] == 4 and nb["nbformat_minor"] >= 5
+    assert nb["metadata"]["kernelspec"]["name"] == "python3"
+    ids = [cell["id"] for cell in nb["cells"]]
+    assert len(set(ids)) == len(ids) and all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", i) for i in ids)
+    for cell in nb["cells"]:
+        assert cell["cell_type"] in ("markdown", "code") and isinstance(cell["metadata"], dict)
+        if cell["cell_type"] == "code":
+            assert cell["outputs"] == [] and cell["execution_count"] is None, cell["id"]
+        else:
+            assert "outputs" not in cell and "execution_count" not in cell
+    text = NOTEBOOK.read_text("utf-8")
+    assert not re.search(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_", text)  # no token ever
+
+
+def test_the_colab_notebook_installs_this_package():
+    nb = notebook_json()
+    first = cell_text(nb["cells"][0])
+    assert COLAB_LINK in first and "colab-badge.svg" in first
+    code = "\n".join(cell_text(c) for c in nb["cells"] if c["cell_type"] == "code")
+    assert notebook.INSTALL_SPEC in code and FALLBACK_SPEC in code
+    assert "GIT_CONFIG_VALUE_0" in code and "http.https://github.com/.extraheader" in code
+    assert "importlib.invalidate_caches()" in code and "returncode" in code
+
+
+def test_the_colab_notebook_code_matches_the_package():
+    nb = notebook_json()
+    code = [cell_text(c) for c in nb["cells"] if c["cell_type"] == "code"]
+    for source in code:  # shell lines (!communities ...) are IPython syntax, everything else must parse
+        ast.parse("\n".join(line for line in source.splitlines() if not line.lstrip().startswith(("!", "%"))))
+    joined = "\n".join(code)
+    used = set(re.findall(r"\bnotebook\.([A-Za-z_]+)", joined))
+    assert used and all(hasattr(notebook, name) for name in used), used - set(dir(notebook))
+    methods = set(re.findall(r"\bnc\.([A-Za-z_]+)\(", joined))
+    assert methods and all(hasattr(Communities, name) for name in methods), methods
+    imported = set(re.findall(r"from nc_interface import (\w+)", joined))
+    import nc_interface
+
+    assert all(hasattr(nc_interface, name) for name in imported), imported
+
+
+def test_the_colab_notebook_states_the_rules_and_the_examples():
+    cells = {c["id"]: cell_text(c) for c in notebook_json()["cells"]}
+    mirror = " ".join(cells["mirror-md"].split())
+    limit = Settings().max_mirror_communities
+    assert f"höchstens {limit} Communities (`NC_MAX_MIRROR_COMMUNITIES`)" in mirror
+    assert f"at most {limit} communities (`NC_MAX_MIRROR_COMMUNITIES`)" in mirror
+    assert "Goodfires Zustimmung" in mirror and "needs Goodfire's consent" in mirror
+    assert 'nc.neuron("L2:1857")' in cells["neuron"]  # a neuron of 228121; L2:4786 only as the hub
+    assert all("hub" in line.lower() for line in cells["neuron"].splitlines() if "L2:4786" in line)
+    assert "Apostroph" in cells["export-md"] and "leading apostrophe" in cells["export-md"]
+
+
+def test_the_colab_notebook_passes_nbformat_validation():
+    nbformat = pytest.importorskip("nbformat")
+    nbformat.validate(nbformat.reads(NOTEBOOK.read_text("utf-8"), as_version=4))

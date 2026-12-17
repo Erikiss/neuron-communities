@@ -1,0 +1,51 @@
+# Neuron Communities Interface in a container: web page, REST API (/docs) and MCP endpoint (/mcp).
+#
+#   cd interface && docker compose up -d        ->  http://localhost:8000
+#   docker compose up -d --build                (after an update; the mirror stays in the volume)
+#
+# Settings can also come from a file .env next to this one (NC_API_KEYS=..., NC_PORT=...).
+name: neuron-communities
+
+services:
+  communities:
+    build: .
+    image: neuron-communities-interface:latest
+    restart: unless-stopped
+    ports:
+      # 127.0.0.1:8000:8000 unless NC_BIND / NC_PORT say otherwise: only this computer reaches the server.
+      # Hive containers reach it as http://host.docker.internal:8000 with Docker Desktop (Mac, Windows).
+      # On Linux, Docker does not forward a port published on 127.0.0.1 to other containers.  There,
+      # either attach the hive containers to this project's network (neuron-communities_default) and
+      # use http://communities:8000, or set NC_BIND=172.17.0.1 (the docker0 bridge: containers on this
+      # machine, nothing outside) and give the hive containers
+      # extra_hosts: ["host.docker.internal:host-gateway"].  The page is then at http://172.17.0.1:8000
+      # (add 172.17.0.1 to NC_ALLOWED_HOSTS to open it there).
+      # Never publish on 0.0.0.0 without NC_API_KEYS: a server others can reach re-distributes
+      # Goodfire's data - ask Goodfire first.
+      - "${NC_BIND:-127.0.0.1}:${NC_PORT:-8000}:8000"
+    environment:
+      # Host names the server answers to besides localhost, 127.0.0.1 and ::1 (defence against DNS
+      # rebinding; see the Dockerfile).  host.docker.internal: hive containers on this machine;
+      # communities: containers in this project's network.  Add your own names, comma separated.
+      NC_ALLOWED_HOSTS: "${NC_ALLOWED_HOSTS:-host.docker.internal,communities}"
+      # API keys, comma separated; /api/, /mcp and /c/ then need X-API-Key or Authorization: Bearer.
+      # Set them as soon as anything but this computer can reach the port (the value belongs in .env):
+      # NC_API_KEYS: "${NC_API_KEYS}"
+      # 1 = never download; serve only what the volume already holds (e.g. a restored mirror):
+      # NC_OFFLINE: "1"
+      # Requests per minute per client or key (0 = unlimited), so that one agent swarm cannot
+      # monopolise the server:
+      # NC_CLIENT_RATE_PER_MINUTE: "600"
+    volumes:
+      - nc-data:/data
+    # The server writes only to /data (and temporary files to /tmp).
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  nc-data:

@@ -1,0 +1,12 @@
+# Caches of the tools
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local data: a mirror of Goodfire's release never belongs in this repository
+/neuron-communities-data/
+/data/
+manifest.sqlite*
+deep-index.json*
