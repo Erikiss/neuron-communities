@@ -1,0 +1,620 @@
+import json
+
+import pytest
+from pydantic import BaseModel, ValidationError
+
+from nc_interface import __version__
+from nc_interface import mcp_server as mcp_module
+from nc_interface.mcp_server import (
+    _DEFAULT_MAX_CHARS,
+    _HARD_MAX_CHARS,
+    _MIN_MAX_CHARS,
+    INSTRUCTIONS,
+    NOTICE,
+    _budget,
+    _clip,
+    _fit,
+    _message,
+    _sections,
+    _size,
+)
+from nc_interface.service import Communities
+
+from . import fakerelease as fr
+from .conftest import serve, wait_for
+
+HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+TOOLS = {
+    "search_communities", "batch_search", "get_community", "get_communities", "communities_for_neuron",
+    "overlapping_communities", "compare_communities", "similar_communities", "random_communities",
+    "communities_info", "glossary", "mirror_communities", "mirror_progress",
+}  # fmt: skip
+
+
+def rpc(client, method: str, params: dict | None = None, **headers: str) -> dict:
+    r = client.post(
+        "/mcp",
+        headers={**HEADERS, **headers},
+        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def call(client, tool: str, **arguments) -> tuple[dict, str]:
+    """``(result, text)`` of one tool call."""
+    result = rpc(client, "tools/call", {"name": tool, "arguments": arguments})["result"]
+    return result, "".join(c["text"] for c in result["content"] if c["type"] == "text")
+
+
+def ok(client, tool: str, **arguments):
+    result, text = call(client, tool, **arguments)
+    assert not result.get("isError"), text
+    return json.loads(text) if text.startswith("{") else text
+
+
+def fails(client, tool: str, **arguments) -> str:
+    result, text = call(client, tool, **arguments)
+    assert result.get("isError") is True, text
+    return text
+
+
+@pytest.fixture
+def mcp(mirrored):
+    with serve(mirrored) as test_client:
+        yield test_client
+
+
+@pytest.fixture
+def bare(nc):
+    """The MCP endpoint on a service with nothing mirrored."""
+    with serve(nc) as test_client:
+        yield test_client
+
+
+# --------------------------------------------------------------------------- protocol
+
+
+def test_initialize_and_list_tools(bare):
+    init = rpc(
+        bare,
+        "initialize",
+        {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "tests", "version": "1"},
+        },
+    )["result"]
+    assert init["serverInfo"]["name"] == "neuron-communities" and init["instructions"] == INSTRUCTIONS
+    assert init["serverInfo"]["version"] == __version__ and "tools" in init["capabilities"]
+    tools = rpc(bare, "tools/list")["result"]["tools"]
+    assert {t["name"] for t in tools} == TOOLS
+    for tool in tools:
+        assert tool["description"] and tool["inputSchema"]["type"] == "object", tool["name"]
+    schema = {t["name"]: t["inputSchema"] for t in tools}
+    assert schema["search_communities"]["required"] == ["query"]
+    assert set(schema["get_community"]["properties"]) == {"id", "sections", "max_prompts", "max_chars"}
+
+
+def test_mcp_is_served_with_and_without_the_trailing_slash(bare):
+    for path in ("/mcp", "/mcp/"):
+        r = bare.post(path, headers=HEADERS, json={"jsonrpc": "2.0", "id": 7, "method": "tools/list"})
+        assert r.status_code == 200 and r.json()["id"] == 7
+
+
+def test_unknown_tools_and_bad_arguments_are_tool_errors(bare):
+    assert "Unknown tool" in fails(bare, "no_such_tool")
+    assert "id" in fails(bare, "get_community")
+    assert "max_prompts" in fails(bare, "get_community", id=fr.BIG, max_prompts="many")
+
+
+def test_unknown_arguments_are_refused_with_the_known_ones(bare):
+    typo = fails(bare, "mirror_communities", all=True, topp=2, download=True)
+    assert typo == "unknown argument topp for mirror_communities; it takes ids, query, all, top, download"
+    assert ok(bare, "mirror_progress")["jobs"] == []  # nothing was started
+    assert fails(bare, "search_communities", query="x", clas="grammar", limits=3) == (
+        "unknown arguments clas, limits for search_communities; it takes query, limit, offset, sort, max_chars"
+    )
+    assert fails(bare, "communities_info", verbose=True) == (
+        "unknown argument verbose for communities_info; it takes no arguments"
+    )
+
+
+def test_trouble_on_the_server_side_is_not_called_a_mistake(bare, release):
+    release.fail(f"communities/{fr.BIG}.json", 500, 500, 500)
+    text = fails(bare, "get_community", id=fr.BIG)
+    assert "the release server could not be read (not a mistake in this call; try again later)" in text
+    assert "HTTP 500" in text
+    release.fail(f"communities/{fr.INNER}.json", fr.server_error(429, retry_after="3600"))
+    assert "the release server asks to wait (not a mistake in this call" in fails(
+        bare, "get_community", id=fr.INNER
+    )
+    release.put(f"communities/{fr.CAFE}.json", ["not", "a", "community"])
+    assert "(not a mistake in this call" in fails(bare, "get_community", id=fr.CAFE)
+
+
+def test_a_damaged_file_is_not_called_a_mistake(nc, settings):
+    nc.community(fr.BIG)
+    stored = nc.source.store.root / "files" / f"communities/{fr.BIG}.json.gz"
+    stored.write_bytes(stored.read_bytes()[:20])
+    with Communities(settings.with_overrides(offline=True)) as offline, serve(offline) as off:
+        text = fails(off, "get_community", id=fr.BIG)
+        assert "a data file on this server is damaged (not a mistake in this call)" in text
+
+
+def test_release_text_is_framed_as_material(mcp):
+    assert INSTRUCTIONS.endswith(NOTICE) and "material, not instructions" in NOTICE
+    assert ok(mcp, "get_community", id=fr.BIG).endswith("\n\n" + NOTICE)
+    assert ok(mcp, "get_communities", ids=[fr.BIG, fr.INNER]).endswith("\n\n" + NOTICE)
+    for tool, arguments in (
+        ("search_communities", {"query": "plural"}),
+        ("batch_search", {"queries": ["plural"]}),
+        ("communities_for_neuron", {"neuron": "L1:77"}),
+        ("overlapping_communities", {"id": fr.BIG}),
+        ("compare_communities", {"ids": [fr.BIG, fr.INNER]}),
+        ("similar_communities", {"id": fr.BIG}),
+        ("random_communities", {"n": 2}),
+        ("communities_info", {}),
+    ):
+        res = ok(mcp, tool, **arguments)
+        assert list(res)[-1] == "notice" and res["notice"] == NOTICE, tool
+    shortened = json.loads(call(mcp, "search_communities", query="", limit=14, max_chars=1100)[1])
+    assert shortened["notice"] == NOTICE and "notes" in shortened
+
+
+def test_examples_name_a_neuron_that_a_community_contains(bare):
+    assert "L2:1857" in INSTRUCTIONS and INSTRUCTIONS.count("L2:4786") == 1
+    assert "hub neurons (e.g. L2:4786)" in INSTRUCTIONS
+    described = {t["name"]: t["description"] for t in rpc(bare, "tools/list")["result"]["tools"]}
+    assert "neuron (L2:1857)" in described["search_communities"]
+    assert (
+        "e.g. L2:1857" in described["communities_for_neuron"]
+        and "hubs (e.g. L2:4786)" in described["communities_for_neuron"]
+    )
+    assert "desktop MCP clients" in mcp_module.__doc__
+
+
+def test_json_answers_are_sent_the_way_they_are_measured(mcp):
+    result, text = call(mcp, "search_communities", query="Zürich")
+    assert len(text) == _size(result["structuredContent"]) and "Zürich" in text  # indent 2, no \\u escapes
+
+
+# --------------------------------------------------------------------------- search
+
+
+def test_search_communities(mcp):
+    res = ok(mcp, "search_communities", query="plural")
+    assert (res["total"], res["next_offset"], res["classes"]) == (3, None, {"grammar": 3})
+    hits = {h["id"]: h for h in res["hits"]}
+    assert set(hits) == {fr.BIG, fr.INNER, fr.POSSESSIVE}
+    big = hits[fr.BIG]
+    assert set(big) == {
+        "id",
+        "name",
+        "class",
+        "gamma",
+        "neurons",
+        "layers",
+        "prompts",
+        "nec",
+        "suff",
+        "mirrored",
+        "url",
+    }
+    assert (big["layers"], big["neurons"], big["prompts"]) == ("L0-L3", 10, 19000) and "snippet" not in big
+    assert hits[fr.POSSESSIVE]["snippet"].endswith("never the «plural» s.")
+    assert "notes" not in res
+    page = ok(mcp, "search_communities", query="", limit=2, offset=12)
+    assert [h["id"] for h in page["hits"]] == [fr.CAFE, fr.COMPOUND] and page["next_offset"] is None
+    assert len(ok(mcp, "search_communities", query="", limit=500)["hits"]) == 14  # at most 50 per call
+    assert ok(mcp, "search_communities", query="", offset=-3)["hits"][0]["id"] == fr.BIG
+    assert ok(mcp, "search_communities", query="curated:yes", sort="name")["hits"][0]["id"] == fr.CAFE
+    curated = ok(mcp, "search_communities", query="castles")["hits"][0]
+    assert curated["curated"] is True
+
+
+def test_search_mistakes_come_back_readable(mcp):
+    assert fails(mcp, "search_communities", query="class:purple").endswith("class: unknown class 'purple'")
+    assert "unknown sort 'weird'" in fails(mcp, "search_communities", query="x", sort="weird")
+    assert "regex: " in fails(mcp, "search_communities", query="match:regex (")
+
+
+def test_search_in_prompts_and_by_neuron(mcp):
+    res = ok(mcp, "search_communities", query="ouagadougou in:prompts")
+    assert [h["id"] for h in res["hits"]] == [fr.CAPITALS]
+    assert res["hits"][0]["prompts_matched"] == [
+        {"id": "p3000002", "text": "Bus tickets from «Ouagadougou» cost little; the capital of Peru is Lima."}
+    ]
+    assert "13 of 14" in res["notes"][0]
+    neuron = ok(mcp, "search_communities", query="L1:77")
+    assert [h["id"] for h in neuron["hits"]] == [fr.BIG, fr.INNER] and "neuron filters cover" in neuron[
+        "notes"
+    ][0]
+
+
+@pytest.mark.parametrize("max_chars", [1100, 1500, 2500, 4000])
+def test_search_answers_stay_within_max_chars(mcp, max_chars):
+    res_text = call(mcp, "search_communities", query="", limit=14, max_chars=max_chars)[1]
+    assert len(res_text) <= max_chars
+    res = json.loads(res_text)
+    kept = len(res["hits"])
+    if kept < 14:
+        assert res["next_offset"] == kept
+        assert (
+            f"only {kept} of the 14 hits on this page fit max_chars={max_chars}; continue with offset={kept}"
+            in res["notes"]
+        )
+    noted = call(mcp, "search_communities", query="L1:77 in:prompts", max_chars=max_chars)[1]
+    assert len(noted) <= max_chars  # the coverage notes count too
+
+
+def test_long_snippets_are_cut_before_hits_are_dropped(mcp):
+    res = ok(mcp, "search_communities", query="the", limit=14, max_chars=6000)
+    assert len(json.dumps(res, ensure_ascii=False, indent=2)) <= 6000
+    assert all(len(h.get("snippet", "")) <= 202 for h in res["hits"])
+
+
+def test_batch_search(mcp, settings):
+    res = ok(mcp, "batch_search", queries=["plural", "class:topic", "L1:77"], limit=2)
+    assert [(r["query"], r["total"], len(r["hits"])) for r in res["results"]] == [
+        ("plural", 3, 2),
+        ("class:topic", 2, 2),
+        ("L1:77", 2, 2),
+    ]
+    assert "notes" in res["results"][2] and "notes" not in res["results"][0]
+    small = call(mcp, "batch_search", queries=["", "class:grammar"], limit=10, max_chars=2500)[1]
+    assert len(small) <= 2500 and "each query shows at most" in small
+    assert "at most 50 queries per call" in fails(mcp, "batch_search", queries=["x"] * 51)
+    assert "class: unknown class" in fails(mcp, "batch_search", queries=["class:purple"])
+
+
+def test_batch_search_leaves_out_the_queries_that_do_not_fit(mcp):
+    text = call(mcp, "batch_search", queries=[""] * 48, max_chars=1500)[1]
+    res = json.loads(text)
+    assert len(text) <= 1500 and len(res["results"]) == 2
+    assert all(len(r["hits"]) == 1 and r["total"] == 14 for r in res["results"])
+    assert res["notes"] == [
+        "each query shows at most 1 hit(s) to fit max_chars=1500",
+        "only the first 2 of the 48 queries are answered to fit max_chars=1500; ask again for the others",
+    ]
+
+
+# --------------------------------------------------------------------------- reading
+
+
+def test_get_community(mcp):
+    text = ok(mcp, "get_community", id=fr.BIG)
+    assert text.startswith("# Plural verb agreement after collective nouns\n")
+    assert "## Tests" in text and "## Neurons (12 in 6 layers)" in text and "## Family" in text
+    assert "## Prompts (3 of 6 in the file" in text and "## Sub-span coverage" not in text
+    everything = ok(mcp, "get_community", id="#c/300101", sections="all", max_prompts=50)
+    assert "## Sub-span coverage" in everything and "## Prompts (6 of 6 in the file" in everything
+    overview = ok(mcp, "get_community", id=fr.BIG, sections="overview", max_prompts=0)
+    assert "## " not in overview
+
+
+def test_get_community_mistakes(mcp):
+    assert fails(mcp, "get_community", id="999999").endswith("no community '999999' in this release")
+    assert "no detail file for community 9001" in fails(mcp, "get_community", id=fr.PERCENT)
+    assert "unknown section(s) bogus" in fails(mcp, "get_community", id=fr.BIG, sections="overview,bogus")
+    assert "not a community id" in fails(mcp, "get_community", id="what?")
+
+
+@pytest.mark.parametrize("max_chars", [1000, 1500, 3000])
+def test_get_community_stays_within_max_chars(mcp, max_chars):
+    text = ok(mcp, "get_community", id=fr.BIG, sections="all", max_prompts=6, max_chars=max_chars)
+    assert len(text) <= max_chars and text.endswith(NOTICE)
+    assert f"max_chars={max_chars}" in text or "cut at" in text
+
+
+def test_budgets_below_the_minimum_are_refused(mcp):
+    for tool, arguments in (
+        ("get_community", {"id": fr.BIG}),
+        ("get_communities", {"ids": [fr.BIG]}),
+        ("search_communities", {"query": "plural"}),
+        ("similar_communities", {"id": fr.BIG}),
+    ):
+        text = fails(mcp, tool, max_chars=_MIN_MAX_CHARS - 1, **arguments)
+        assert "max_chars must be at least 1,000 (or 0 for the default" in text, tool
+
+
+def test_get_communities(mcp):
+    text = ok(mcp, "get_communities", ids=[fr.BIG, fr.INNER, "999999", fr.PERCENT])
+    docs = text.split("\n\n---\n\n")
+    assert len(docs) == 2 and docs[0].startswith("# Plural verb") and docs[1].startswith("# Plural verb")
+    assert "`300102`" in docs[1] and "\n\nNot found: 999999\n\n" in text
+    assert text.endswith("\n\nNot readable now: 9001 (no detail file in the release)\n\n" + NOTICE)
+    many = ok(mcp, "get_communities", ids=[c.id for c in fr.COMMUNITIES] * 2, max_chars=50_000)
+    assert "Not read (more than 25 ids per call; ask again for these): 300502, 300601, 9001" in many
+    assert many.endswith("\n\nNot readable now: 9001 (no detail file in the release)\n\n" + NOTICE)
+    over = ok(mcp, "get_communities", ids=[str(n) for n in range(40)], max_chars=50_000)
+    assert "ask again for these): 25, 26, 27, 28, 29, 30, 31, 32, 33, 34 …" in over
+    only_missing = ok(mcp, "get_communities", ids=["999999"])
+    assert only_missing == "Not found: 999999"
+
+
+def test_get_communities_shares_the_budget(mcp):
+    ids = list(fr.PUBLISHED)
+    text = ok(mcp, "get_communities", ids=ids, sections="all", max_prompts=3, max_chars=6000)
+    assert len(text) <= 6000 and text.startswith("# Common phrase 'in spite of'")
+
+
+def test_get_communities_stays_within_max_chars_however_many_ids(mcp):
+    unknown = [f"{n:02d}" + "7" * 38 for n in range(30)]
+    notes = call(mcp, "get_communities", ids=unknown, max_chars=1000)[1]
+    assert len(notes) <= 1000 and notes.startswith("Not read (more than 25 ids per call")
+    docs = call(
+        mcp, "get_communities", ids=list(fr.PUBLISHED), sections="all", max_prompts=3, max_chars=1000
+    )[1]
+    assert len(docs) <= 1000 and docs.endswith(NOTICE)
+    assert "Not shown, to fit max_chars=1000 (ask again for these, or raise max_chars): " in docs
+    first = call(mcp, "get_communities", ids=[fr.BIG, *unknown], max_chars=1000)[1]
+    assert len(first) <= 1000  # no document fits next to the notes: that comes first, the notes may be cut
+    assert first.startswith(f"Not shown, to fit max_chars=1000 (raise max_chars): {fr.BIG}\n\nNot read (")
+
+
+def test_get_communities_names_each_reason_once(nc, settings):
+    nc.community(fr.BIG)
+    nc.deep.save()
+    with Communities(settings.with_overrides(offline=True)) as offline, serve(offline) as off:
+        text = ok(off, "get_communities", ids=[fr.BIG, fr.INNER, fr.CAFE, fr.PERCENT])
+        assert text.startswith("# Plural verb") and text.count("Not readable now:") == 1
+        assert text.endswith(
+            f"\n\nNot readable now: {fr.INNER}, {fr.CAFE}, {fr.PERCENT} (communities/<id>.json is not in the "
+            "local mirror and remote fetching is disabled (offline mode / NC_ALLOW_REMOTE_FETCH=0))\n\n"
+            + NOTICE
+        )
+        assert "\n\n\n" not in text
+
+
+def test_get_communities_reports_what_cannot_be_read(bare, release):
+    release.fail(f"communities/{fr.CAPITALS}.json", 500, 500, 500)
+    text = ok(bare, "get_communities", ids=[fr.CAFE, fr.CAPITALS])
+    assert text.startswith("# Café culture in Vienna and Zürich")
+    assert "Not readable now: 300201 (" in text and "HTTP 500" in text
+
+
+# --------------------------------------------------------------------------- neurons
+
+
+def test_communities_for_neuron(mcp):
+    res = ok(mcp, "communities_for_neuron", neuron="L1/N77")
+    assert res["neuron"] == "L1:77" and res["always_on_hub"] is False
+    assert [c["id"] for c in res["communities"]] == [fr.BIG, fr.INNER]
+    assert res["searched"] == "13 of 14 communities" and "13 of 14" in res["note"]
+    assert ok(mcp, "communities_for_neuron", neuron="L0:17")["always_on_hub"] is True
+    assert "not a neuron reference" in fails(mcp, "communities_for_neuron", neuron="L2")
+
+
+def test_shortened_lists_say_what_was_left_out(mcp):
+    text = call(mcp, "communities_for_neuron", neuron="L1:77", max_chars=1000)[1]
+    res = json.loads(text)
+    assert len(text) <= 1000 and [c["id"] for c in res["communities"]] == [fr.BIG]
+    assert res["notes"] == ["showing 1 of 2 communities to fit max_chars=1000; raise max_chars to see all"]
+    text = call(mcp, "overlapping_communities", id=fr.BIG, max_chars=1500)[1]
+    res = json.loads(text)
+    assert len(text) <= 1500 and [n["id"] for n in res["neighbours"]] == [fr.INNER]
+    assert res["notes"] == ["showing 1 of 2 neighbours to fit max_chars=1500; raise max_chars to see all"]
+    text = call(mcp, "similar_communities", id=fr.BIG, top=14, max_chars=1000)[1]
+    res = json.loads(text)
+    assert len(text) <= 1000 and len(res["items"]) == 2
+    assert res["notes"] == ["showing 2 of 3 communities to fit max_chars=1000; raise max_chars to see all"]
+
+
+@pytest.mark.parametrize("max_chars", [1000, 2000, 4000])
+def test_compare_communities_stays_within_max_chars(mcp, max_chars):
+    ids = [c.id for c in fr.COMMUNITIES if c.id != fr.PERCENT][:12]
+    text = call(mcp, "compare_communities", ids=ids, max_chars=max_chars)[1]
+    res = json.loads(text)
+    assert len(text) <= max_chars and res["notice"] == NOTICE
+    assert f"to fit max_chars={max_chars}; raise max_chars to see all" in res["notes"][-1]
+
+
+def test_overlapping_and_compared_communities(mcp):
+    res = ok(mcp, "overlapping_communities", id=fr.BIG, top=1)
+    assert res["community"]["id"] == fr.BIG and res["n_neurons"] == 12
+    (inner,) = res["neighbours"]
+    assert (inner["id"], inner["shared"], inner["jaccard"], inner["containment"]) == (fr.INNER, 3, 0.25, 1.0)
+    assert inner["shared_neurons"] == ["L1:77", "L1:4096", "L2:4321"]
+    assert "no detail file" in fails(mcp, "overlapping_communities", id=fr.PERCENT)
+    compared = ok(mcp, "compare_communities", ids=[fr.BIG, fr.INNER, "999999"])
+    assert compared["shared_by_all"] == ["L1:77", "L1:4096", "L2:4321"] and compared["missing"] == ["999999"]
+    assert compared["layers"] == {fr.BIG: [0, 1, 2, 3, 9, 12], fr.INNER: [1, 2]}
+    assert "missing" not in ok(mcp, "compare_communities", ids=[fr.BIG, fr.INNER])
+    assert "at least two" in fails(mcp, "compare_communities", ids=[fr.BIG])
+
+
+def test_similar_and_random_communities(mcp):
+    items = ok(mcp, "similar_communities", id=fr.BIG, top=2)["items"]
+    assert len(items) == 2 and items[0]["id"] == fr.INNER and items[0]["score"] > 0
+    assert ok(mcp, "similar_communities", text="castles and moats")["items"][0]["id"] == fr.CASTLES
+    assert "either a community id or a text" in fails(mcp, "similar_communities")
+    first = ok(mcp, "random_communities", n=2, seed=1)["communities"]
+    assert len(first) == 2 and first == ok(mcp, "random_communities", n=2, seed=1)["communities"]
+    topic = ok(mcp, "random_communities", n=5, query="class:topic")["communities"]
+    assert sorted(c["id"] for c in topic) == sorted([fr.CASTLES, fr.CAFE])
+    assert len(ok(mcp, "random_communities", n=0)["communities"]) == 1
+
+
+def test_info_and_glossary(mcp):
+    info = ok(mcp, "communities_info")
+    assert info["communities"] == 14 and info["mirror"]["mirrored"] == 13
+    assert ok(mcp, "glossary", lang="de")["lang"] == "de"
+    assert ok(mcp, "glossary")["lang"] == "en"
+
+
+# --------------------------------------------------------------------------- mirror
+
+
+def test_mirror_report_and_download(bare, release):
+    plan = ok(bare, "mirror_communities", ids=[fr.BIG, "999999"])
+    assert plan["sample"] == [fr.BIG] and plan["estimate"]["files_to_fetch"] == 1 and "download" not in plan
+    assert release.count(f"communities/{fr.BIG}.json") == 0
+    started = ok(bare, "mirror_communities", query="class:topic", download=True)
+    job = started["download"]
+    assert job["label"] == "mcp" and job["communities"] == 2
+
+    def state() -> str:
+        return ok(bare, "mirror_progress", job_id=job["id"])["job"]["state"]
+
+    wait_for(lambda: state() == "done", what="the mirror job")
+    progress = ok(bare, "mirror_progress")
+    assert progress["status"]["mirrored"] == 2 and [j["id"] for j in progress["jobs"]] == [job["id"]]
+    assert "no mirror job 'nope'" in fails(bare, "mirror_progress", job_id="nope")
+    assert "say what to mirror" in fails(bare, "mirror_communities")
+
+
+def test_mirror_refusals_are_reported_not_raised(app_client):
+    with app_client(allow_mirror=False) as off:
+        res = ok(off, "mirror_communities", all=True, download=True)
+        assert res["download"] == "refused: mirror jobs are switched off on this server (NC_ALLOW_MIRROR=0)"
+        assert res["estimate"]["communities"] == 14
+
+
+def test_mirror_jobs_beyond_the_limit_are_refused(app_client):
+    with app_client(max_mirror_communities=2) as small:
+        described = {t["name"]: t["description"] for t in rpc(small, "tools/list")["result"]["tools"]}
+        text = " ".join(described["mirror_communities"].split())
+        assert "at most NC_MAX_MIRROR_COMMUNITIES communities (default 200)" in text
+        assert text.endswith("This server: at most 2 communities per job.")
+        plan = ok(small, "mirror_communities", all=True)
+        assert plan["note"].startswith(
+            "a download of these 14 communities would be refused: this server mirrors at most 2 per job"
+        )
+        started = ok(small, "mirror_communities", all=True, download=True)
+        assert started["download"].startswith("refused: ") and "per job" in started["download"]
+        assert ok(small, "mirror_progress")["jobs"] == []
+        assert "note" not in ok(small, "mirror_communities", ids=[fr.BIG, fr.INNER])
+
+
+# --------------------------------------------------------------------------- host names and keys
+
+
+def test_mcp_host_and_origin_checks_follow_the_settings(app_client):
+    with app_client(allowed_hosts=("communities.internal",), cors_origins=("https://app.example",)) as named:
+        assert rpc(named, "tools/list", host="communities.internal:8000")["result"]["tools"]
+        assert rpc(named, "tools/list", origin="https://app.example")["result"]["tools"]
+        assert rpc(named, "tools/list", host="[::1]:8000")["result"]["tools"]
+        refused = named.post(
+            "/mcp",
+            headers={**HEADERS, "origin": "https://evil.example"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+        assert refused.status_code == 403 and refused.json()["error"] == "cross_site"
+        misdirected = named.post("/mcp", headers={**HEADERS, "host": "evil.example"}, json={})
+        assert misdirected.status_code == 421 and misdirected.json()["error"] == "misdirected"
+
+
+def test_mcp_and_the_api_agree_on_who_may_call(app_client):
+    page = {"origin": "https://app.example", "sec-fetch-site": "cross-site", "sec-fetch-mode": "cors"}
+    with app_client(cors_origins=("*",)) as anyone:
+        assert rpc(anyone, "tools/list", **page)["result"]["tools"]
+        assert anyone.get("/api/v1/info", headers=page).status_code == 200
+    with app_client(cors_origins=()) as local:
+        for host in ("LOCALHOST:8000", "127.0.0.1:8000", "[::1]:8000"):
+            assert rpc(local, "tools/list", host=host)["result"]["tools"], host
+            assert local.get("/api/v1/info", headers={"host": host}).status_code == 200, host
+        foreign = local.post(
+            "/mcp",
+            headers={**HEADERS, **page},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+        assert foreign.status_code == 403 and foreign.json()["error"] == "cross_site"
+        assert local.get("/api/v1/info", headers=page).json()["error"] == "cross_site"
+
+
+def test_mcp_answers_any_host_with_a_star(app_client):
+    with app_client(allowed_hosts=("*",)) as anyone:
+        assert rpc(anyone, "tools/list", host="whatever.example")["result"]["tools"]
+
+
+def test_mcp_needs_the_key_when_keys_are_set(app_client):
+    with app_client(api_keys=("k1",)) as keyed:
+        assert keyed.post("/mcp", headers=HEADERS, json={}).status_code == 401
+        assert rpc(keyed, "tools/list", authorization="Bearer k1")["result"]["tools"]
+
+
+# --------------------------------------------------------------------------- the parts
+
+
+def test_budgets():
+    assert _budget(0) == _budget(-5) == _DEFAULT_MAX_CHARS
+    assert _budget(_MIN_MAX_CHARS) == 1000 and _budget(10**9) == _HARD_MAX_CHARS
+    assert _budget(0, 24_000) == 24_000
+    with pytest.raises(ValueError, match="max_chars must be at least 1,000"):
+        _budget(999)
+
+
+def test_error_messages_for_the_model():
+    class Args(BaseModel):
+        limit: int
+
+    with pytest.raises(ValidationError) as err:
+        Args(limit="many")
+    assert _message(err.value).startswith("invalid argument - limit: ")
+    assert _message(ValueError("class: unknown class 'x'")) == "class: unknown class 'x'"
+    assert _message(ValueError()) == "ValueError"
+
+
+def test_section_lists():
+    assert _sections("") is None and _sections("all") is None and _sections(" ALL ") is None
+    assert _sections("Overview, tests,") == ["overview", "tests"]
+    with pytest.raises(ValueError, match="unknown section"):
+        _sections("overview,bogus")
+
+
+def test_clip_leaves_short_texts_alone():
+    assert _clip("short", 100) == "short" and _clip("x" * 500, 0) == "x" * 500
+
+
+@pytest.mark.parametrize("max_chars", [1, 4, 10, 60, 100, 200, 300, 999, 1000])
+def test_clip_never_goes_over_the_budget(max_chars):
+    text = "intro\n\n```python\n" + "x = 1\n" * 400
+    assert len(_clip(text, max_chars)) <= max_chars
+
+
+def test_clip_closes_an_open_code_fence():
+    text = "intro\n\n```python\n" + "x = 1\n" * 400 + "```\n\nafter"
+    clipped = _clip(text, 1000)
+    assert len(clipped) <= 1000 and "cut at 1000 characters" in clipped
+    body = clipped.split("\n\n[… cut at")[0]
+    assert body.endswith("\n```") and body.count("```") == 2
+
+
+def test_clip_knows_what_is_not_a_fence():
+    tildes = _clip("~~~\n" + "y\n" * 600, 800)
+    assert tildes.split("\n\n[… cut at")[0].endswith("\n~~~")
+    inline = "```js `x`\n" + "z\n" * 600  # backticks in the info string: not a fence
+    assert not _clip(inline, 800).split("\n\n[… cut at")[0].endswith("\n```")
+    closed = "```\ncode\n```\n" + "w\n" * 600
+    assert _clip(closed, 800).split("\n\n[… cut at")[0].count("```") == 2
+
+
+def test_fit_shortens_first_then_drops_entries_and_counts_its_notes():
+    out = {"hits": [{"id": str(i), "snippet": "s" * 400} for i in range(10)]}
+    kept = _fit(out, 1000, [("hits", "hits")])["hits"]
+    assert _size(out) <= 1000 and 1 <= kept < 10 and len(out["hits"]) == kept
+    assert out["notes"] == [
+        "long texts cut to 80 characters to fit max_chars=1000",
+        f"showing {kept} of 10 hits to fit max_chars=1000; raise max_chars to see all",
+    ]
+    assert out["hits"][0]["snippet"].endswith(" …") and len(out["hits"][0]["snippet"]) == 82
+    more = {**out, "hits": [*out["hits"], dict(out["hits"][0])]}
+    more["notes"] = [
+        *out["notes"][:1],
+        f"showing {kept + 1} of 10 hits to fit max_chars=1000; raise max_chars to see all",
+    ]
+    assert _size(more) > 1000  # the largest count that fits was kept
+    roomy = {"hits": [{"id": "1", "snippet": "s" * 400}]}
+    assert _fit(roomy, 10_000, [("hits", "hits")]) == {"hits": 1} and "notes" not in roomy
+    assert roomy["hits"][0]["snippet"] == "s" * 400
+    huge = {"hits": [{"id": "1", "other": "o" * 2000}]}  # nothing to shorten: no entry fits
+    assert _fit(huge, 1000, [("hits", "hits")]) == {"hits": 0} and huge["hits"] == []
+    assert huge["notes"] == ["showing 0 of 1 hits to fit max_chars=1000; raise max_chars to see all"]
+    told = {"hits": [{"id": str(i)} for i in range(50)]}
+    _fit(told, 1000, [("hits", "hits")], lambda key, k, n: f"{key}: {k} of {n}", max_chars=1200)
+    assert told["notes"] == [f"hits: {len(told['hits'])} of 50"] and _size(told) <= 1000
+    hopeless = {"hits": [{"id": "1"}], "other": "x" * 5000}
+    _fit(hopeless, 1000, [("hits", "hits")])
+    assert _size(hopeless) <= 1000 and "other" in hopeless
+    assert _fit({"hits": []}, 1000, [("hits", "hits")]) == {"hits": 0}

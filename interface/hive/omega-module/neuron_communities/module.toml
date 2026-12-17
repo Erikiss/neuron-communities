@@ -1,0 +1,33 @@
+id = "omegaclaw.interp.neuron-communities"
+kind = "skill"
+version = "0.1.0"
+entrypoint = "entry.metta"
+catalog = "catalog.metta"
+signatures = "signatures.metta"
+optional = true
+default_enabled = false
+
+provides = [
+  "skill:nc-search",
+  "skill:nc-community",
+  "skill:nc-neuron",
+  "skill:nc-similar",
+  "skill:nc-overlap",
+  "skill:nc-stats",
+]
+
+requires = [
+  "python>=3.10",
+]
+
+[env.HIVE_API_URL]
+required = true
+description = "Base URL of the hive this mind belongs to (set by the hive's supervisor)"
+
+[env.HIVE_WS_TOKEN]
+required = true
+secret = true
+description = "This mind's hive token (set by the hive's supervisor)"
+
+[trace]
+writes = []

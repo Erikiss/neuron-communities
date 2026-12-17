@@ -1,0 +1,900 @@
+"""The HTTP API (FastAPI), the web page and the MCP endpoint in one application.
+
+``create_app()`` returns an ASGI app:
+
+* ``/``                 the search page (static files, no build step)
+* ``/c/{id}``           one community as a printable page
+* ``/api/v1/...``       the JSON API (OpenAPI at ``/openapi.json``, docs at ``/docs``)
+* ``/mcp``              the same functions as MCP tools (streamable HTTP), for chatbots and agent swarms
+* ``/llms.txt``         a plain-text guide for language models
+
+All handlers are thin wrappers around :class:`nc_interface.service.Communities`.
+"""
+
+# No ``from __future__ import annotations`` here: FastAPI has to see the real
+# annotation objects of the handlers, which refer to names local to create_app().
+
+import contextlib
+import json
+import threading
+import time
+from collections.abc import Iterator
+from http import HTTPStatus
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    Response,
+    StreamingResponse,
+)
+from fastapi.security import APIKeyHeader
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from . import __version__
+from .catalog import NotFound
+from .config import Settings
+from .gate import Gate, redact_access_log
+from .glossary import llms_txt
+from .models import CommunityDetail, CommunitySummary
+from .render import SECTIONS
+from .search import SearchQuery, SearchResponse
+from .service import (
+    Communities,
+    CompareReport,
+    MirrorRequest,
+    NeuronReport,
+    OverlapReport,
+    SimilarHit,
+)
+from .upstream import DamagedFile, NotMirrored, UpstreamBusy, UpstreamError
+
+WEB_DIR = Path(__file__).parent / "web"
+
+TAGS = [
+    {"name": "search", "description": "Find communities by text, id, neuron and structured filters."},
+    {
+        "name": "communities",
+        "description": "Everything about one community: tests, neurons, family, prompts.",
+    },
+    {
+        "name": "neurons",
+        "description": "Which communities contain a neuron; which communities share neurons.",
+    },
+    {"name": "export", "description": "Whole result sets as a stream (NDJSON, CSV, Markdown)."},
+    {"name": "mirror", "description": "Download detail files into the local mirror."},
+    {"name": "meta", "description": "What this server is and what the words mean."},
+]
+
+
+# --------------------------------------------------------------------------- request / response bodies
+
+
+class ErrorBody(BaseModel):
+    """Every error answer: what kind of error, and one readable line on what went wrong."""
+
+    error: str = Field(
+        description="bad_request, unauthorized, cross_site, forbidden, not_found, method_not_allowed, "
+        "not_mirrored, too_large, misdirected, rate_limited, upstream, upstream_busy or damaged"
+    )
+    detail: str = Field(description="what went wrong, in one readable line")
+
+
+#: When each error answer happens (OpenAPI documentation of the routes).
+ERRORS: dict[int, str] = {
+    400: "An unknown parameter or body field, or a value that is not allowed (`bad_request`).",
+    401: "A missing or wrong API key, when the server sets NC_API_KEYS (`unauthorized`).",
+    403: "A request that a web page of another site made (`cross_site`; see NC_CORS_ORIGINS), or something "
+    "this server does not do (`forbidden`).",
+    404: "No such community, detail file, job or route (`not_found`).",
+    409: "The detail file is not in the local mirror, and this server may not download it (`not_mirrored`).",
+    413: "The request body is too large (`too_large`).",
+    421: "The server does not answer to this host name (`misdirected`; see NC_ALLOWED_HOSTS).",
+    429: "Too many requests from this client (`rate_limited`; see Retry-After).",
+    502: "The release could not be read upstream, or one of its files has an unexpected shape (`upstream`).",
+    503: "Upstream asks to wait (`upstream_busy`; see Retry-After), or a mirrored file is damaged (`damaged`).",
+}
+
+
+def _errors(*codes: int) -> dict[int | str, dict[str, Any]]:
+    """OpenAPI ``responses`` for error answers (all of them :class:`ErrorBody`)."""
+    return {code: {"model": ErrorBody, "description": ERRORS[code]} for code in codes}
+
+
+class BatchSearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    queries: list[SearchQuery | str] = Field(description="search queries (objects or plain query strings)")
+
+
+class BatchSearchResponse(BaseModel):
+    results: list[SearchResponse]
+    took_ms: float
+
+
+class BatchCommunitiesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ids: list[str] = Field(description="community ids (also accepted: #c/228121 or explorer links)")
+    max_prompts: int | None = Field(default=5, ge=0, le=100)
+
+
+class BatchCommunitiesResponse(BaseModel):
+    communities: list[CommunityDetail]
+    #: Ids that are not in this release.
+    missing: list[str] = Field(default_factory=list)
+    #: Known ids whose detail file cannot be read now (not mirrored while offline, upstream unavailable) -> reason.
+    unavailable: dict[str, str] = Field(default_factory=dict)
+
+
+class RandomResponse(BaseModel):
+    communities: list[CommunitySummary]
+    seed: int | None = None
+
+
+def _csv(value: str | None) -> list[str] | None:
+    if value is None:
+        return None
+    items = [v.strip() for v in value.split(",") if v.strip()]
+    return items or None
+
+
+def _csv_int(value: str | None, name: str) -> list[int] | None:
+    items = _csv(value)
+    if items is None:
+        return None
+    try:
+        return [int(v) for v in items]
+    except ValueError:
+        raise HTTPException(400, f"{name}: expected a comma list of whole numbers, got {value!r}") from None
+
+
+#: Where FastAPI says a request value came from (the first part of an error's location).
+_SOURCES = frozenset({"query", "path", "body", "header", "cookie"})
+
+
+def _validation_message(exc: Exception, *, fields: list[str] | None = None, most: int = 5) -> str:
+    """One readable line for a validation error: ``where: what`` for each problem.
+
+    For FastAPI's request errors the source (query, body, ...) is left out of the place
+    named; ``fields`` are the fields of the request body, named after an unknown one.
+    """
+    errors = getattr(exc, "errors", None)
+    if not callable(errors):
+        return str(exc)
+    items = list(errors())
+    parts = []
+    for err in items[:most]:
+        loc = [str(x) for x in err.get("loc", ())]
+        source = loc.pop(0) if isinstance(exc, RequestValidationError) and loc and loc[0] in _SOURCES else ""
+        kind = err.get("type")
+        if kind == "json_invalid":
+            parts.append(f"body: not valid JSON ({(err.get('ctx') or {}).get('error', 'cannot be read')})")
+            continue
+        if kind == "extra_forbidden":
+            msg = "unknown field" + (f"; known: {', '.join(fields)}" if fields and len(loc) == 1 else "")
+        else:
+            msg = str(err.get("msg", "invalid value")).removeprefix("Value error, ")
+        where = ".".join(loc) or source
+        parts.append(f"{where}: {msg}" if where else msg)
+    if len(items) > most:
+        parts.append(f"and {len(items) - most} more")
+    return "; ".join(parts) or str(exc)
+
+
+def _body_fields(request: Request) -> list[str]:
+    """The fields of the route's request body (a pydantic model), for naming them after an unknown one."""
+    field = getattr(request.scope.get("route"), "body_field", None)
+    model = getattr(getattr(field, "field_info", None), "annotation", None)
+    fields = getattr(model, "model_fields", None)
+    if not isinstance(fields, dict):
+        return []
+    return sorted(f.alias or name for name, f in fields.items())
+
+
+def _without_mcp(text: str) -> str:
+    """The guide for language models without its lines about the MCP endpoint (for an app that has none)."""
+    return "".join(
+        line for line in text.splitlines(keepends=True) if "MCP" not in line and "/mcp" not in line
+    )
+
+
+def mcp_available() -> bool:
+    """Whether this installation can serve the MCP endpoint (the MCP SDK imports)."""
+    try:
+        from .mcp_server import build_server  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def create_app(
+    service: Communities | None = None, settings: Settings | None = None, *, mcp: bool = True
+) -> FastAPI:
+    """Build the application.  Pass a :class:`Communities` to share one, or settings to create one."""
+    owned = service is None
+    nc = service or Communities(settings)
+    settings = nc.settings
+    redact_access_log()  # keys sent as ?api_key= must not end up in log files
+
+    mcp_server = None
+    mcp_app = None
+    if mcp:
+        try:
+            from .mcp_server import build_server, http_app
+
+            mcp_server = build_server(nc)
+            mcp_app = http_app(mcp_server, settings)
+        except ImportError:
+            mcp_server = mcp_app = None  # the optional "mcp" package is not installed
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI):  # noqa: ANN202
+        warm = threading.Thread(target=_warm, args=(nc,), name="nc-warm", daemon=True)
+        warm.start()
+        try:
+            if mcp_server is not None:
+                async with mcp_server.session_manager.run():
+                    yield
+            else:
+                yield
+        finally:
+            # Stop background downloads so that the process can exit promptly.
+            if owned:
+                nc.close()
+            else:
+                nc.stop_jobs()
+
+    app = FastAPI(
+        title="Neuron Communities Interface",
+        version=__version__,
+        summary="Search, read and export Goodfire's neuron communities of Llama-3.1-8B.",
+        description=(
+            "Unofficial interface to the [neuron communities](https://www.goodfire.com/research/neuron-communities) "
+            "published by Goodfire: 1,941 labelled groups of MLP neurons of Llama-3.1-8B that together carry one "
+            "next-token behaviour, each with necessity/sufficiency tests and held-out prompts.\n\n"
+            "Start with `GET /api/v1/search?q=…`, open a hit with `GET /api/v1/communities/{id}`, find the "
+            "communities of a neuron with `GET /api/v1/neurons/L2:1857`, and read `GET /api/v1/glossary` for the "
+            "vocabulary. Language models: see `/llms.txt`"
+            + (" or connect to `/mcp`" if mcp_app is not None else "")
+            + ".\n\n"
+            'Every error answers `{"error": …, "detail": …}` (schema ErrorBody): `error` names the kind, '
+            "`detail` says what went wrong in one line.\n\n"
+            "The data belongs to Goodfire AI; this service reads the published files and caches them locally."
+        ),
+        openapi_tags=TAGS,
+        lifespan=lifespan,
+        # Answers the gate gives on every route (see gate.py), and unknown parameters (rejected everywhere).
+        responses=_errors(400, 401, 403, 421, 429),
+    )
+    app.state.service = nc
+    app.state.mcp = mcp_app is not None
+
+    default_openapi = app.openapi
+
+    def openapi() -> dict[str, Any]:
+        """The OpenAPI document without FastAPI's 422 answers: this API answers 400 with an ErrorBody."""
+        if app.openapi_schema is None:
+            schema = default_openapi()
+            for item in schema.get("paths", {}).values():
+                for operation in item.values():
+                    if isinstance(operation, dict):
+                        operation.get("responses", {}).pop("422", None)
+            for name in ("HTTPValidationError", "ValidationError"):
+                schema.get("components", {}).get("schemas", {}).pop(name, None)
+        return app.openapi_schema  # type: ignore[return-value]
+
+    app.openapi = openapi  # type: ignore[method-assign]
+    # Middleware added last runs first: CORS answers preflights, then the gate checks host, key,
+    # rate and body size before anything else runs (see gate.py).
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    app.add_middleware(Gate, settings=settings)
+    if settings.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(settings.cors_origins),
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_headers=["*"],
+            expose_headers=["Retry-After", "Mcp-Session-Id"],
+        )
+
+    # The gate enforces the key; this only tells /docs and the OpenAPI document how to send it.
+    api = Depends(
+        APIKeyHeader(
+            name="X-API-Key", auto_error=False, description="Needed when the server sets NC_API_KEYS."
+        )
+    )
+    cache_scope = "private" if settings.api_keys else "public"
+
+    def _known(*names: str):  # noqa: ANN202 - FastAPI dependency
+        """Reject query parameters an endpoint does not know (a typo would otherwise be ignored silently)."""
+        allowed = set(names) | {"api_key"}
+
+        def check(request: Request) -> None:
+            unknown = sorted(set(request.query_params) - allowed)
+            if unknown:
+                raise HTTPException(
+                    400,
+                    f"unknown parameter(s): {', '.join(unknown)}; known: {', '.join(sorted(allowed - {'api_key'}))}",
+                )
+
+        return Depends(check)
+
+    # ------------------------------------------------------------------ errors
+
+    # Starlette's HTTPException: the routes' own and the router's (no such route 404, wrong method 405).
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_error(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        names = {
+            400: "bad_request", 401: "unauthorized", 403: "forbidden", 404: "not_found", 405: "method_not_allowed",
+            409: "conflict", 413: "too_large", 429: "rate_limited", 503: "busy",
+        }  # fmt: skip
+        name = names.get(exc.status_code)
+        if name is None:
+            try:
+                name = HTTPStatus(exc.status_code).phrase.lower().replace(" ", "_").replace("-", "_")
+            except ValueError:
+                name = "error"
+        body = {"error": name, "detail": exc.detail}
+        return JSONResponse(body, status_code=exc.status_code, headers=exc.headers)
+
+    @app.exception_handler(RequestValidationError)
+    async def _invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # A parameter or body value of the wrong type or out of range: 400 with one readable line, like
+        # every other mistake in a request (FastAPI's default would be 422 with a list of objects).
+        detail = _validation_message(exc, fields=_body_fields(request))
+        return JSONResponse({"error": "bad_request", "detail": detail}, status_code=400)
+
+    @app.exception_handler(NotFound)
+    async def _not_found(_request: Request, exc: NotFound) -> JSONResponse:
+        return JSONResponse({"error": "not_found", "detail": str(exc)}, status_code=404)
+
+    @app.exception_handler(NotMirrored)
+    async def _not_mirrored(_request: Request, exc: NotMirrored) -> JSONResponse:
+        return JSONResponse({"error": "not_mirrored", "detail": str(exc)}, status_code=409)
+
+    @app.exception_handler(UpstreamBusy)
+    async def _upstream_busy(_request: Request, exc: UpstreamBusy) -> JSONResponse:
+        return JSONResponse(
+            {"error": "upstream_busy", "detail": str(exc)}, status_code=503, headers={"Retry-After": "60"}
+        )
+
+    @app.exception_handler(UpstreamError)
+    async def _upstream(_request: Request, exc: UpstreamError) -> JSONResponse:
+        return JSONResponse({"error": "upstream", "detail": str(exc)}, status_code=502)
+
+    @app.exception_handler(DamagedFile)
+    async def _damaged(_request: Request, exc: DamagedFile) -> JSONResponse:
+        return JSONResponse({"error": "damaged", "detail": str(exc)}, status_code=503)
+
+    @app.exception_handler(PermissionError)
+    async def _forbidden(_request: Request, exc: PermissionError) -> JSONResponse:
+        return JSONResponse({"error": "forbidden", "detail": str(exc)}, status_code=403)
+
+    @app.exception_handler(ValueError)
+    async def _bad_request(_request: Request, exc: ValueError) -> JSONResponse:
+        return JSONResponse({"error": "bad_request", "detail": _validation_message(exc)}, status_code=400)
+
+    # ------------------------------------------------------------------ meta
+
+    @app.get("/healthz", include_in_schema=False)
+    async def healthz() -> dict[str, Any]:
+        # async on purpose: it must answer even when every worker thread is busy.
+        return {"ok": True, "version": __version__}
+
+    #: Errors of routes that read the release (the index is fetched on first use).
+    DATA = _errors(502, 503)
+
+    @app.get(
+        "/api/v1/info", tags=["meta"], dependencies=[api, _known()], responses=DATA,
+        summary="About this server and the release",
+    )  # fmt: skip
+    def info() -> dict[str, Any]:
+        out = nc.info()
+        out["version"] = __version__
+        out["mcp"] = mcp_app is not None
+        return out
+
+    @app.get(
+        "/api/v1/classes",
+        tags=["meta"],
+        dependencies=[api, _known()],
+        responses=DATA,
+        summary="The six classes with counts and colours",
+    )
+    def classes() -> dict[str, Any]:
+        return {"classes": [c.model_dump() for c in nc.catalog.classes]}
+
+    @app.get(
+        "/api/v1/glossary", tags=["meta"], dependencies=[api, _known("lang")], summary="What the words mean"
+    )
+    def glossary(lang: Annotated[str, Query(description="en | de")] = "en") -> dict[str, Any]:
+        return nc.glossary(lang)
+
+    @app.get("/llms.txt", include_in_schema=False, response_class=PlainTextResponse)
+    def llms(request: Request) -> str:
+        # Behind a proxy that does not pass the public host on (Colab), the request only knows an internal
+        # name; whoever starts the server can set the public address (see nc_interface.notebook).
+        public = getattr(request.app.state, "public_url", None)
+        text = llms_txt(str(public or request.base_url).rstrip("/"))
+        return text if mcp_app is not None else _without_mcp(text)
+
+    # ------------------------------------------------------------------ search
+
+    def _query_from_params(
+        q: Annotated[
+            str,
+            Query(description="Free text, an id, a neuron and/or inline filters such as `class:grammar`."),
+        ] = "",
+        ids: Annotated[str | None, Query(description="Comma list of community ids to restrict to.")] = None,
+        cls: Annotated[
+            str | None, Query(alias="class", description="Comma list of classes (id or name).")
+        ] = None,
+        gamma: Annotated[str | None, Query(description="Comma list of gammas (64, 256, 1024).")] = None,
+        min_neurons: Annotated[int | None, Query(ge=0)] = None,
+        max_neurons: Annotated[int | None, Query(ge=0)] = None,
+        min_layers: Annotated[int | None, Query(ge=0)] = None,
+        max_layers: Annotated[int | None, Query(ge=0)] = None,
+        layer_from: Annotated[
+            int | None, Query(ge=0, description="Main span overlaps layer_from..layer_to.")
+        ] = None,
+        layer_to: Annotated[int | None, Query(ge=0)] = None,
+        span_within: Annotated[
+            bool, Query(description="Main span must lie inside layer_from..layer_to.")
+        ] = False,
+        min_prompts: Annotated[int | None, Query(ge=0)] = None,
+        max_prompts: Annotated[int | None, Query(ge=0)] = None,
+        min_nec: float | None = None,
+        max_nec: float | None = None,
+        min_suff: float | None = None,
+        max_suff: float | None = None,
+        curated: bool | None = None,
+        mirrored: Annotated[
+            bool | None, Query(description="Only communities whose detail file is (not) mirrored.")
+        ] = None,
+        neuron: Annotated[
+            str | None, Query(description="Comma list of neurons the community must contain (L2:1857).")
+        ] = None,
+        scope: Annotated[str | None, Query(description="Comma list of labels, prompts.")] = None,
+        match: Annotated[str, Query(description="words | substring | regex")] = "words",
+        sort: Annotated[
+            str,
+            Query(
+                description="relevance | prompts | neurons | layers | layer | nec | suff | name | id | random"
+            ),
+        ] = "relevance",
+        desc: Annotated[
+            bool | None, Query(description="Largest first (default depends on the sort key).")
+        ] = None,
+        limit: Annotated[int, Query(ge=0, le=5000)] = 20,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        seed: int | None = None,
+        facets: bool = True,
+    ) -> SearchQuery:
+        data: dict[str, Any] = {
+            "q": q, "ids": _csv(ids), "classes": _csv(cls), "gammas": _csv_int(gamma, "gamma"),
+            "min_neurons": min_neurons, "max_neurons": max_neurons, "min_layers": min_layers, "max_layers": max_layers,
+            "layer_from": layer_from, "layer_to": layer_to, "span_within": span_within,
+            "min_prompts": min_prompts, "max_prompts": max_prompts, "min_nec": min_nec, "max_nec": max_nec,
+            "min_suff": min_suff, "max_suff": max_suff, "curated": curated, "mirrored": mirrored,
+            "neurons": _csv(neuron), "scopes": _csv(scope), "match": match, "sort": sort, "desc": desc,
+            "limit": limit, "offset": offset, "seed": seed, "facets": facets,
+        }  # fmt: skip
+        try:
+            return SearchQuery.model_validate({k: v for k, v in data.items() if v is not None})
+        except Exception as exc:  # pydantic.ValidationError -> 400 with a readable message
+            raise HTTPException(400, _validation_message(exc)) from None
+
+    SEARCH_PARAMS = (
+        "q", "ids", "class", "gamma", "min_neurons", "max_neurons", "min_layers", "max_layers", "layer_from",
+        "layer_to", "span_within", "min_prompts", "max_prompts", "min_nec", "max_nec", "min_suff", "max_suff",
+        "curated", "mirrored", "neuron", "scope", "match", "sort", "desc", "limit", "offset", "seed", "facets",
+    )  # fmt: skip
+
+    @app.get(
+        "/api/v1/search", tags=["search"], dependencies=[api, _known(*SEARCH_PARAMS, "format")],
+        response_model=SearchResponse, summary="Search the communities",
+        responses={200: {"content": {"text/markdown": {}}}, **DATA},
+    )  # fmt: skip
+    def search_get(
+        query: Annotated[SearchQuery, Depends(_query_from_params)],
+        format: Annotated[str, Query(description="json | md (a compact Markdown list)")] = "json",
+    ) -> Any:
+        res = nc.search(query)
+        fmt = format.lower()
+        if fmt == "json":
+            return res
+        if fmt in ("md", "markdown"):
+            from .render import search_markdown
+
+            return PlainTextResponse(search_markdown(res), media_type="text/markdown; charset=utf-8")
+        raise HTTPException(400, "format must be json or md")
+
+    @app.post(
+        "/api/v1/search",
+        tags=["search"],
+        dependencies=[api, _known()],
+        response_model=SearchResponse,
+        responses={**_errors(413), **DATA},
+        summary="Search (JSON body)",
+    )
+    def search_post(query: SearchQuery) -> SearchResponse:
+        return nc.search(query)
+
+    @app.post(
+        "/api/v1/search/batch", tags=["search"], dependencies=[api, _known()], response_model=BatchSearchResponse,
+        responses={**_errors(413), **DATA}, summary="Run many searches in one request",
+    )  # fmt: skip
+    def search_batch(request: BatchSearchRequest) -> BatchSearchResponse:
+        started = time.perf_counter()
+        results = nc.batch_search(request.queries)
+        return BatchSearchResponse(results=results, took_ms=round((time.perf_counter() - started) * 1000, 2))
+
+    @app.get(
+        "/api/v1/similar", tags=["search"], dependencies=[api, _known("community", "text", "top")],
+        response_model=list[SimilarHit], responses={**_errors(404), **DATA},
+        summary="Communities whose label and description read alike",
+    )  # fmt: skip
+    def similar(
+        community: Annotated[str | None, Query(description="Community id to start from.")] = None,
+        text: Annotated[str | None, Query(description="Or: free text (English).")] = None,
+        top: Annotated[int, Query(ge=1, le=200)] = 10,
+    ) -> list[SimilarHit]:
+        return nc.similar(community, text=text, top=top)
+
+    @app.get(
+        "/api/v1/random", tags=["search"], dependencies=[api, _known("n", "seed", "q")],
+        response_model=RandomResponse, responses=DATA,
+        summary="A few random communities (optionally among the hits of a search)",
+    )  # fmt: skip
+    def random_communities(
+        n: Annotated[int, Query(ge=1, le=50)] = 5,
+        seed: Annotated[int | None, Query(description="Give a seed to get the same picks again.")] = None,
+        q: Annotated[str | None, Query(description="Pick among the hits of this search.")] = None,
+    ) -> RandomResponse:
+        return RandomResponse(communities=nc.random(n, seed=seed, query=q or None), seed=seed)
+
+    # ------------------------------------------------------------------ communities
+
+    def _sections(value: str | None) -> list[str] | None:
+        items = _csv(value)
+        if items is None or items == ["all"]:
+            return None
+        unknown = sorted(set(items) - set(SECTIONS))
+        if unknown:
+            raise HTTPException(
+                400, f"unknown section(s) {', '.join(unknown)}; choose from {', '.join(SECTIONS)} or all"
+            )
+        return items
+
+    @app.get(
+        "/api/v1/communities/{ref}", tags=["communities"], dependencies=[api, _known("max_prompts", "format", "sections", "lang")],
+        response_model=CommunityDetail, summary="One community: tests, neurons, family, coverage and prompts",
+        responses={200: {"content": {"text/markdown": {}, "text/plain": {}, "text/html": {}}}, **_errors(404, 409), **DATA},
+    )  # fmt: skip
+    def community(
+        ref: str,
+        max_prompts: Annotated[
+            int | None,
+            Query(ge=0, le=100, description="Keep only the first prompts (default: all, up to 100)."),
+        ] = None,
+        format: Annotated[str, Query(description="json | md | txt | html (print-ready page)")] = "json",
+        sections: Annotated[
+            str | None,
+            Query(
+                description="For md/txt: comma list of overview, tests, neurons, family, coverage, prompts."
+            ),
+        ] = None,
+        lang: Annotated[str, Query(description="For html: en | de")] = "en",
+    ) -> Any:
+        fmt = format.lower()
+        if fmt not in ("json", "md", "markdown", "txt", "text", "html"):
+            raise HTTPException(400, "format must be one of json, md, txt, html")
+        chosen = _sections(sections)
+        detail = nc.community(ref, max_prompts=max_prompts)
+        if fmt == "json":
+            return detail
+        from . import render
+
+        if fmt in ("md", "markdown"):
+            text = render.community_markdown(detail, sections=chosen, max_prompts=None)
+            return PlainTextResponse(text, media_type="text/markdown; charset=utf-8")
+        if fmt in ("txt", "text"):
+            return PlainTextResponse(render.community_text(detail, sections=chosen, max_prompts=None))
+        return HTMLResponse(render.community_html(detail, max_prompts=None, lang=lang))
+
+    @app.get(
+        "/api/v1/communities/{ref}/summary", tags=["communities"], dependencies=[api, _known()],
+        response_model=CommunitySummary, responses={**_errors(404), **DATA},
+        summary="The index entry of a community (never downloads anything)",
+    )  # fmt: skip
+    def community_summary(ref: str) -> CommunitySummary:
+        return nc.summary(ref)
+
+    @app.get(
+        "/api/v1/communities/{ref}/raw", tags=["communities"], dependencies=[api, _known()],
+        responses={**_errors(404, 409), **DATA}, summary="The untouched upstream detail file (format compact-v2)",
+    )  # fmt: skip
+    def community_raw(ref: str) -> Any:
+        return JSONResponse(nc.raw(ref), headers={"Cache-Control": f"{cache_scope}, max-age=86400"})
+
+    @app.post(
+        "/api/v1/communities/batch", tags=["communities"], dependencies=[api, _known()], response_model=BatchCommunitiesResponse,
+        responses={**_errors(413), **DATA}, summary="Several communities in one request",
+    )  # fmt: skip
+    def communities_batch(request: BatchCommunitiesRequest) -> BatchCommunitiesResponse:
+        if len(request.ids) > settings.max_batch_size:
+            raise HTTPException(400, f"at most {settings.max_batch_size} ids per request")
+        res = nc.communities(request.ids, max_prompts=request.max_prompts)
+        return BatchCommunitiesResponse(
+            communities=res.found, missing=res.missing, unavailable=res.unavailable
+        )
+
+    @app.get(
+        "/api/v1/communities/{ref}/overlap", tags=["neurons"], dependencies=[api, _known("top")],
+        response_model=OverlapReport, responses={**_errors(404, 409), **DATA},
+        summary="Communities that share neurons with this one",
+    )  # fmt: skip
+    def overlap(ref: str, top: Annotated[int, Query(ge=1, le=500)] = 20) -> OverlapReport:
+        return nc.overlap(ref, top=top)
+
+    @app.get(
+        "/api/v1/neurons/{ref:path}", tags=["neurons"], dependencies=[api, _known()],
+        response_model=NeuronReport, responses=DATA,
+        summary="Communities that contain a neuron (L2:1857, L2/N1857, …)",
+        description="Always-on hub neurons (e.g. L2:4786) are removed from every community: no community "
+        "contains them, and the answer says `always_on`.",
+    )  # fmt: skip
+    def neuron(ref: str) -> NeuronReport:
+        return nc.neuron(ref)
+
+    @app.get(
+        "/api/v1/compare", tags=["neurons"], dependencies=[api, _known("ids")],
+        response_model=CompareReport, responses={**_errors(409), **DATA},
+        summary="Shared neurons and layers of 2 to 12 communities",
+    )  # fmt: skip
+    def compare(
+        ids: Annotated[str, Query(description="Comma list of 2 to 12 community ids.")],
+    ) -> CompareReport:
+        return nc.compare(_csv(ids) or [])
+
+    # ------------------------------------------------------------------ export
+
+    def _export(query: SearchQuery, fmt: str, details: bool, per_community: int) -> StreamingResponse:
+        from . import render
+
+        fmt = fmt.lower()
+        if fmt not in ("ndjson", "csv", "md"):
+            raise HTTPException(400, "format must be one of ndjson, csv, md")
+        query = query.model_copy(update={"facets": False, "offset": 0})
+        # Run the query once before the response starts, so that a bad query is a 400 and not
+        # a broken file that arrived with status 200.
+        nc.search(query.model_copy(update={"limit": 0}))
+
+        def detail_of(cid: str) -> CommunityDetail | None:
+            # Exports never trigger upstream downloads: details come from the mirror only.
+            if not details:
+                return None
+            try:
+                return nc.community(cid, max_prompts=per_community, remote=False)
+            except Exception:  # noqa: BLE001 - not mirrored, damaged: the summary is exported instead
+                return None
+
+        def lines() -> Iterator[str]:
+            if fmt == "csv":
+                yield render.csv_header()
+            elif fmt == "md":
+                shown = json.dumps(query.model_dump(exclude_defaults=True), ensure_ascii=False)
+                yield f"# Neuron communities export\n\nQuery: {render.code(shown)}\n\n"
+            for hit in nc.iter_search(query):
+                c = hit.community
+                if fmt == "csv":
+                    yield render.csv_line(c)
+                    continue
+                d = detail_of(c.id)
+                if fmt == "ndjson":
+                    yield render.ndjson_line(d or c)
+                elif d is not None:
+                    text = render.community_markdown(d, max_prompts=per_community)
+                    yield "#" + text.replace("\n## ", "\n### ") + "\n"
+                else:
+                    yield f"- {render.summary_line(c)}\n"
+
+        media = {
+            "ndjson": "application/x-ndjson",
+            "csv": "text/csv; charset=utf-8",
+            "md": "text/markdown; charset=utf-8",
+        }[fmt]
+        headers = {
+            "Content-Disposition": f'attachment; filename="neuron-communities.{fmt}"',
+            # A stream: proxies should pass it on as it comes instead of collecting it first.
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+        }
+        return StreamingResponse(lines(), media_type=media, headers=headers)
+
+    @app.get(
+        "/api/v1/export", tags=["export"], dependencies=[api, _known(*SEARCH_PARAMS, "format", "details", "prompts_per_community")],
+        responses=DATA, summary="Stream every hit of a search (paging parameters are ignored: everything is exported)",
+    )  # fmt: skip
+    def export_get(
+        query: Annotated[SearchQuery, Depends(_query_from_params)],
+        format: Annotated[str, Query(description="ndjson | csv | md")] = "ndjson",
+        details: Annotated[
+            bool, Query(description="Add the detail of communities that are already mirrored (ndjson, md).")
+        ] = False,
+        prompts_per_community: Annotated[
+            int, Query(ge=0, le=100, description="With details: prompts per community (not a search filter).")
+        ] = 3,
+    ) -> StreamingResponse:
+        return _export(query, format, details, prompts_per_community)
+
+    @app.post(
+        "/api/v1/export",
+        tags=["export"],
+        dependencies=[api, _known("format", "details", "prompts_per_community")],
+        responses={**_errors(413), **DATA},
+        summary="Stream every hit of a search (JSON body)",
+    )
+    def export_post(
+        query: SearchQuery,
+        format: Annotated[str, Query(description="ndjson | csv | md")] = "ndjson",
+        details: bool = False,
+        prompts_per_community: Annotated[
+            int, Query(ge=0, le=100, description="With details: prompts per community (not a search filter).")
+        ] = 3,
+    ) -> StreamingResponse:
+        return _export(query, format, details, prompts_per_community)
+
+    # ------------------------------------------------------------------ mirror
+
+    limit = settings.max_mirror_communities
+    MIRROR_LIMIT = (
+        "A job may cover at most NC_MAX_MIRROR_COMMUNITIES communities (default 200; this server: "
+        f"{limit:,}); a request for more is refused with 403. A full mirror of the release is the operator's "
+        "decision (command line `communities mirror --all`, or a higher limit) and needs Goodfire's consent."
+    )
+
+    def _mirror_refusal(exc: ValueError) -> HTTPException | None:
+        """The answer to a mirror job the service refuses with a ValueError (None: the request is wrong, 400)."""
+        text = str(exc)
+        if "already waiting" in text:  # MirrorJobs.submit: too many jobs queued
+            return HTTPException(429, text, headers={"Retry-After": "60"})
+        if "per job" in text or "NC_MAX_MIRROR_COMMUNITIES" in text:  # more than this server's limit
+            return HTTPException(403, text)
+        return None
+
+    @app.get(
+        "/api/v1/mirror", tags=["mirror"], dependencies=[api, _known()], responses=DATA,
+        summary="How much of the release is mirrored",
+    )  # fmt: skip
+    def mirror_status() -> dict[str, Any]:
+        return nc.mirror_status()
+
+    @app.post(
+        "/api/v1/mirror/plan",
+        tags=["mirror"],
+        dependencies=[api, _known()],
+        responses={**_errors(413), **DATA},
+        summary="What a mirror request would download",
+        description=f"Answers like a mirror job would: a request this server would refuse is refused. {MIRROR_LIMIT}",
+    )
+    def mirror_plan(request: MirrorRequest) -> dict[str, Any]:
+        plan = nc.plan_mirror(request)
+        if plan.size > limit:  # what Communities.mirror_in_background refuses
+            raise HTTPException(
+                403,
+                f"{plan.size:,} communities requested; this server mirrors at most {limit:,} per job "
+                "(NC_MAX_MIRROR_COMMUNITIES); a full mirror of the release is the operator's decision (command "
+                "line, or a higher limit) and needs Goodfire's consent",
+            )
+        return {"estimate": plan.estimate(), "sample": plan.communities[:20]}
+
+    @app.post(
+        "/api/v1/mirror",
+        tags=["mirror"],
+        dependencies=[api, _known("label")],
+        responses={**_errors(413), **DATA},
+        summary="Start downloading detail files in the background",
+        description=f"Answers 429 when too many jobs are waiting already. {MIRROR_LIMIT}",
+    )
+    def mirror_start(
+        request: MirrorRequest, label: Annotated[str, Query(max_length=200)] = ""
+    ) -> dict[str, Any]:
+        try:  # a PermissionError (switched off, offline) is a 403 through its handler
+            job = nc.mirror_in_background(request, label)
+        except ValueError as exc:  # too large, the queue of waiting jobs is full, or a bad request (400)
+            refusal = _mirror_refusal(exc)
+            if refusal is None:
+                raise
+            raise refusal from None
+        return job.as_dict()
+
+    @app.get(
+        "/api/v1/mirror/jobs",
+        tags=["mirror"],
+        dependencies=[api, _known()],
+        summary="Mirror jobs of this server",
+    )
+    def mirror_jobs() -> dict[str, Any]:
+        return {"jobs": [job.as_dict() for job in nc.jobs.list()]}
+
+    @app.get(
+        "/api/v1/mirror/jobs/{job_id}",
+        tags=["mirror"],
+        dependencies=[api, _known()],
+        responses=_errors(404),
+        summary="Progress of one mirror job",
+    )
+    def mirror_job(job_id: str) -> dict[str, Any]:
+        job = nc.jobs.get(job_id)
+        if job is None:
+            raise HTTPException(404, "no such job")
+        return job.as_dict()
+
+    @app.delete(
+        "/api/v1/mirror/jobs/{job_id}", tags=["mirror"], dependencies=[api, _known()], responses=_errors(404),
+        summary="Cancel a mirror job",
+    )  # fmt: skip
+    def mirror_cancel(job_id: str) -> dict[str, Any]:
+        if not nc.jobs.cancel(job_id):
+            raise HTTPException(404, "no such running job")
+        return {"cancelled": job_id}
+
+    # ------------------------------------------------------------------ pages
+
+    @app.get(
+        "/c/{ref}", include_in_schema=False, response_class=HTMLResponse,
+        dependencies=[_known("max_prompts", "lang")],
+    )  # fmt: skip
+    def print_page(
+        ref: str,
+        max_prompts: Annotated[int, Query(ge=0, le=100)] = 25,
+        lang: str = "en",
+    ) -> HTMLResponse:
+        from . import render
+
+        return HTMLResponse(render.community_html(nc.community(ref), max_prompts=max_prompts, lang=lang))
+
+    if WEB_DIR.is_dir():
+        app.mount("/static", _RevalidatedStatic(directory=WEB_DIR), name="static")
+
+        @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+        def index() -> Response:
+            return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+    else:  # pragma: no cover - the web directory ships with the package
+
+        @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+        def index_missing() -> dict[str, Any]:
+            return {"name": "Neuron Communities Interface", "docs": "/docs", "api": "/api/v1/info"}
+
+    if mcp_app is not None:
+        # The gate serves POST /mcp in place, so no redirect to /mcp/ is needed.
+        app.mount("/mcp", mcp_app)
+
+    return app
+
+
+class _RevalidatedStatic(StaticFiles):
+    """Static files that browsers must revalidate (ETag), so an upgrade never mixes old and new modules."""
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+def _warm(nc: Communities) -> None:
+    # A failure here is not fatal: the first request will report the real problem.
+    with contextlib.suppress(Exception):
+        nc.warm()

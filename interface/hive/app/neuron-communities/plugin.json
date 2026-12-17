@@ -1,0 +1,10 @@
+{
+  "id": "neuron-communities",
+  "name": "Neuron communities",
+  "version": "0.1.0",
+  "contract": "0.2",
+  "description": "Read-only access to Goodfire's neuron communities of Llama-3.1-8B (search, communities, neurons, similar and overlapping communities), served by the local neuron-communities interface.",
+  "module": "program.py",
+  "capabilities": [],
+  "icon": "spark"
+}

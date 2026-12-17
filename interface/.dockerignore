@@ -1,0 +1,9 @@
+# The image needs the package and its metadata, nothing else: no tests, no caches, no local
+# mirror of Goodfire's data, no virtual environments, no secrets.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!src
+**/__pycache__
+**/*.py[cod]

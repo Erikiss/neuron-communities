@@ -1,0 +1,6 @@
+(SkillSignature nc-search (Arg rest-text json))
+(SkillSignature nc-community (Arg rest-text json))
+(SkillSignature nc-neuron (Arg rest-text json))
+(SkillSignature nc-similar (Arg rest-text json))
+(SkillSignature nc-overlap (Arg rest-text json))
+(SkillSignature nc-stats)

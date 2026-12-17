@@ -1,0 +1,77 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "neuron-communities-interface"
+version = "0.1.0"
+description = "Search interface, REST API, MCP server, CLI, mirror tool and OmegaHive bridge for Goodfire's neuron communities of Llama-3.1-8B"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Erikiss" }]
+keywords = ["interpretability", "neurons", "communities", "goodfire", "llama", "mcp", "api", "omega", "hive"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "httpx>=0.27",
+  "pydantic>=2.6",
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "typer>=0.12",
+  "rich>=13",
+  "mcp>=1.10",
+  "regex>=2024.4",
+]
+
+[project.optional-dependencies]
+# MCP is part of the base install; the extra stays so that older install lines keep working.
+mcp = ["mcp>=1.10"]
+dev = [
+  "pytest>=8",
+  "respx>=0.21",
+  "ruff>=0.6",
+]
+all = [
+  "pytest>=8",
+  "respx>=0.21",
+  "ruff>=0.6",
+]
+
+[project.scripts]
+nc-interface = "nc_interface.cli:app"
+communities = "nc_interface.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/Erikiss/neuron-communities/tree/main/interface"
+"Original explorer" = "https://www.goodfire.com/demos/neuron-communities"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/nc_interface"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "README.md", "LICENSE", "hive", "omega"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "hive/tests", "omega/tests"]
+addopts = "-q -m 'not live'"
+markers = [
+  "live: talks to the real upstream release on static.goodfire.ai (deselected by default; run with -m live)",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+src = ["src", "tests", "hive/tests", "omega/tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4"]
+ignore = ["E501", "B008", "SIM108"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]
+"hive/tests/*" = ["B011"]
+"omega/tests/*" = ["B011"]
