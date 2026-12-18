@@ -2,6 +2,11 @@
 
 Every command is a thin layer over :class:`nc_interface.service.Communities`,
 the same object the HTTP API, the MCP server and the hive bridge use.
+
+``communities local build`` compiles a world of the ``neuron_communities`` pipeline into a local
+release (:mod:`nc_interface.localworld`, needs numpy), ``communities local check DIR`` validates one,
+and ``communities --local DIR <command>`` (or ``NC_LOCAL_RELEASE=DIR``) serves it instead of
+Goodfire's release.
 """
 
 from __future__ import annotations
@@ -29,7 +34,8 @@ from rich.text import Text
 
 from .catalog import NotFound
 from .config import Settings
-from .models import CommunitySummary
+from .local import LOCAL_MIRROR_REFUSAL
+from .models import CommunitySummary, display_name, fmt_gamma
 from .search import SearchQuery
 from .service import NO_DETAIL_FILE, Communities, MirrorRequest
 from .upstream import CommunitiesError, NotMirrored
@@ -72,7 +78,22 @@ def main(
     concurrency: Annotated[
         int | None, typer.Option("--concurrency", help="Upstream requests in flight at once.")
     ] = None,
+    local: Annotated[
+        Path | None,
+        typer.Option(
+            "--local",
+            help="Serve this local release (a directory `communities local build` wrote) instead of "
+            "Goodfire's release; nothing is downloaded. Also NC_LOCAL_RELEASE.",
+        ),
+    ] = None,
 ) -> None:
+    if local is not None and release_url:
+        raise _fail("give --local or --release-url, not both: one process serves one release")
+    # An explicit choice on the command line wins over the other kind of release in the environment.
+    if local is not None:
+        os.environ.pop("NC_RELEASE_URL", None)
+    elif release_url:
+        os.environ.pop("NC_LOCAL_RELEASE", None)
     settings = _guard(
         lambda: Settings.from_env().with_overrides(
             data_dir=data_dir,
@@ -80,6 +101,7 @@ def main(
             requests_per_second=rps,
             max_concurrency=concurrency,
             offline=True if offline else None,
+            local_release=local,
         )
     )
     _state["settings"] = settings
@@ -90,7 +112,8 @@ def _settings() -> Settings:
 
 
 def _service() -> Communities:
-    return Communities(_settings())
+    # A local release is opened here: a directory that is none is one red line, not a traceback.
+    return _guard(lambda: Communities(_settings()))
 
 
 def _message(exc: BaseException) -> str:
@@ -163,7 +186,7 @@ def _table(
         cells = [
             c.id + (" ★" if c.curated else ""),
             c.class_id,
-            str(c.gamma or ""),
+            fmt_gamma(c.gamma),
             str(c.n_neurons),
             c.span_label,
             f"{c.n_prompts:,}",
@@ -171,7 +194,7 @@ def _table(
             _kl(c.suff_med),
         ]
         cells += [vals[i] for vals in (extra or {}).values()]
-        cells.append(c.name)
+        cells.append(display_name(c))
         table.add_row(*(Text(cell) for cell in cells))
     return table
 
@@ -182,12 +205,12 @@ def _listing(
     lines: list[RenderableType] = [Text(title, style="bold")] if title else []
     for i, c in enumerate(rows):
         head = Text(f"{c.id:>7}", style="cyan")
-        head.append("  " + c.name, style="bold")
+        head.append("  " + display_name(c), style="bold")
         if c.curated:
             head.append(" ★")
         facts = [
             c.class_id,
-            f"γ{c.gamma}" if c.gamma else "",
+            f"γ{fmt_gamma(c.gamma)}" if c.gamma else "",
             f"{c.n_neurons} neuron{'' if c.n_neurons == 1 else 's'}",
             c.span_label,
             f"{c.n_prompts:,} prompts",
@@ -244,6 +267,7 @@ def info(as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = 
     """The release: model, number of communities, classes, gammas, what is mirrored."""
     with _service() as nc:
         data = _guard(nc.info)
+        where = getattr(nc.source, "root", None) if nc.is_local else None
     if as_json:
         _json(data)
         return
@@ -255,19 +279,30 @@ def info(as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = 
     layers = data.get("layers") or ["?", "?"]
     out.print(
         Text(
-            f"{data.get('communities', 0):,} communities · gammas {', '.join(str(g) for g in data.get('gammas', []))} · "
+            f"{data.get('communities', 0):,} communities · gammas {', '.join(fmt_gamma(g) for g in data.get('gammas', []))} · "
             f"layers {layers[0]}–{layers[-1]} · {data.get('curated', 0):,} curated"
         )
     )
     if stats:
         out.print(
             Text(
-                f"prompts explained {stats.get('prompts_explained', 0):,} · coverage any {stats.get('coverage_any', '?')} % "
-                f"· ≥4 layers {stats.get('coverage_4', '?')} % · ≥12 layers {stats.get('coverage_12', '?')} %"
+                f"prompts explained {stats.get('prompts_explained', 0) or 0:,} · coverage any {_pct(stats, 'coverage_any')} "
+                f"· ≥4 layers {_pct(stats, 'coverage_4')} · ≥12 layers {_pct(stats, 'coverage_12')}"
             )
         )
     for c in data.get("classes", []):
         out.print(Text(f"  {c['id']:<12} {c['count']:>5,}  {c['name']}"))
+    local = data.get("local")
+    if isinstance(local, dict):
+        decoded = (
+            "prompts decoded"
+            if local.get("decoded")
+            else "prompts shown as token ids (built without a tokenizer)"
+        )
+        out.print(Text(f"local release {local.get('name')} · built {local.get('built_at')} · {decoded}"))
+        out.print(Text(f"served read-only from {where} · nothing is downloaded"))
+        out.print(Text(f"note: {local.get('caps', '')}", style="dim"))
+        return
     m = data.get("mirror") or {}
     out.print(
         Text(
@@ -275,6 +310,12 @@ def info(as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = 
             f"data dir {_settings().data_dir}"
         )
     )
+
+
+def _pct(stats: dict[str, Any], key: str) -> str:
+    """A coverage figure of the release's stats (``10.4 %``); ``n/a`` where it was not computed (null)."""
+    value = stats.get(key, "?")
+    return "n/a" if value is None else f"{value} %"
 
 
 @app.command()
@@ -289,7 +330,9 @@ def search(
     offset: int = 0,
     sort: Annotated[
         str,
-        typer.Option(help="relevance | prompts | neurons | layers | layer | nec | suff | name | id | random"),
+        typer.Option(
+            help="relevance | prompts | neurons | layers | layer | nec | suff | gamma | name | id | random"
+        ),
     ] = "relevance",
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False,
     as_md: Annotated[bool, typer.Option("--md", help="Print Markdown.")] = False,
@@ -587,6 +630,8 @@ def mirror(
     NC_MAX_MIRROR_COMMUNITIES). Exit status: 0 = done, 2 = some files failed (run the same command
     again to retry them), 1 = nothing could be fetched or the run stopped early.
     """
+    if _settings().local_release is not None:
+        raise _fail(LOCAL_MIRROR_REFUSAL)
     if not (ids or everything or query is not None):
         raise _fail("choose what to mirror: ids, --query or --all")
     request = _guard(lambda: MirrorRequest(ids=ids or None, query=query, all=everything, top=top))
@@ -659,11 +704,15 @@ def mirror(
 
 @app.command()
 def status(as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
-    """How much of the release is mirrored, and where."""
+    """How much of the release is mirrored, and where (a local release: where it is served from)."""
     with _service() as nc:
         data = _guard(nc.mirror_status)
         data["data_dir"] = str(nc.settings.data_dir)
         data["release_url"] = nc.catalog.release_url
+        local = nc.is_local
+        if local:
+            data["release_id"] = nc.catalog.release_id
+            data["release_dir"] = str(getattr(nc.source, "root", ""))
     if as_json:
         _json(data)
         return
@@ -674,9 +723,14 @@ def status(as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
         out.print(Text(f"{key:>16}: {shown}"))  # paths and addresses are text, not markup
     if per_job is not None:
         # What a server with these settings lets the API and MCP do; `mirror` here is not limited.
-        jobs = (
-            f"at most {per_job:,} communities per job" if allowed else "none (NC_ALLOW_MIRROR=0, or offline)"
-        )
+        if local:
+            jobs = "none (a local release has nothing to download)"
+        else:
+            jobs = (
+                f"at most {per_job:,} communities per job"
+                if allowed
+                else "none (NC_ALLOW_MIRROR=0, or offline)"
+            )
         out.print(Text(f"{'API/MCP jobs':>16}: {jobs}"))
 
 
@@ -686,6 +740,11 @@ def status(as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
 def _export_settings(settings: Settings) -> None:
     """The server builds its service from the environment, so hand the command-line options on that way."""
     os.environ["NC_DATA_DIR"] = str(settings.data_dir)
+    if settings.local_release is not None:
+        os.environ["NC_LOCAL_RELEASE"] = str(settings.local_release)
+        os.environ.pop("NC_RELEASE_URL", None)
+    else:
+        os.environ.pop("NC_LOCAL_RELEASE", None)
     if settings.release_url:
         os.environ["NC_RELEASE_URL"] = settings.release_url
     if settings.offline:
@@ -714,6 +773,11 @@ def serve(
 
     settings = _settings()
     in_container = settings.in_container
+    local_name = None
+    if settings.local_release is not None:
+        from .local import LocalSource
+
+        local_name = _guard(lambda: LocalSource(settings).name)  # a wrong directory fails here, readably
     _export_settings(settings)
     if host not in ("127.0.0.1", "localhost", "::1"):
         if not settings.allowed_hosts:
@@ -731,11 +795,14 @@ def serve(
         elif not settings.api_keys:
             err.print(
                 "[yellow]warning:[/yellow] the server is reachable from other machines and has no API key "
-                "(set NC_API_KEYS). Re-serving the data publicly needs Goodfire's permission."
+                "(set NC_API_KEYS)."
+                + ("" if local_name else " Re-serving the data publicly needs Goodfire's permission.")
             )
     # The app mounts /mcp only when the MCP SDK imports (see api.create_app).
     endpoints = "API docs: /docs, " + ("MCP: /mcp, " if mcp_available() else "") + "guide: /llms.txt"
     err.print(f"Neuron Communities Interface on http://{escape(host)}:{port}  ({endpoints})")
+    if local_name:
+        err.print(f"serving the local release {escape(local_name)} (read-only; nothing is downloaded)")
     uvicorn.run(
         "nc_interface.api:create_app", factory=True, host=host, port=port, reload=reload, log_level=log_level
     )
@@ -751,6 +818,184 @@ def mcp() -> None:
             'the MCP SDK is missing (it belongs to the base install): pip install "mcp>=1.10"'
         ) from None
     run_stdio(_service())
+
+
+# --------------------------------------------------------------------------- local releases
+
+local_app = typer.Typer(
+    name="local",
+    help="Local releases: compile a world of the neuron_communities pipeline (`local build`), check one "
+    "(`local check`); serve it with `communities --local DIR serve`.",
+    no_args_is_help=True,
+    add_completion=False,
+    rich_markup_mode="rich",
+)
+app.add_typer(local_app, name="local")
+
+
+def _localworld() -> Any:
+    """The builder, imported only here: it needs numpy (the extra ``local``)."""
+    try:
+        from . import localworld
+    except ImportError as exc:  # numpy is missing
+        raise _fail(
+            f"`communities local build` needs numpy ({exc}): pip install 'neuron-communities-interface[local]'"
+        ) from None
+    return localworld
+
+
+@local_app.command("build")
+def local_build(
+    world: Annotated[
+        Path, typer.Option("--world", help="The world of the pipeline (e.g. $WORLD/heldout/world).")
+    ],
+    out_dir: Annotated[Path, typer.Option("--out", help="Directory to write the local release to.")],
+    spanlocal: Annotated[
+        Path | None,
+        typer.Option("--spanlocal", help="The span-local world (default: the world's path + _spanlocal)."),
+    ] = None,
+    name: Annotated[
+        str | None,
+        typer.Option(help="Name of the release (release id local-<name>; default: from the world's path)."),
+    ] = None,
+    tokenizer: Annotated[
+        Path | None,
+        typer.Option(
+            "--tokenizer",
+            help="tokenizer.json of the model (or a directory holding one) to show the prompts as text; "
+            "needs the package tokenizers. Without it the prompts show token ids.",
+        ),
+    ] = None,
+    dataset_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--dataset-root",
+            help="Where the tokens dataset the world records is (the directory the pipeline ran in).",
+        ),
+    ] = None,
+    geometry: Annotated[
+        str | None,
+        typer.Option(
+            "--geometry",
+            help="Model geometry <n_layers>x<d_mlp> (default: NEURON_COMMUNITIES_GEOMETRY, else 32x14336).",
+        ),
+    ] = None,
+    min_prompts: Annotated[
+        int, typer.Option("--min-prompts", help="Keep communities with at least this many prompts.")
+    ] = 10,
+    gammas: Annotated[
+        str,
+        typer.Option("--gammas", help="Keep communities found at these gammas (comma-separated, or all)."),
+    ] = "64,256,1024",
+    max_prompts: Annotated[
+        int, typer.Option("--max-prompts", help="Prompts stored per community (the most necessary first).")
+    ] = 100,
+    continuation: Annotated[
+        int, typer.Option("--continuation", help="Tokens of the original text shown after each prompt.")
+    ] = 5,
+    labels: Annotated[
+        Path | None,
+        typer.Option(
+            "--labels",
+            help='JSON file {"<id>": {"name", "class", "description", "taxonomy"?}} with labels to merge in.',
+        ),
+    ] = None,
+    force: Annotated[
+        bool, typer.Option("--force", help="Replace the local release already in --out.")
+    ] = False,
+) -> None:
+    """Compile a world of the neuron_communities pipeline into a local release (index.json, communities/,
+    local-release.json) that `communities --local DIR serve` serves without any download."""
+    lw = _localworld()
+    gamma_list = _guard(lambda: lw.parse_gammas(gammas))
+    progress = Progress(
+        TextColumn("{task.description}"), BarColumn(), MofNCompleteColumn(), TimeElapsedColumn(), console=err,
+        transient=True,
+    )  # fmt: skip
+    tasks: dict[str, Any] = {}
+
+    def on_progress(stage: str, done: int, total: int) -> None:
+        if stage not in tasks:
+            tasks[stage] = progress.add_task(stage, total=max(total, 1))
+        progress.update(tasks[stage], completed=done, total=max(total, 1))
+
+    with progress:
+        try:
+            result = _guard(
+                lambda: lw.build(
+                    world,
+                    out_dir,
+                    spanlocal=spanlocal,
+                    name=name,
+                    tokenizer=tokenizer,
+                    dataset_root=dataset_root,
+                    geometry=geometry,
+                    min_prompts=min_prompts,
+                    gammas=gamma_list,
+                    max_prompts=max_prompts,
+                    continuation=continuation,
+                    labels=labels,
+                    force=force,
+                    progress=on_progress,
+                )
+            )
+        except KeyboardInterrupt:
+            err.print("\ninterrupted - nothing was written to --out")
+            raise typer.Exit(130) from None
+        except OSError as exc:
+            raise _fail(f"could not write the release: {exc}") from None
+    gamma_text = ", ".join(fmt_gamma(g) for g in result.gammas) or "none recorded"
+    out.print(
+        Text(
+            f"built the local release {result.name} ({result.release_id}) in {result.out} "
+            f"({result.seconds:,.1f} s)"
+        )
+    )
+    out.print(
+        Text(
+            f"{result.communities:,} communities (of {result.candidates:,} in the dictionary) · gamma {gamma_text} · "
+            f"{result.prompts_explained:,} prompts explained · geometry {result.geometry[0]}x{result.geometry[1]}"
+        )
+    )
+    if result.decoded:
+        out.print(Text("prompts decoded with the tokenizer"))
+    else:
+        out.print(Text("prompts shown as token ids (not decoded: give --tokenizer to show them as text)"))
+    out.print(Text(f"labels: {result.labelled:,} of {result.communities:,} communities" if result.labelled else
+                   "no labels: the communities are 'unlabelled' (merge labels with --labels FILE)"))  # fmt: skip
+    for note in result.notes[:10]:
+        err.print(Text(f"note: {note}", style="yellow"))
+    err.print(Text(f"note: {result.caps}", style="dim"))
+    out.print(Text(f"serve it: communities --local {result.out} serve"))
+
+
+@local_app.command("check")
+def local_check(
+    directory: Annotated[Path, typer.Argument(help="The local release (a directory `local build` wrote).")],
+    as_json: Annotated[bool, typer.Option("--json", help="Print the report as JSON.")] = False,
+) -> None:
+    """Validate a local release against the models the server reads it with. Exit status 1 on problems."""
+    from .local import check_release
+
+    report = check_release(directory)
+    if as_json:
+        _json(report)
+    else:
+        if report.get("name"):
+            out.print(
+                Text(
+                    f"local release {report['name']} ({report.get('release_id')}): "
+                    f"{report.get('communities', 0):,} communities, {report.get('detail_files', 0):,} detail files read, "
+                    f"prompts {'decoded' if report.get('decoded') else 'as token ids'}"
+                )
+            )
+        for warning in report["warnings"]:
+            err.print(Text(f"warning: {warning}", style="yellow"))
+        for problem in report["problems"]:
+            err.print(Text(f"problem: {problem}", style="red"))
+        out.print(Text("ok" if report["ok"] else f"{len(report['problems'])} problems"))
+    if not report["ok"]:
+        raise typer.Exit(1)
 
 
 if __name__ == "__main__":  # pragma: no cover

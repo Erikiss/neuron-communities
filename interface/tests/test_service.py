@@ -623,6 +623,7 @@ def test_the_deep_index_drops_files_that_are_gone_or_cut_short(mirrored, setting
 
 def test_info_describes_release_mirror_and_neurons(mirrored):
     info = mirrored.info()
+    assert list(info)[0] == "source" and info["source"] == "goodfire" and "local" not in info
     assert (info["model"], info["release_id"], info["release_url"]) == (
         fr.MODEL,
         fr.RELEASE_ID,

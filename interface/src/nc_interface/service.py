@@ -10,7 +10,10 @@
         nc.neuron("L2:1857")                       # communities that contain a neuron (mirrored details)
 
 Everything here is synchronous and thread-safe.  Network access goes through
-:class:`~nc_interface.upstream.CommunitySource` (polite, cached, resumable).
+:class:`~nc_interface.upstream.CommunitySource` (polite, cached, resumable).  A process that serves
+a local release (``NC_LOCAL_RELEASE`` / ``--local``) reads it through
+:class:`~nc_interface.local.LocalSource` instead, which never makes a request; mirror jobs and plans
+are refused for it (:data:`~nc_interface.local.LOCAL_MIRROR_REFUSAL`).
 """
 
 from __future__ import annotations
@@ -30,11 +33,13 @@ from .catalog import Catalog, CatalogHolder, NotFound, community_ref
 from .config import PAGE_URL, RESEARCH_URL, Settings
 from .deep import DeepIndex, prompts_from_detail
 from .glossary import glossary
+from .local import LOCAL_MIRROR_REFUSAL, LocalSource
 from .mirror import MirrorJob, MirrorJobs, MirrorPlan, MirrorReport, make_plan, run_plan
 from .models import (
     TAU_LAYER,
     TAU_NEC,
     TAU_SUFF,
+    UNLABELLED,
     CommunityDetail,
     CommunitySummary,
     NeuronRef,
@@ -57,6 +62,7 @@ from .upstream import CommunitiesError, CommunitySource, FetchResult, UpstreamEr
 
 __all__ = [
     "Communities",
+    "open_source",
     "NotFound",
     "MirrorRequest",
     "NeuronReport",
@@ -256,12 +262,22 @@ class _TfIdf:
 # --------------------------------------------------------------------------- the facade
 
 
-class Communities:
-    """Read-only access to one release of Goodfire's neuron communities."""
+def open_source(settings: Settings) -> CommunitySource | LocalSource:
+    """The source a process serves: the local release of ``settings.local_release`` when one is set
+    (:class:`~nc_interface.local.LocalSource`), else Goodfire's release."""
+    if settings.local_release is not None:
+        return LocalSource(settings)
+    return CommunitySource(settings)
 
-    def __init__(self, settings: Settings | None = None, *, source: CommunitySource | None = None):
+
+class Communities:
+    """Read-only access to one release: Goodfire's neuron communities, or a local release."""
+
+    def __init__(
+        self, settings: Settings | None = None, *, source: CommunitySource | LocalSource | None = None
+    ):
         self.settings = settings or (source.settings if source is not None else Settings.from_env())
-        self.source = source or CommunitySource(self.settings)
+        self.source = source or open_source(self.settings)
         self._holder = CatalogHolder(self.source)
         self._deep: DeepIndex | None = None
         self._search: SearchIndex | None = None
@@ -305,6 +321,11 @@ class Communities:
     @property
     def catalog(self) -> Catalog:
         return self._holder.get()
+
+    @property
+    def is_local(self) -> bool:
+        """This process serves a local release (built from a pipeline world), not Goodfire's."""
+        return getattr(self.source, "kind", "goodfire") == "local"
 
     @property
     def deep(self) -> DeepIndex:
@@ -385,7 +406,9 @@ class Communities:
                 docs = {}
                 for c in self.catalog:
                     e = self.deep.entry(c.id)
-                    parts = [c.name, c.name, c.class_name]  # the name counts twice: it is the label
+                    # The name counts twice: it is the label.  A community without a label (a local
+                    # release) has no class name to compare either ("no label yet" is shared by all).
+                    parts = [c.name, c.name, "" if c.class_id == UNLABELLED else c.class_name]
                     if e is not None:
                         parts += [e.description, e.taxonomy]
                     docs[c.id] = " ".join(parts)
@@ -446,7 +469,9 @@ class Communities:
         cid = self.resolve(ref)
         raw = self.raw(cid, remote=remote)
         try:
-            detail = CommunityDetail.from_files(self.catalog.get(cid), raw, self.catalog.class_names)
+            detail = CommunityDetail.from_files(
+                self.catalog.get(cid), raw, self.catalog.class_names, explorer=self.catalog.explorer_links
+            )
         except _SHAPE_ERRORS as exc:  # e.g. "name": 12345 or layers ["L1"] in the file
             raise _shape_error(f"the detail file of community {cid}", exc) from exc
         if max_prompts is not None and max_prompts >= 0:
@@ -586,7 +611,8 @@ class Communities:
     def neuron(self, ref: str) -> NeuronReport:
         """Communities that contain an MLP neuron (``L2:1857``), from the mirrored detail files."""
         n = parse_neuron(ref)
-        if not (0 <= n.layer < 64 and 0 <= n.index < 1_000_000):
+        max_layer, max_index = self._neuron_bounds()
+        if not (0 <= n.layer < max_layer and 0 <= n.index < max_index):
             raise ValueError(f"neuron {ref!r} is out of range")
         members = self.deep.members(n.layer, n.index)
         cat = self.catalog
@@ -612,6 +638,14 @@ class Communities:
             total=len(cat),
             note=note,
         )
+
+    def _neuron_bounds(self) -> tuple[int, int]:
+        """Upper bounds (exclusive) of layer and index of a neuron reference: the model's geometry for a
+        local release, generous bounds for Goodfire's (whose files say what exists)."""
+        geometry = getattr(self.source, "geometry", None)
+        if self.is_local and geometry:
+            return geometry
+        return 64, 1_000_000
 
     def overlap(self, ref: str, *, top: int = 20) -> OverlapReport:
         """Communities sharing neurons with ``ref`` (both need mirrored details), most shared first."""
@@ -734,6 +768,10 @@ class Communities:
         return ids
 
     def plan_mirror(self, request: MirrorRequest) -> MirrorPlan:
+        """What a mirror of ``request`` would fetch; a local release has nothing to download
+        (PermissionError, :data:`~nc_interface.local.LOCAL_MIRROR_REFUSAL`)."""
+        if self.is_local:
+            raise PermissionError(LOCAL_MIRROR_REFUSAL)
         return make_plan(self.catalog, self.source, self.select(request))
 
     def mirror(
@@ -743,7 +781,10 @@ class Communities:
         on_progress: Callable[[MirrorReport, FetchResult], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> MirrorReport:
-        """Download what a request still lacks (in this thread; for the command line)."""
+        """Download what a request still lacks (in this thread; for the command line).  A local release
+        has nothing to download (PermissionError, :data:`~nc_interface.local.LOCAL_MIRROR_REFUSAL`)."""
+        if self.is_local:
+            raise PermissionError(LOCAL_MIRROR_REFUSAL)
         plan = request if isinstance(request, MirrorPlan) else self.plan_mirror(request)
         report = run_plan(plan, self.source, on_progress=on_progress, should_stop=should_stop)
         self.index_mirrored(plan.communities)
@@ -751,8 +792,9 @@ class Communities:
 
     @property
     def mirror_jobs_allowed(self) -> bool:
-        """Whether this server runs mirror jobs for the API and MCP (NC_ALLOW_MIRROR, not offline)."""
-        return self.settings.allow_mirror and not self.settings.offline
+        """Whether this server runs mirror jobs for the API and MCP (NC_ALLOW_MIRROR, not offline,
+        not a local release)."""
+        return self.settings.allow_mirror and not self.settings.offline and not self.is_local
 
     def mirror_job_plan(self, request: MirrorRequest) -> MirrorPlan:
         """The plan of a mirror job for the API or MCP, or the refusal this server gives such a job.
@@ -762,8 +804,11 @@ class Communities:
         offline, and :class:`MirrorTooLarge` (a ValueError that says "per job") when the job would
         cover more than ``max_mirror_communities`` communities, however they were chosen (ids, the
         hits of a search, ``all``); a request that says nothing to mirror is a plain ValueError.
-        The command line (:meth:`mirror`) is not limited.
+        The command line (:meth:`mirror`) is not limited.  A local release refuses every job and plan
+        (PermissionError, :data:`~nc_interface.local.LOCAL_MIRROR_REFUSAL`): it has nothing to download.
         """
+        if self.is_local:
+            raise PermissionError(LOCAL_MIRROR_REFUSAL)
         if not self.settings.allow_mirror:
             raise PermissionError("mirror jobs are switched off on this server (NC_ALLOW_MIRROR=0)")
         if self.settings.offline:
@@ -805,18 +850,28 @@ class Communities:
     # ------------------------------------------------------------------ meta
 
     def info(self) -> dict[str, Any]:
+        """What this process serves.  ``source`` is ``goodfire`` or ``local:<name>``; a local release
+        has no ``release_url`` and no ``explorer_url`` (null), the thresholds it was built with, and a
+        ``local`` object (name, built_at, decoded, caps)."""
         cat = self.catalog
-        out = cat.info()
+        local = self.is_local
+        thresholds = {"tau_nec": TAU_NEC, "tau_suff": TAU_SUFF, "tau_layer": TAU_LAYER}
+        if local:
+            thresholds = {**thresholds, **(getattr(self.source, "thresholds", None) or {})}
+        out: dict[str, Any] = {"source": getattr(self.source, "source_name", "goodfire")}
+        out.update(cat.info())
         out.update(
-            explorer_url=PAGE_URL,
+            explorer_url=None if local else PAGE_URL,
             research_url=RESEARCH_URL,
-            thresholds={"tau_nec": TAU_NEC, "tau_suff": TAU_SUFF, "tau_layer": TAU_LAYER},
+            thresholds=thresholds,
             mirror=self.mirror_status(),
             neurons=self.deep.neuron_stats(),
             offline=self.settings.offline,
             remote_fetch=self.settings.allow_remote_fetch and not self.settings.offline,
             network_requests=self.source.network_requests,
         )
+        if local:
+            out["local"] = self.source.local_info()  # type: ignore[union-attr]
         return out
 
     def glossary(self, lang: str = "en") -> dict[str, Any]:

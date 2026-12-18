@@ -2,7 +2,8 @@
 
 The index is small (about 1.8 MB, 380 kB on the wire) and holds everything a list
 needs: name, class, size, span, medians and one example per community.  It is
-fetched once per release and kept in the local store like every other file.
+fetched once per release and kept in the local store like every other file; a
+local release (:mod:`nc_interface.local`) reads it from its directory.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from collections.abc import Iterable, Iterator
 from typing import Any
 from urllib.parse import unquote
 
-from .models import CLASS_COLORS, ClassInfo, CommunitySummary
+from .models import CLASS_COLORS, UNLABELLED, ClassInfo, CommunitySummary, as_gamma
 from .upstream import CommunitiesError, CommunitySource, UpstreamError
 
 #: ``228121``, ``#228121``, ``c/228121``, ``#c/228121`` or an explorer link ``…/neuron-communities#c/228121``.
@@ -51,16 +52,20 @@ class Catalog:
         stats: dict[str, Any],
         classes: list[ClassInfo],
         communities: list[CommunitySummary],
-        release_url: str = "",
+        release_url: str | None = "",
         release_id: str = "",
         skipped: int = 0,
+        explorer_links: bool = True,
     ):
         self.model = model
         self.stats = stats
         self.classes = classes
         self.communities = communities
+        #: ``None`` for a local release: no filesystem path leaves the server.
         self.release_url = release_url
         self.release_id = release_id
+        #: Whether the communities have pages in Goodfire's explorer (``False`` for a local release).
+        self.explorer_links = explorer_links
         #: Entries of the index that could not be read (no id, or values of the wrong type) and were left out.
         self.skipped = skipped
         self._by_id = {c.id: c for c in communities}
@@ -69,11 +74,19 @@ class Catalog:
     # ------------------------------------------------------------------ construction
 
     @classmethod
-    def from_index(cls, raw: Any, *, release_url: str = "", release_id: str = "") -> Catalog:
+    def from_index(
+        cls,
+        raw: Any,
+        *,
+        release_url: str | None = "",
+        release_id: str = "",
+        explorer_links: bool = True,
+    ) -> Catalog:
         """The catalog of a decoded ``index.json``.
 
         The file comes from upstream and is not trusted: an entry with values of the wrong type
         is left out (and counted in :attr:`skipped`) instead of failing the whole release.
+        Without ``explorer_links`` (a local release) the summaries have no explorer ``url`` (``None``).
         """
         if not isinstance(raw, dict) or not isinstance(raw.get("communities"), list):
             raise UpstreamError("index.json has an unexpected shape (no 'communities' list)")
@@ -90,7 +103,7 @@ class Catalog:
                 skipped += 1
                 continue
             try:
-                summary = CommunitySummary.from_index(entry, class_names)
+                summary = CommunitySummary.from_index(entry, class_names, explorer=explorer_links)
             except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError):
                 skipped += 1  # e.g. layers ["L1"]: this entry cannot be shown, the others can
                 continue
@@ -119,14 +132,21 @@ class Catalog:
             release_url=release_url,
             release_id=release_id,
             skipped=skipped,
+            explorer_links=explorer_links,
         )
 
     @classmethod
     def load(cls, source: CommunitySource, *, remote: bool | None = True, refresh: bool = False) -> Catalog:
+        """The catalog of a source: Goodfire's release (:class:`CommunitySource`) or a local one."""
         raw = source.get_index("index", remote=remote, refresh=refresh)
         if raw is None:
-            raise UpstreamError(f"the release {source.release_url} has no index.json")
-        return cls.from_index(raw, release_url=source.release_url, release_id=source.release_id)
+            raise UpstreamError(f"the release {source.release_url or source.release_id} has no index.json")
+        return cls.from_index(
+            raw,
+            release_url=source.release_url,
+            release_id=source.release_id,
+            explorer_links=getattr(source, "explorer_links", True),
+        )
 
     # ------------------------------------------------------------------ access
 
@@ -184,18 +204,23 @@ class Catalog:
             "unterdrückung": "calibration",
             "abruf": "retrieval",
             "phrasen": "lexical",
+            # communities of a local release built without labels
+            "unlabeled": UNLABELLED,
+            "no-label": UNLABELLED,
+            "nolabel": UNLABELLED,
+            "ohne-label": UNLABELLED,
         }
         alias = aliases.get(v.replace(" ", "-"))
         return alias if alias and any(c.id == alias for c in self.classes) else None
 
-    def gammas(self) -> list[int]:
+    def gammas(self) -> list[int | float]:
+        """The Leiden resolutions of the release: whole ones as ``int`` (64), fractional ones as ``float`` (0.5)."""
         listed = self.stats.get("gammas")
-        found: set[int] = set()
+        found: set[int | float] = set()
         for g in listed if isinstance(listed, list) else []:
-            try:
-                found.add(int(g))
-            except (TypeError, ValueError, OverflowError):
-                continue  # upstream data: a value that is no number is left out
+            number = as_gamma(g)
+            if number is not None:  # upstream data: a value that is no number is left out
+                found.add(number)
         return sorted(found or {c.gamma for c in self.communities if c.gamma is not None})
 
     def layer_range(self) -> tuple[int, int]:

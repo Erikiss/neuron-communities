@@ -17,7 +17,8 @@ Query syntax (the search box of the web page, ``GET /api/v1/search?q=…``, the
 ``L2:1857``, ``L2/N1857``   communities that contain this neuron (needs mirrored details)
 ``class:grammar,topic``     filter by class (id or name: ``class:suppression``)
 ``-class:topic``            leave classes out (also ``NOT class:topic``; only ``class`` can be negated)
-``gamma:64,256``            Leiden resolution(s)
+``class:unlabelled``        communities without a label (a local release built without labels)
+``gamma:64,256``            Leiden resolution(s); a local release may have fractional ones (``gamma:0.5``)
 ``neurons:<=16``            size of the main span (alias ``size:``); ``4..16``, ``>8``
 ``layers:>=3``              number of layers in the main span
 ``layer:10..14``            main span overlaps these layers (``span:`` = lies inside them)
@@ -26,7 +27,7 @@ Query syntax (the search box of the web page, ``GET /api/v1/search?q=…``, the
 ``curated:yes``             only the hand-curated topic communities
 ``has:detail``              detail file is mirrored (``lacks:detail`` = not yet)
 ``in:prompts``              also search the prompt texts of mirrored communities (``in:labels``: labels only)
-``sort:prompts``            relevance, prompts, neurons, layers, layer, nec, suff, name, id, random
+``sort:prompts``            relevance, prompts, neurons, layers, layer, nec, suff, gamma, name, id, random
 ``seed:7``                  the order of ``sort:random``; without it a seed is drawn and named in the notes
 ``match:substring``         how bare terms match: words (default), substring or regex
 ==========================  ===========================================================
@@ -58,14 +59,16 @@ from typing import Annotated, Any, Literal
 import regex
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .models import CommunitySummary, NeuronRef, parse_neuron
+from .models import CommunitySummary, NeuronRef, as_gamma, fmt_gamma, parse_neuron
 
 try:  # the parser of the standard re module (private since Python 3.11), used to vet regex patterns
     from re import _parser as _re_parser
 except ImportError:  # pragma: no cover - Python 3.10
     import sre_parse as _re_parser  # type: ignore[no-redef]
 
-SortKey = Literal["relevance", "prompts", "neurons", "layers", "layer", "nec", "suff", "name", "id", "random"]
+SortKey = Literal[
+    "relevance", "prompts", "neurons", "layers", "layer", "nec", "suff", "gamma", "name", "id", "random"
+]
 SORT_KEYS: tuple[str, ...] = (
     "relevance",
     "prompts",
@@ -74,6 +77,7 @@ SORT_KEYS: tuple[str, ...] = (
     "layer",
     "nec",
     "suff",
+    "gamma",
     "name",
     "id",
     "random",
@@ -90,6 +94,7 @@ _DESC_DEFAULT = {
     "layer": False,
     "nec": True,
     "suff": False,
+    "gamma": False,
     "name": False,
     "id": False,
     "random": False,
@@ -151,7 +156,11 @@ class SearchQuery(BaseModel):
         max_length=MAX_LIST_ITEMS,
         description="classes to leave out (id or name), like -class: in the query",
     )
-    gammas: list[int] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    gammas: list[int | float] | None = Field(
+        default=None,
+        max_length=MAX_LIST_ITEMS,
+        description="Leiden resolutions (64, 256, 1024; a local release may have fractional ones such as 0.5)",
+    )
     min_neurons: int | None = None
     max_neurons: int | None = None
     min_layers: int | None = None
@@ -187,6 +196,20 @@ class SearchQuery(BaseModel):
     #: Order of ``sort=random``; without one the search draws a seed and names it in its notes.
     seed: int | None = None
     facets: bool = True
+
+    @field_validator("gammas")
+    @classmethod
+    def _gammas(cls, v: list[int | float] | None) -> list[int | float] | None:
+        """Whole gammas as ``int`` (64.0 -> 64), fractions as ``float``; only positive finite numbers."""
+        if v is None:
+            return None
+        out: list[int | float] = []
+        for g in v:
+            number = as_gamma(g)
+            if number is None or number <= 0:
+                raise ValueError(f"gamma: {g!r} is not a positive number")
+            out.append(number)
+        return out
 
     @field_validator("sort")
     @classmethod
@@ -481,16 +504,17 @@ def _yes(value: str, name: str) -> bool:
     raise ValueError(f"{name}: use yes or no, not {value!r}")
 
 
-def _int_list(value: str, name: str) -> list[int]:
-    out = []
+def _gamma_list(value: str, name: str) -> list[int | float]:
+    """``64,256`` or ``0.5``: whole gammas as ``int``, fractional ones (a local release) as ``float``."""
+    out: list[int | float] = []
     for part in value.split(","):
         part = part.strip()
         if not part:
             continue
-        try:
-            out.append(int(part))
-        except ValueError:
-            raise ValueError(f"{name}: {part!r} is not a number") from None
+        number = as_gamma(part)
+        if number is None or number <= 0:
+            raise ValueError(f"{name}: {part!r} is not a number")
+        out.append(number)
     if not out:
         raise ValueError(f"{name}: no value given")
     return out
@@ -581,7 +605,7 @@ def apply_filter(
     elif key in _NEGATABLE:
         _extend(q, "exclude_classes" if negate else "classes", _resolve_classes(val.split(","), class_id))
     elif key == "gamma":
-        _extend(q, "gammas", _int_list(val, "gamma"))
+        _extend(q, "gammas", _gamma_list(val, "gamma"))
     elif key in ("neurons", "size"):
         q.min_neurons, q.max_neurons = _bounds(val, key)
     elif key == "layers":
@@ -1223,7 +1247,10 @@ def sort_hits(
             "layer": c.layer_min if c.layer_min is not None else 99,
             "nec": c.nec_med if c.nec_med is not None else -1.0,
             "suff": c.suff_med if c.suff_med is not None else 1e9,
-            "name": fold(c.name),
+            # no gamma: last in the natural (ascending) order
+            "gamma": c.gamma if c.gamma is not None else math.inf,
+            # unlabelled communities (no name, a local release) after the named ones, by id
+            "name": (0, fold(c.name), ()) if c.name else (1, "", _id_key(c.id)),
             "id": _id_key(c.id),
         }[key]
 
@@ -1233,13 +1260,14 @@ def sort_hits(
 
 
 def facets(items: Iterable[CommunitySummary]) -> dict[str, dict[str, int]]:
+    """Counts by class and by gamma (keys written like ``64`` or ``0.5``, in numeric order)."""
     classes: Counter[str] = Counter()
     gammas: Counter[str] = Counter()
     for c in items:
         classes[c.class_id] += 1
         for g in c.gammas or ([c.gamma] if c.gamma is not None else []):
-            gammas[str(g)] += 1
+            gammas[fmt_gamma(g)] += 1
     return {
         "classes": dict(classes.most_common()),
-        "gammas": dict(sorted(gammas.items(), key=lambda kv: int(kv[0]))),
+        "gammas": dict(sorted(gammas.items(), key=lambda kv: float(kv[0]))),
     }

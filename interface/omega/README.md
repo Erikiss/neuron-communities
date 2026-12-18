@@ -15,6 +15,11 @@ Kurz:
 Alle Schritte, auch für Omega in Docker mit Schlüssel im Gateway, stehen im
 [README des Plugins](plugins/neuron_communities/README.md).
 
+Statt Goodfires Veröffentlichung kann der Agent auch eine **lokale Welt** lesen, das Ergebnis eines eigenen Laufs der
+Pipeline. Ein Prozess der Schnittstelle stellt genau ein Release bereit; die lokale Welt bekommt also einen zweiten
+(`communities --local <ordner> serve --port 8001`), und `ncApiUrl` zeigt auf ihn. Siehe
+[Lokale Welt](plugins/neuron_communities/README.md#lokale-welt).
+
 **Agenten in einem OmegaHive** nutzen nicht dieses Plugin, sondern die Hive-App und das Omega-Modul aus
 [`../hive/`](../hive/README.md): dort regelt der Hive, welcher Schwarm lesen darf.
 

@@ -1,6 +1,8 @@
-; Omega plugin "neuron_communities": read-only answers about Goodfire's neuron communities of
-; Llama-3.1-8B (1,941 labelled communities), taken from the neuron-communities interface
-; (REST API /api/v1, folder interface/ of github.com/Erikiss/neuron-communities).
+; Omega plugin "neuron_communities": read-only answers about neuron communities, taken from the
+; neuron-communities interface (REST API /api/v1, folder interface/ of
+; github.com/Erikiss/neuron-communities). The interface serves one release: Goodfire's 1,941
+; labelled communities of Llama-3.1-8B, or a local world built from one's own pipeline run
+; (nc-stats says which; ncApiUrl names the interface process).
 ; Setup and settings: README.md in this folder.
 ;
 ; Settings (config.yaml, environment variable OMEGA_<name> or command line name=value):
@@ -23,7 +25,7 @@
         (configure ncPrompt "an")
         (add-skill
             nc-search
-            "Sucht in Goodfires 1941 Neuronen-Communities von Llama-3.1-8B (nur lesen). anfrage: englische Wörter und Filter, z. B. 'plural class:grammar layer:0..6 neurons:<=16', eine Community-ID wie 228121 oder ein Neuron wie L2:1857; 'seite:2' zeigt die nächsten Treffer."
+            "Sucht in den Neuronen-Communities der Schnittstelle (Goodfires 1941 Communities von Llama-3.1-8B oder eine lokale Welt; nur lesen). anfrage: englische Wörter und Filter, z. B. 'plural class:grammar layer:0..6 neurons:<=16', eine Community-ID wie 228121 oder ein Neuron wie L2:1857; 'seite:2' zeigt die nächsten Treffer."
             (anfrage))
         (add-skill
             nc-community
@@ -35,7 +37,7 @@
             (id_oder_text))
         (add-skill
             nc-neuron
-            "Alle Communities, die ein MLP-Neuron von Llama-3.1-8B enthalten. neuron: z. B. L2:1857 oder L2/N1857."
+            "Alle Communities, die ein MLP-Neuron enthalten. neuron: z. B. L2:1857 oder L2/N1857."
             (neuron))
         (add-skill
             nc-overlap
@@ -43,7 +45,7 @@
             (id))
         (add-skill
             nc-stats
-            "Überblick über die Veröffentlichung: Modell, Communities je Klasse, Gammas, Schichten, Größen und wie viel gespiegelt ist."
+            "Überblick: welche Veröffentlichung oder lokale Welt die Schnittstelle bereitstellt, Modell, Communities je Klasse, Gammas, Schichten, Größen und wie viel gespiegelt ist."
             ())
         (if (py-call (nc_omega.prompt_an (ncPrompt)))
             (add-prompt-extension neuron-communities (py-call (nc_omega.prompt_text)))
