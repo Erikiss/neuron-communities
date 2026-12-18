@@ -34,6 +34,13 @@
   </header>
 
   <main id="main" tabindex="-1">
+    <!-- Shown only when the scripts did not run (app.js removes it first thing; styles.css keeps it out of
+         sight while they load).  A frame sandboxed without allow-same-origin gets this page but none of its
+         files: no style and no script, so this note needs neither. -->
+    <div class="boot-fallback" id="boot-fallback">
+      <p lang="de">Die Seite konnte ihre Skripte nicht laden. Wird sie in einem Rahmen gezeigt (etwa in einem Notebook oder auf einer anderen Webseite), sie in einem eigenen Tab öffnen: <a href="./" target="_blank" rel="noopener">Suchseite in neuem Tab öffnen</a>. Öffnet sich nichts oder zeigt der neue Tab einen Fehler oder wieder diesen Hinweis: die Adresse des Links kopieren (Rechtsklick, „Link-Adresse kopieren“) und in die Adresszeile eines neuen Tabs einfügen.</p>
+      <p lang="en">The page could not load its scripts. If it is shown in a frame (in a notebook or on another web page, for example), open it in a tab of its own: <a href="./" target="_blank" rel="noopener">open the search page in a new tab</a>. If nothing opens, or the new tab shows an error or this note again, copy the link's address (right-click, "Copy link address") and paste it into the address bar of a new tab.</p>
+    </div>
     <noscript>
       <p class="boot-note">Diese Seite braucht JavaScript. Die API funktioniert auch ohne: <a href="docs">docs</a> · <a href="openapi.json">openapi.json</a> · <a href="llms.txt">llms.txt</a><br>
       This page needs JavaScript. The API works without it: <a href="docs">docs</a> · <a href="openapi.json">openapi.json</a> · <a href="llms.txt">llms.txt</a></p>

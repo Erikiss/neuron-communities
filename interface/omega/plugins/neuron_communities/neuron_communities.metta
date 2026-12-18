@@ -25,7 +25,7 @@
         (configure ncPrompt "an")
         (add-skill
             nc-search
-            "Sucht in den Neuronen-Communities der Schnittstelle (Goodfires 1941 Communities von Llama-3.1-8B oder eine lokale Welt; nur lesen). anfrage: englische Wörter und Filter, z. B. 'plural class:grammar layer:0..6 neurons:<=16', eine Community-ID wie 228121 oder ein Neuron wie L2:1857; 'seite:2' zeigt die nächsten Treffer, 'ab:13' die ab dem 14. (so nennt eine gekürzte Antwort ihre Fortsetzung)."
+            "Sucht in den Neuronen-Communities der Schnittstelle (Goodfires 1941 Communities von Llama-3.1-8B oder eine lokale Welt; nur lesen). anfrage: englische Wörter und Filter, z. B. 'plural class:grammar layer:0..6 neurons:<=16', eine Community-ID wie 228121 oder ein Neuron wie L2:1857; 'seite:2' zeigt die nächsten Treffer, 'ab:13' die ab dem 14. (so nennt eine gekürzte Antwort ihre Fortsetzung); bei sort:random nennt die Fortsetzung den Seed (seed:N), mit dem die Reihenfolge beim Weiterblättern bleibt. Schichten und Neuronenzahl einer Zeile gelten für die Hauptspanne, 'gesamt' für die ganze Community."
             (anfrage))
         (add-skill
             nc-community
@@ -37,7 +37,7 @@
             (id_oder_text))
         (add-skill
             nc-neuron
-            "Alle Communities, die ein MLP-Neuron enthalten. neuron: z. B. L2:1857 oder L2/N1857."
+            "Alle Communities, die ein MLP-Neuron enthalten, auch außerhalb ihrer Hauptspanne ('gesamt' nennt Schichten und Neuronen der ganzen Community). neuron: z. B. L2:1857 oder L2/N1857."
             (neuron))
         (add-skill
             nc-overlap

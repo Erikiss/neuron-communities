@@ -31,28 +31,32 @@ dependencies = [
 # MCP is part of the base install; the extra stays so that older install lines keep working.
 mcp = ["mcp>=1.10"]
 # `communities local build`: compile a world of the neuron_communities pipeline into a local release
-# (tokenizers only for --tokenizer).  Serving a built local release needs neither.
+# (tokenizers only for --tokenizer; 1.0 has another API, without Tokenizer.decode).  Serving a built local
+# release needs neither.
 local = [
   "numpy>=1.24",
-  "tokenizers>=0.15",
+  "tokenizers>=0.15,<1",
 ]
 # Everything the tests use: numpy and tokenizers for `local build` (with --tokenizer), nbformat for the
-# check of the Colab notebook.  Without them those tests are skipped.
+# check of the Colab notebook, cmarkgfm (GitHub's Markdown renderer) for the check that a GFM view makes no
+# link of an address in the data.  Without them those tests are skipped.
 dev = [
   "pytest>=8",
   "respx>=0.21",
   "ruff>=0.6",
   "numpy>=1.24",
-  "tokenizers>=0.15",
+  "tokenizers>=0.15,<1",
   "nbformat>=5.7",
+  "cmarkgfm>=2022.10",
 ]
 all = [
   "pytest>=8",
   "respx>=0.21",
   "ruff>=0.6",
   "numpy>=1.24",
-  "tokenizers>=0.15",
+  "tokenizers>=0.15,<1",
   "nbformat>=5.7",
+  "cmarkgfm>=2022.10",
 ]
 
 [project.scripts]

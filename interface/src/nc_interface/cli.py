@@ -14,14 +14,18 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
+import stat
 import sys
 from pathlib import Path
 from typing import Annotated, Any
 
 import typer
 from pydantic import ValidationError
+from rich.cells import cell_len
 from rich.console import Console, Group, RenderableType
 from rich.markup import escape as _markup_escape
+from rich.measure import Measurement
 from rich.progress import (
     BarColumn,
     MofNCompleteColumn,
@@ -172,6 +176,15 @@ def _write(text: str, output: Path | None, *, json_text: bool = False) -> None:
         err.print(f"wrote {_esc(str(output))} ({len(text.encode('utf-8')):,} bytes)")
 
 
+def _regular_file(stream: Any) -> bool:
+    """Whether ``stream`` writes into a regular file (``> FILE``): only there does every byte stay as it is,
+    since a terminal or a pipe (``| head``, ``| less``, which end in a terminal) would act on control codes."""
+    try:
+        return stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
+    except (AttributeError, OSError, ValueError):  # no descriptor: a test runner's buffer, a notebook
+        return False
+
+
 def _json(obj: Any) -> None:
     data = obj.model_dump(mode="json") if hasattr(obj, "model_dump") else obj
     sys.stdout.write(_json_safe(json.dumps(data, ensure_ascii=False, indent=2)) + "\n")
@@ -189,6 +202,9 @@ def _kl(value: float | None) -> str:
 
 #: Below this terminal width a hit list is printed as two lines per community instead of a table.
 WIDE = 118
+#: A table needs room for this much of the name column (or for the longest name, if shorter): with less, the
+#: names would come out a few letters per line, so the hits are listed as lines instead.
+NAME_MIN = 20
 
 
 def _whole(rows: list[CommunitySummary]) -> dict[str, list[str]]:
@@ -216,6 +232,10 @@ def _table(
 ) -> RenderableType:
     """Hits as a table on a wide terminal, else as two readable lines each (the name never gets cut).
 
+    A table is drawn only where every column fits whole beside :data:`NAME_MIN` characters of the name: the
+    columns other than the name are never cut (an id is what a reader copies), and the more columns a view
+    adds, the wider the terminal it needs.
+
     ``whole``: the columns neurons and span are named as the main span's, followed by all of the community
     (:func:`_whole`), for views that count every neuron of a community.
     """
@@ -223,33 +243,29 @@ def _table(
         extra = {**_whole(rows), **(extra or {})}
     if out.width < WIDE:
         return _listing(rows, title=title, extra=extra, whole=whole)
+    columns: list[tuple[str, list[str], dict[str, Any]]] = [
+        ("id", [c.id + (" ★" if c.curated else "") for c in rows], {"style": "cyan"}),
+        ("class", [c.class_id for c in rows], {}),
+        ("γ", [fmt_gamma(c.gamma) for c in rows], {"justify": "right"}),
+        ("span neurons" if whole else "neurons", [str(c.n_neurons) for c in rows], {"justify": "right"}),
+        ("main span" if whole else "span", [c.span_label for c in rows], {}),
+        ("prompts", [f"{c.n_prompts:,}" for c in rows], {"justify": "right"}),
+        ("nec", [_kl(c.nec_med) for c in rows], {"justify": "right"}),
+        ("suff", [_kl(c.suff_med) for c in rows], {"justify": "right"}),
+        *((name, vals, {"justify": "right"}) for name, vals in (extra or {}).items()),
+    ]
+    names = [display_name(c) for c in rows]
     # Text objects throughout: a title (the user's query) or a cell (the release's data) is never read as markup.
     table = Table(title=_text(title) if title else None, show_lines=False, header_style="bold")
-    table.add_column("id", style="cyan", no_wrap=True)
-    table.add_column("class", no_wrap=True)
-    table.add_column("γ", justify="right", no_wrap=True)
-    table.add_column("span neurons" if whole else "neurons", justify="right", no_wrap=True)
-    table.add_column("main span" if whole else "span", no_wrap=True)
-    table.add_column("prompts", justify="right", no_wrap=True)
-    table.add_column("nec", justify="right", no_wrap=True)
-    table.add_column("suff", justify="right", no_wrap=True)
-    for name in extra or {}:
-        table.add_column(name, justify="right", no_wrap=True)
-    table.add_column("name", ratio=1, overflow="fold")
-    for i, c in enumerate(rows):
-        cells = [
-            c.id + (" ★" if c.curated else ""),
-            c.class_id,
-            fmt_gamma(c.gamma),
-            str(c.n_neurons),
-            c.span_label,
-            f"{c.n_prompts:,}",
-            _kl(c.nec_med),
-            _kl(c.suff_med),
-        ]
-        cells += [vals[i] for vals in (extra or {}).values()]
-        cells.append(display_name(c))
-        table.add_row(*(_text(cell) for cell in cells))
+    for header, cells, style in columns:
+        widest = max((cell_len(terminal_safe(v)) for v in [header, *cells]), default=1)
+        table.add_column(header, no_wrap=True, min_width=widest, **style)
+    longest = max((cell_len(terminal_safe(n)) for n in names), default=1)
+    table.add_column("name", ratio=1, overflow="fold", min_width=min(NAME_MIN, max(longest, 4)))
+    for i, name in enumerate(names):
+        table.add_row(*(_text(cells[i]) for _, cells, _ in columns), _text(name))
+    if Measurement.get(out, out.options.update_width(10_000), table).minimum > out.width:
+        return _listing(rows, title=title, extra=extra, whole=whole)
     return table
 
 
@@ -295,6 +311,8 @@ def _pack(parts: list[str], width: int, sep: str = " · ") -> list[str]:
 
 #: The errors a command reports as one red line (pydantic's ValidationError is a ValueError).
 _EXPECTED = (NotFound, CommunitiesError, ValueError, PermissionError)
+#: Trouble with the data directory (its files, the manifest database): one red line as well, with its cause.
+_STORAGE = (OSError, sqlite3.OperationalError)
 
 
 def _guard(fn: Any) -> Any:
@@ -303,6 +321,8 @@ def _guard(fn: Any) -> Any:
         return fn()
     except _EXPECTED as exc:
         raise _fail(_message(exc)) from None
+    except _STORAGE as exc:
+        raise _fail(f"cannot read or write the data directory: {_message(exc)}") from None
 
 
 def _by_reason(reasons: dict[str, str]) -> list[tuple[list[str], str]]:
@@ -623,6 +643,8 @@ def export(
     """Every hit of a search as CSV, NDJSON or Markdown (no downloads: details only from the mirror).
 
     CSV cells that a spreadsheet would compute (starting with = + - @ or a tab) start with an apostrophe.
+    -o FILE and stdout sent into a file (> FILE) get the text as it is; a terminal or a pipe gets its
+    control characters made visible (NDJSON: the same JSON with \\u escapes).
     """
     from . import render
 
@@ -630,14 +652,14 @@ def export(
         raise _fail("format must be one of csv, ndjson, md")
     with _service() as nc:
         q = _guard(lambda: SearchQuery(q=query, facets=False))
-        _guard(lambda: nc.search(q.model_copy(update={"limit": 0})))
+        found = _guard(lambda: nc.matching(q))  # matched once: a bad or too slow query writes nothing
         if output:  # as `show -o` does
             output.parent.mkdir(parents=True, exist_ok=True)
         stream = open(output, "w", encoding="utf-8") if output else sys.stdout  # noqa: SIM115
-        write = stream.write  # a file gets every byte as it is
+        write = stream.write  # a file gets every byte as it is (-o FILE, or stdout sent to a file)
         if not output and fmt == "ndjson":
             write = lambda text: sys.stdout.write(_json_safe(text))  # noqa: E731 - the same JSON
-        elif not output and sys.stdout.isatty():  # a terminal: control characters made visible
+        elif not output and not _regular_file(sys.stdout):  # a terminal, or a pipe (| head) that ends in one
             write = lambda text: sys.stdout.write(terminal_safe(text))  # noqa: E731
         n = 0
         summary_only: dict[str, str] = {}  # with --details: community -> why its detail is not in the export
@@ -646,8 +668,7 @@ def export(
                 write(render.csv_header())
             elif fmt == "md":
                 write(f"# Neuron communities export\n\nQuery: {render.code(query or '(all)')}\n\n")
-            for hit in nc.iter_search(q):
-                c = hit.community
+            for c in found:
                 n += 1
                 if fmt == "csv":
                     write(render.csv_line(c))
@@ -672,7 +693,7 @@ def export(
                     )
                 else:
                     write(f"- {render.summary_line(c)}\n")
-        except _EXPECTED as exc:  # e.g. a later page of a regex search that runs out of time
+        except _EXPECTED as exc:  # one red line, as everywhere (the query itself was matched before)
             raise _fail(_message(exc)) from None
         finally:
             if output:

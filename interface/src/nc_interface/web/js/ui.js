@@ -1,5 +1,5 @@
 // Shared widgets: toasts, dialogs, the help popover, the one tooltip, clipboard, links that
-// need the API key, notices and segmented controls.
+// need the API key, new tabs and printing in a frame, notices and segmented controls.
 
 import { api, getApiKey } from './api.js';
 import { h, icon, replace, showControls } from './dom.js';
@@ -7,14 +7,11 @@ import { t } from './i18n.js';
 
 // --------------------------------------------------------------------------- toasts
 
-export function toast(message, { kind = 'info', timeout = 3500 } = {}) {
+/** Show a message in the host of the toasts (in the top layer: above an open modal dialog too). */
+function showToast(el) {
   const host = document.getElementById('toasts');
-  if (!host) return;
-  const el = h('div', { class: `toast toast-${kind}`, role: kind === 'error' ? 'alert' : 'status' },
-    icon(kind === 'ok' ? 'check' : kind === 'error' || kind === 'warn' ? 'warn' : 'info', 16),
-    h('span', null, message));
+  if (!host) return false;
   host.appendChild(el);
-  // In the top layer, messages stay visible above an open modal dialog.
   if (typeof host.showPopover === 'function') {
     try {
       host.setAttribute('popover', 'manual');
@@ -24,16 +21,27 @@ export function toast(message, { kind = 'info', timeout = 3500 } = {}) {
       /* fixed positioning still works */
     }
   }
-  const remove = () => {
-    el.remove();
-    if (!host.firstChild && typeof host.hidePopover === 'function') {
-      try {
-        if (host.matches(':popover-open')) host.hidePopover();
-      } catch {
-        /* ignore */
-      }
+  return true;
+}
+
+function removeToast(el) {
+  const host = el.parentElement;
+  el.remove();
+  if (host && !host.firstChild && typeof host.hidePopover === 'function') {
+    try {
+      if (host.matches(':popover-open')) host.hidePopover();
+    } catch {
+      /* ignore */
     }
-  };
+  }
+}
+
+export function toast(message, { kind = 'info', timeout = 3500 } = {}) {
+  const el = h('div', { class: `toast toast-${kind}`, role: kind === 'error' ? 'alert' : 'status' },
+    icon(kind === 'ok' ? 'check' : kind === 'error' || kind === 'warn' ? 'warn' : 'info', 16),
+    h('span', null, message));
+  if (!showToast(el)) return;
+  const remove = () => removeToast(el);
   if (timeout) setTimeout(remove, timeout);
   el.addEventListener('click', remove);
 }
@@ -339,19 +347,121 @@ export function keyedLink(a, { as = 'blob' } = {}) {
   a.addEventListener('click', async (ev) => {
     if (!getApiKey() || ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
     ev.preventDefault();
-    const win = window.open('', '_blank');
+    // In a tab of its own, the window opens at once, while the click still counts (no popup blocker
+    // stops it), and shows the document when it is there.  In a frame, the document opens once it is
+    // there: a page that frames this one with Cross-Origin-Opener-Policy: same-origin does not hand
+    // the window to it (window.open returns null), which would leave an empty tab behind.
+    const framed = inFrame();
+    const win = framed ? null : window.open('', '_blank');
     try {
       const blob = await api(a.getAttribute('href'), { as });
       const url = URL.createObjectURL(blob);
-      if (win) win.location.href = url;
-      else window.location.href = url;
       setTimeout(() => URL.revokeObjectURL(url), 60000);
+      if (framed) openTab(url, location.href); // offers the page itself: the document needs the key
+      else if (win) win.location.href = url;
+      else window.location.href = url;
     } catch (err) {
       win?.close();
       toast(`${t('error.generic')}: ${err.detail || err.message || err}`, { kind: 'error', timeout: 6000 });
     }
   });
   return a;
+}
+
+// --------------------------------------------------------------------------- frames: new tabs, printing
+
+/** Whether the page is shown in a frame (a notebook's output, another web page). */
+export function inFrame() {
+  try {
+    return window.top !== window;
+  } catch {
+    return true; // a browser that does not say counts as a frame
+  }
+}
+
+let closeFrameNote = null;
+
+/**
+ * Say that no tab opened or that the frame does not let the page print (`what`: 'tab' | 'print'),
+ * and offer `address` to copy and open in a tab of its own.  The message stays until it is closed
+ * (its button, Escape); the focus goes to the address and, when the message closes, back.
+ */
+export function frameRefused(what, address = location.href) {
+  closeFrameNote?.();
+  const opener = document.activeElement;
+  const field = h('input', { type: 'text', class: 'input toast-address', readonly: true, value: address, spellcheck: 'false', 'aria-label': t('frame.address') });
+  field.addEventListener('focus', () => field.select());
+  const closeBtn = h('button', { type: 'button', class: 'iconbtn toast-close', 'aria-label': t('close'), title: t('close') }, icon('close', 16));
+  const el = h('div', { class: 'toast toast-warn toast-sticky', role: 'alert' },
+    icon('warn', 16),
+    h('div', { class: 'toast-body' },
+      h('p', null, `${t(what === 'print' ? 'frame.noPrint' : 'frame.noTab')} ${t('frame.openOwn')}`),
+      h('div', { class: 'toast-row' }, field, copyButton(t('frame.copy'), () => address))),
+    closeBtn);
+  const close = () => {
+    if (closeFrameNote !== close) return;
+    closeFrameNote = null;
+    const hadFocus = el.contains(document.activeElement);
+    removeToast(el);
+    if (hadFocus && opener && document.contains(opener)) opener.focus?.({ preventScroll: true });
+  };
+  el.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape') return;
+    ev.stopPropagation();
+    close();
+  });
+  closeBtn.addEventListener('click', close);
+  if (!showToast(el)) return;
+  closeFrameNote = close;
+  field.focus({ preventScroll: true });
+}
+
+/**
+ * Open `url` in a new tab.  A frame sandboxed without allow-popups opens none: window.open returns
+ * null, and frameRefused offers `address` to copy instead.  (A page of another site that frames
+ * this one with Cross-Origin-Opener-Policy: same-origin gets null back although the tab opens,
+ * hence the message's "if no new tab opened".)  -> the new window or null
+ */
+export function openTab(url, address = url) {
+  let win = null;
+  try {
+    win = window.open(url, '_blank');
+  } catch {
+    win = null;
+  }
+  if (!win) {
+    frameRefused('tab', address);
+    return null;
+  }
+  try {
+    win.opener = null; // the page in the new tab cannot reach back to this one
+  } catch {
+    /* already elsewhere */
+  }
+  return win;
+}
+
+/**
+ * Print the page.  A frame sandboxed without allow-modals ignores window.print() without a word,
+ * and no beforeprint follows: the page then says so and offers its address for a tab of its own.
+ */
+export function printPage() {
+  let started = false;
+  const mark = () => {
+    started = true;
+  };
+  window.addEventListener('beforeprint', mark);
+  try {
+    window.print();
+  } catch {
+    /* refused */
+  }
+  // print() returns once the dialog is closed, or at once with beforeprint already fired; a
+  // browser that prepares the page a moment later has a second for it
+  setTimeout(() => {
+    window.removeEventListener('beforeprint', mark);
+    if (!started && inFrame()) frameRefused('print', location.href);
+  }, 1000);
 }
 
 // --------------------------------------------------------------------------- notices

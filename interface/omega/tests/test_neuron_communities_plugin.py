@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import re
 import sys
 import types
 import urllib.error
@@ -153,7 +154,10 @@ def test_search_names_the_next_page(plugin, seen, monkeypatch):
 
 def test_community_shows_everything_an_agent_needs(plugin, seen):
     lines = plugin.community("228121").splitlines()
-    assert lines[0].startswith("NC-COMMUNITY 228121 | plural nouns | grammar | gamma 64 | L0-L6 |")
+    # the main span, and the whole community's layers where they reach further (as the neurons)
+    assert lines[0].startswith(
+        "NC-COMMUNITY 228121 | plural nouns | grammar | gamma 64 | L0-L6 (gesamt L0-L9) | 12 Neuronen (gesamt 14) |"
+    )
     assert lines[1] == (
         "Ganze Community: 14 Neuronen in 8 Schichten (L0-L9), 1600 Prompts; die Zahlen oben gelten für die Hauptspanne."
     )
@@ -301,8 +305,8 @@ def test_stats(plugin, seen):
 #: The two communities of the local world of the hive tests as one line each: the unlabelled one is named
 #: after its id, and its gamma 0.5 stays 0.5.
 LOCAL_UNLABELLED_LINE = (
-    "7 | Community 7 ohne Label | unlabelled | gamma 0.5 | L1-L2 | 3 Neuronen (gesamt 4) | 12 Prompts"
-    " | nec 1.20 suff 0.10"
+    "7 | Community 7 ohne Label | unlabelled | gamma 0.5 | L1-L2 (gesamt L0-L2) | 3 Neuronen (gesamt 4)"
+    " | 12 Prompts | nec 1.20 suff 0.10"
 )
 LOCAL_LABELLED_LINE = (
     "12 | Plural nouns (operator's label) | grammar | gamma 64 | L1 | 2 Neuronen | 40 Prompts"
@@ -558,16 +562,20 @@ def test_empty_arguments_explain_themselves(plugin, seen):
         (403, None, "NC-KEIN-ZUGANG HTTP 403: Zugriff verweigert, ohne Antwort der Schnittstelle", "ncApiUrl"),
         (421, {"error": "misdirected", "detail": "host"}, "NC-FALSCHER-HOST HTTP 421", "NC_ALLOWED_HOSTS"),
         (429, {"error": "rate_limited", "detail": "slow down"}, "NC-AUSGELASTET HTTP 429", "später"),
-        (503, {"error": "upstream_busy", "detail": "busy"}, "NC-AUSGELASTET HTTP 503", "später"),
-        # A damaged file or an unreadable data directory: waiting does not help, the operator does.
+        (503, {"error": "upstream_busy", "detail": "busy"}, "NC-AUSGELASTET HTTP 503: Goodfires Server", "später"),
+        # A damaged file, an unreadable data directory or local release: waiting does not help, the operator does.
         (503, {"error": "damaged", "detail": "communities/999.json is damaged; build the release again"},
          "NC-DEFEKT HTTP 503", "dem Betreiber melden: communities/999.json is damaged; build the release again"),
-        (503, {"error": "storage", "detail": "the server cannot read or write its data directory"},
-         "NC-SPEICHER HTTP 503", "dem Betreiber melden"),
+        (503, {"error": "storage", "detail": "the server cannot read or write its data directory or local release"},
+         "NC-SPEICHER HTTP 503: die Schnittstelle kann ihr Datenverzeichnis oder ihr lokales Release", "dem Betreiber"),
         # A route the interface does not have: ncApiUrl is not its base address.
         (404, {"error": "not_found", "detail": "Not Found"}, "NC-NICHT-GEFUNDEN HTTP 404 von", "ohne /api/v1"),
+        # The interface runs, the server of its release does not answer as it should: not NICHT-ERREICHBAR,
+        # which says the interface is down.
         (502, {"error": "upstream", "detail": "Goodfire answered 500"},
-         "NC-NICHT-ERREICHBAR HTTP 502: Goodfire answered 500", None),
+         "NC-QUELLE HTTP 502: Goodfires Server ist gerade nicht lesbar (kein Fehler der Anfrage, die Schnittstelle "
+         "läuft); später erneut versuchen: Goodfire answered 500", None),
+        (502, None, "NC-NICHT-ERREICHBAR HTTP 502", None),  # a gateway's 502: the interface is not reached
         (500, None, "NC-NICHT-ERREICHBAR HTTP 500", None),
     ],
 )  # fmt: skip
@@ -674,7 +682,10 @@ def test_a_cut_page_goes_on_after_the_last_hit_shown(plugin, seen, monkeypatch):
     shown = [line for line in lines if line.startswith("3000")]
     assert 0 < len(shown) < 8 and shown[-1].startswith(f"{300008 + len(shown) - 1} |")
     assert lines[0] == f'NC-SEARCH q="plural" treffer=40 seite=2 (weiter mit ab:{8 + len(shown)})'
-    assert lines[len(shown) + 1] == f"… und {8 - len(shown)} weitere Treffer: weiter mit ab:{8 + len(shown)}."
+    # all hits from the continuation on (40 in all), not only the rest of this page
+    assert (
+        lines[len(shown) + 1] == f"… und {32 - len(shown)} weitere Treffer: weiter mit ab:{8 + len(shown)}."
+    )
     # The notes stay, cut or not.
     assert lines[-2] == "Hinweis: random order, seed 7" and lines[-1] == plugin.FOOTER
     # ab:N asks for the hits from N on; a page that fits goes on after it.
@@ -682,6 +693,145 @@ def test_a_cut_page_goes_on_after_the_last_hit_shown(plugin, seen, monkeypatch):
     assert _searched(seen) == {"q": "plural", "limit": "8", "offset": str(8 + len(shown))}
     assert out.splitlines()[0] == f'NC-SEARCH q="plural" treffer=40 ab={8 + len(shown)} (weiter mit ab:16)'
     assert plugin.search("plural OFFSET:3 seite:5") and _searched(seen)["offset"] == "3"
+
+
+#: A coverage note as long as the interface writes them (about 200 characters).
+COVERAGE = (
+    "prompt search covers only the 12 of 1,941 communities whose detail files are mirrored; ask the operator to "
+    "mirror more (communities mirror -q ...), or search the labels without in:prompts"
+)
+
+
+def _paged(plugin, monkeypatch, hits, notes=(), echo=None):
+    """Answer /api/v1/search like the interface: the page at the offset asked for, with ``notes``."""
+
+    def fetch(url, headers):
+        parts = urllib.parse.urlsplit(url)
+        if parts.path.endswith("/api/v1/info"):
+            return ROUTES["/api/v1/info"]
+        asked = dict(urllib.parse.parse_qsl(parts.query))
+        offset, limit = int(asked["offset"]), int(asked["limit"])
+        page = hits[offset : offset + limit]
+        end = offset + len(page)
+        return {
+            "query": dict(echo or {}, q=asked["q"]),
+            "total": len(hits),
+            "offset": offset,
+            "limit": limit,
+            "next_offset": end if end < len(hits) else None,
+            "hits": page,
+            "notes": list(notes),
+        }
+
+    monkeypatch.setattr(plugin, "_fetch", fetch)
+
+
+def _walk(plugin, query, max_chars):
+    """Follow the continuations of nc-search from the first page on; the ids of every hit line shown."""
+    ids, ask = [], query
+    for _ in range(40):
+        out = plugin.search(ask, max_chars=str(max_chars))
+        assert len(out) <= max_chars, out
+        lines = out.splitlines()
+        shown = [line.split(" | ")[0] for line in lines[1:] if line[:1].isdigit()]
+        assert shown, out  # never a page of notes alone
+        ids += shown
+        go_on = re.search(r"\(weiter mit ((?:ab|seite):\d+(?: seed:\d+)?)\)$", lines[0])
+        if go_on is None:
+            return ids
+        ask = f"{query} {go_on.group(1)}"
+    raise AssertionError(f"no end after 40 pages: {ids}")
+
+
+@pytest.mark.parametrize("max_chars", [500, 600, 650, 800, 4000])
+def test_following_the_continuations_reaches_every_hit_once(plugin, monkeypatch, max_chars):
+    # Before: at a small ncMaxChars the notes took the room before any hit, and a page without hits named its
+    # own offset as its continuation, so following it never got further.
+    long_name = "plural nouns after numbers " + "and more " * 8
+    hits = [
+        {"community": dict(C1, id=str(300000 + i), name=long_name), "snippet": "the «plural» " + "word " * 25}
+        for i in range(13)
+    ]
+    _paged(plugin, monkeypatch, hits, notes=[COVERAGE])
+    assert _walk(plugin, "plural in:prompts", max_chars) == [str(300000 + i) for i in range(13)]
+    first = plugin.search("plural in:prompts", max_chars=str(max_chars)).splitlines()
+    assert any(line.startswith("Hinweis: ") for line in first)  # the note stays, whole, cut or counted
+
+
+def test_a_long_query_leaves_room_for_a_hit(plugin, monkeypatch):
+    hits = [
+        {"community": dict(C1, id=str(300000 + i)), "snippet": "the «plural» " + "word " * 25}
+        for i in range(13)
+    ]
+    _paged(plugin, monkeypatch, hits, notes=[COVERAGE])
+    query = "plural " + "x" * 480
+    out = plugin.search(query, max_chars="800")
+    head = out.splitlines()[0]
+    assert len(out) <= 800 and out.splitlines()[1].startswith("300000 |")
+    assert head.startswith('NC-SEARCH q="plural xxx') and re.search(r"\(weiter mit ab:[1-9]\d*\)$", head)
+
+
+def test_a_small_budget_still_shows_a_community_next_to_the_note(plugin, seen, monkeypatch):
+    note = (
+        "neuron look-ups cover only the 12 of 1,941 communities whose detail files are mirrored; "
+        + "x " * 120
+    )
+    many = [dict(C1, id=str(300000 + i)) for i in range(6)]
+    neuron = dict(ROUTES["/api/v1/neurons/L2:4786"], communities=many, note=note)
+    monkeypatch.setitem(ROUTES, "/api/v1/neurons/L2:4786", neuron)
+    neighbours = [{"shared": 1, "community": dict(C1, id=str(300000 + i))} for i in range(6)]
+    overlap = dict(ROUTES["/api/v1/communities/228121/overlap"], neighbours=neighbours, note=note)
+    monkeypatch.setitem(ROUTES, "/api/v1/communities/228121/overlap", overlap)
+    for out in (plugin.neuron("L2:4786", max_chars="500"), plugin.overlap("228121", max_chars="500")):
+        lines = out.splitlines()
+        assert len(out) <= 500 and "300000 | plural nouns" in lines[1], out
+        assert re.fullmatch(r"… und \d+ weitere Zeilen?\.", lines[2]) and lines[3].startswith(
+            "Hinweis: neuron"
+        )
+        assert lines[-1] == plugin.FOOTER
+
+
+def test_a_note_that_does_not_fit_even_cut_is_counted(plugin, seen, monkeypatch):
+    notes = [f"note {i} " + "word " * 60 for i in range(8)]
+    page = dict(ROUTES["/api/v1/search"], notes=notes, hits=[{"community": C1}])
+    monkeypatch.setitem(ROUTES, "/api/v1/search", page)
+    out = plugin.search("q" * 300, max_chars="500")
+    lines = out.splitlines()
+    assert len(out) <= 500 and lines[1].startswith("228121 | plural nouns")
+    assert "Hinweis: 8 Hinweise der Schnittstelle ausgelassen, um ncMaxChars einzuhalten." in lines
+    cut = plugin.search("q" * 10, max_chars="700").splitlines()  # more room: each note cut short, none lost
+    assert [line[:17] for line in cut if line.startswith("Hinweis:")] == [
+        f"Hinweis: note {i} w" for i in range(8)
+    ]
+
+
+def test_one_line_left_out_is_one_line(plugin):
+    assert plugin._more_lines(3, 1) == "… und 1 weitere Zeile."
+    assert plugin._more_lines(3, 2) == "… und 2 weitere Zeilen."
+
+
+def test_a_random_order_goes_on_with_its_seed(plugin, monkeypatch):
+    hits = [{"community": dict(C1, id=str(300000 + i))} for i in range(13)]
+    _paged(plugin, monkeypatch, hits, echo={"sort": "random", "seed": 4242})
+    head = plugin.search("plural sort:random").splitlines()[0]
+    assert head.endswith("seite=1 (weiter mit seite:2 seed:4242)")  # before: (weiter mit seite:2)
+    cut = plugin.search("plural sort:random", max_chars="600").splitlines()
+    assert re.search(r"\(weiter mit ab:\d+ seed:4242\)$", cut[0])
+    assert re.fullmatch(
+        r"… und \d+ weitere Treffer: weiter mit ab:\d+ seed:4242\.",
+        cut[-2] if cut[-2].startswith("…") else cut[-3],
+    )
+    # a seed the query names already stays there
+    assert plugin.search("plural sort:random seed:4242").splitlines()[0].endswith("(weiter mit seite:2)")
+    assert _walk(plugin, "plural sort:random", 600) == [str(300000 + i) for i in range(13)]
+
+
+def test_lines_name_the_whole_community_where_it_reaches_further(plugin):
+    main = {"layer_min": 0, "layer_max": 3}
+    assert plugin._layers(dict(main, total={"layer_min": 0, "layer_max": 21})) == "L0-L3 (gesamt L0-L21)"
+    assert plugin._layers(dict(main, total={"layer_min": 0, "layer_max": 3})) == "L0-L3"
+    assert plugin._layers(dict(main, total={"n_neurons": 4})) == "L0-L3"  # nothing known of the whole
+    assert plugin._layers(dict(main, total="odd")) == "L0-L3"
 
 
 def test_an_empty_similarity_answer_says_why(plugin, monkeypatch):

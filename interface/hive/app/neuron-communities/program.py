@@ -126,7 +126,8 @@ def describe():
                 "Search communities",
                 ["search"],
                 {
-                    "q": "words, ids, neurons and filters, e.g. plural class:grammar layer:0..6 neurons:<=16",
+                    "q": "words, ids, neurons and filters, e.g. plural class:grammar layer:0..6 neurons:<=16 "
+                    "(sort random: keep the seed the answer names as seed:N in q while paging)",
                     "limit": f"hits to return, 1-{LIMIT_MAX} (default {LIMIT_DEFAULT})",
                     "offset": "hits to skip",
                     "sort": "relevance | prompts | neurons | layers | layer | nec | suff | gamma | name | id | random",
@@ -228,8 +229,8 @@ def _get(path, query=None, note=False):
             ) from None
         if exc.code == 503 and error == "storage":
             raise Unavailable(
-                "the interface cannot read or write its data directory (not a mistake in this call); "
-                "tell the operator"
+                "the interface cannot read or write its data directory or local release (not a mistake in "
+                "this call); tell the operator"
             ) from None
         if exc.code in (429, 503):
             raise Unavailable(f"the interface is busy (HTTP {exc.code}); try again in a minute") from None
@@ -345,9 +346,16 @@ def _summary(c, release, snippet=None):
         "suff": c.get("suff_med"),
         "url": url,
     }
+    # span and neurons are the main span's; a neuron look-up or an overlap counts every neuron of a community,
+    # also those outside it, so the whole community's layers and neurons go with them where they differ
     total = c.get("total") if isinstance(c.get("total"), dict) else {}
     if isinstance(total.get("n_neurons"), int) and total["n_neurons"] != c.get("n_neurons"):
-        out["neurons_whole"] = total["n_neurons"]  # the figures above are the main span's
+        out["neurons_whole"] = total["n_neurons"]
+    low, high = total.get("layer_min"), total.get("layer_max")
+    if isinstance(low, int) and isinstance(high, int):
+        whole = _span({"layer_min": low, "layer_max": high})
+        if whole != out["span"]:
+            out["span_whole"] = whole
     if c.get("curated"):
         out["curated"] = True
     # The snippet marks the matched words with «»; it adds nothing when it is just the name again.
@@ -443,7 +451,8 @@ def _community_item(hit, release):
         for x in (
             hit.get("class"),
             hit.get("span"),
-            f"{hit.get('neurons')} neurons",
+            f"{hit.get('neurons')} neurons"
+            + (f" (whole: {hit['span_whole']})" if hit.get("span_whole") else ""),
             f"{hit.get('prompts')} prompts",
             f"nec {hit.get('nec')} suff {hit.get('suff')}",
             hit.get("snippet"),
@@ -587,6 +596,10 @@ async def _search(release, params, items, mind):
     raw = await _fetch(SEARCH, query) or {}
     hits = [_summary(h.get("community") or {}, release, h.get("snippet")) for h in raw.get("hits") or []]
     hits = hits[:limit]
+    # sort random draws a seed when the query names none; a mind keeps seed:N in q while paging, or every
+    # page is shuffled anew (the interface's note says so too)
+    echo = raw.get("query") if isinstance(raw.get("query"), dict) else {}
+    seed = echo.get("seed") if echo.get("sort") == "random" and isinstance(echo.get("seed"), int) else None
     detail = {
         "kind": "search",
         "release": release.id,
@@ -596,6 +609,7 @@ async def _search(release, params, items, mind):
         "offset": offset,
         "limit": limit,
         "next_offset": raw.get("next_offset"),
+        **({"seed": seed} if seed is not None else {}),
         "hits": hits,
         "notes": [_short(n, 300) for n in raw.get("notes") or []],
     }

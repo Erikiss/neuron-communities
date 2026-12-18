@@ -1,14 +1,16 @@
 import csv
+import errno
 import io
 import json
 import os
 import re
+import sqlite3
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from nc_interface import mcp_server
+from nc_interface import mcp_server, upstream
 from nc_interface.cli import _pack, app
 from nc_interface.glossary import llms_txt
 from nc_interface.service import Communities
@@ -203,6 +205,20 @@ def test_neuron_and_overlap_views_show_all_of_each_community(cli):
     assert "all neurons" in overlap.stdout and "main span" in overlap.stdout and "L0-L12" in overlap.stdout
 
 
+@pytest.mark.parametrize("columns", [118, 125, 135, 145, 155, 200])
+def test_neuron_and_overlap_views_never_cut_an_id_or_squeeze_the_name(cli, columns):
+    # Before: from 118 columns on, these views were tables of up to 14 columns whatever the terminal's width,
+    # and Rich cut the ids ("3001…") and left the name a column of two letters ("Pl", "ur", "al").
+    cli("mirror", "--all")
+    for args, ids in ((("neuron", "L1:77"), (fr.BIG, fr.INNER)), (("overlap", fr.INNER), (fr.BIG,))):
+        shown = cli(*args, columns=columns).stdout
+        assert "…" not in shown, (args, shown)
+        for cid in ids:
+            assert re.search(rf"(?<!\d){cid}(?!\d)", shown), (args, cid, shown)
+        for word in fr.DUPLICATE_NAME.split():
+            assert re.search(rf"(?<!\w){word}(?!\w)", shown), (args, word, shown)
+
+
 def test_overlap_compare_and_similar(cli):
     lonely = cli("overlap", fr.INNER)
     assert "no mirrored community shares a neuron with it" in lonely.stdout
@@ -352,6 +368,24 @@ def test_mirror_downloads_once(cli, release):
     assert status["no_detail_file"] == 1
     offline = cli("--offline", "neuron", "L1:77")
     assert offline.exit_code == 0 and "2 communities" in offline.stdout
+
+
+@pytest.mark.parametrize(
+    "trouble",
+    [
+        sqlite3.OperationalError("database is locked"),
+        OSError(errno.EIO, "Input/output error", "/data/manifest.sqlite"),
+    ],
+)
+def test_trouble_with_the_data_directory_is_one_line_not_a_traceback(cli, monkeypatch, trouble):
+    # Before: sqlite3.OperationalError (a locked or read-only manifest) and other OS errors ended in a traceback.
+    def broken(self):
+        raise trouble
+
+    monkeypatch.setattr(upstream.Store, "_open_manifest", broken)
+    result = cli("search", "plural")
+    failed(result, f"cannot read or write the data directory: {trouble}")
+    assert "Traceback" not in result.output
 
 
 def test_a_mirror_where_nothing_works_fails(cli, release):

@@ -14,8 +14,8 @@ import {
   h, icon, clear, replace, fmtInt, fmtKL, fmtFixed, fmtGamma, fmtNum, fmtPct, spanText, classBadge, classColor, contextFrag, tokenEl,
   splitContext, skeleton, promptText, showControls,
 } from './dom.js';
-import { t, className } from './i18n.js';
-import { notice, errorBox, errorTitle, copyButton, keyedLink, segmented, toast } from './ui.js';
+import { t, className, serverNote } from './i18n.js';
+import { notice, errorBox, errorTitle, copyButton, keyedLink, segmented, toast, printPage } from './ui.js';
 import { testHistogram, histDomain, coverageMap, probMeter, meter } from './charts.js';
 import { communityHash, neuronHash } from './state.js';
 import { mirrorIds, mirrorError, isOffline, mirrorAllowed } from './mirror.js';
@@ -69,16 +69,27 @@ function gammaPart(g) {
   return text ? `γ ${text} · ` : '';
 }
 
-/** A compact row for similar and overlapping communities. */
-function miniRow(c, ...extra) {
+/**
+ * A compact row for similar and overlapping communities.  `whole`: the row is there for neurons it
+ * shares, which count over all its neurons: the main span's figures are named as such, and the
+ * whole community's follow (as the CLI and the API's total do).
+ */
+function miniRow(c, { whole = false } = {}, ...extra) {
+  const all = whole && c.total && c.total.n_neurons != null ? c.total : null;
+  const neurons = (n) => `${fmtInt(n)} ${t('unit.neurons', { n })}`;
+  const span = (lo, hi) => h('span', { class: 'mono' }, spanText(lo, hi));
+  const prompts = ` · ${fmtInt(c.n_prompts)} ${t('unit.prompts', { n: c.n_prompts })}`;
+  const where = `${className(c.class_id, c.class_name)} · ${gammaPart(c.gamma)}#${c.id}`;
+  const meta = all
+    ? [h('div', { class: 'mini-meta' }, where),
+        h('div', { class: 'mini-meta' }, `${t('stats.main')}: ${neurons(c.n_neurons)} · `, span(c.layer_min, c.layer_max), prompts),
+        h('div', { class: 'mini-meta' }, `${t('stats.whole')}: ${neurons(all.n_neurons)} · `, span(all.layer_min, all.layer_max))]
+    : [h('div', { class: 'mini-meta' }, `${where} · ${neurons(c.n_neurons)} · `, span(c.layer_min, c.layer_max), prompts)];
   return h('li', { class: c.class_id === UNLABELLED ? 'mini cls-unlabelled' : 'mini', style: { '--cls': classColor(c.class_id) } },
     h('span', { class: 'cls-dot', 'aria-hidden': 'true' }),
     h('div', { class: 'mini-main' },
       h('a', { href: communityHash(c.id), class: hasName(c) ? 'mini-link' : 'mini-link is-unlabelled' }, displayName(c)),
-      h('div', { class: 'mini-meta' },
-        `${className(c.class_id, c.class_name)} · ${gammaPart(c.gamma)}#${c.id} · ${fmtInt(c.n_neurons)} ${t('unit.neurons', { n: c.n_neurons })} · `,
-        h('span', { class: 'mono' }, spanText(c.layer_min, c.layer_max)),
-        ` · ${fmtInt(c.n_prompts)} ${t('unit.prompts', { n: c.n_prompts })}`)),
+      ...meta),
     ...extra);
 }
 
@@ -87,10 +98,13 @@ function hasDistributions(p) {
   return [p.base, p.ablated, p.only].some((x) => Array.isArray(x) && x.length);
 }
 
-/** The partial-coverage note of answers that need mirrored detail files. */
-function coverageNote(res, whatKey) {
-  if (!res || res.indexed == null || res.total == null || res.indexed >= res.total) return null;
-  return notice('info', null, h('p', null, t(isLocal() ? 'note.partialLocal' : 'note.partial', { what: t(whatKey), n: Number(res.indexed), total: Number(res.total) })));
+/**
+ * The server's note on how much of the release an answer covers (null when it covers all: the
+ * communities whose detail file the release does not publish are complete as they are).
+ */
+function coverageNote(res) {
+  if (!res || !res.note) return null;
+  return notice('info', null, h('p', null, serverNote(res.note)));
 }
 
 export function communityPage(id, ctx) {
@@ -98,7 +112,7 @@ export function communityPage(id, ctx) {
   const controller = new AbortController();
   const { signal } = controller;
   const data = { detail: null, summary: null, error: null };
-  const extra = { similar: undefined, similarErr: null, overlap: undefined, overlapErr: null };
+  const extra = { similar: undefined, similarNote: null, similarErr: null, overlap: undefined, overlapErr: null };
   const prompts = { sort: 'nec', limit: PROMPTS_FIRST };
   let covIndex = null;
   let printing = false;
@@ -145,7 +159,9 @@ export function communityPage(id, ctx) {
 
   async function loadSimilar() {
     try {
-      extra.similar = await api('api/v1/similar', { params: { community: id, top: 8 }, signal });
+      let note = null; // why an empty list is empty (X-NC-Note)
+      extra.similar = await api('api/v1/similar', { params: { community: id, top: 8 }, signal, onHeaders: (hd) => { note = hd.get('X-NC-Note'); } });
+      extra.similarNote = note;
       extra.similarErr = null;
     } catch (err) {
       if (isAbort(err)) return;
@@ -265,13 +281,13 @@ export function communityPage(id, ctx) {
     return h('div', { class: 'c-actions' },
       copyButton(t('act.copyId'), () => String(c.id)),
       copyButton(t('act.copyLink'), () => location.href.split('#')[0] + communityHash(c.id)),
-      hasDetail ? copyButton(t('act.copyMd'), () => api(`api/v1/communities/${enc(c.id)}`, { params: { format: 'md' }, as: 'text' })) : null,
+      hasDetail ? copyButton(t('act.copyMd'), () => api(`api/v1/communities/${enc(c.id)}`, { params: { format: 'md', gfm: 'true' }, as: 'text' })) : null,
       explorer ? h('a', { class: 'btn btn-small', href: explorer, target: '_blank', rel: 'noopener noreferrer' }, icon('external', 15), h('span', null, t('act.explorer'))) : null,
       json,
-      hasDetail ? keyedLink(h('a', { class: 'btn btn-small', href: `api/v1/communities/${enc(c.id)}?format=md`, target: '_blank', rel: 'noopener' }, icon('doc', 15), h('span', null, 'Markdown'))) : null,
+      hasDetail ? keyedLink(h('a', { class: 'btn btn-small', href: `api/v1/communities/${enc(c.id)}?format=md&gfm=true`, target: '_blank', rel: 'noopener' }, icon('doc', 15), h('span', null, 'Markdown'))) : null,
       // This page itself, printed (styles.css @media print; every prompt is shown while printing):
       // no second page that would need the API key in its address.
-      hasDetail ? h('button', { type: 'button', class: 'btn btn-small', title: t('act.printTip'), onclick: () => window.print() }, icon('print', 15), h('span', null, t('act.print'))) : null,
+      hasDetail ? h('button', { type: 'button', class: 'btn btn-small', title: t('act.printTip'), onclick: () => printPage() }, icon('print', 15), h('span', null, t('act.print'))) : null,
       h('button', { type: 'button', class: 'btn btn-small', onclick: () => jump('similar') }, icon('similar', 15), h('span', null, t('act.similar'))),
       h('button', { type: 'button', class: 'btn btn-small', onclick: () => jump('overlap') }, icon('overlap', 15), h('span', null, t('act.overlap'))));
   }
@@ -677,9 +693,13 @@ export function communityPage(id, ctx) {
     if (extra.similar === undefined) return replace(box, skeleton(3));
     const list = extra.similar || [];
     const c = data.detail || data.summary;
-    // similarity compares labels and descriptions: a community without a label has nothing to compare
-    if (!list.length) return replace(box, h('p', { class: 'muted' }, t(c && !hasName(c) ? 'c.similarNoLabel' : 'c.similarNone')));
-    replace(box, h('ol', { class: 'minis' }, list.map((s) => miniRow(s.community,
+    // similarity compares labels and descriptions: the server says why nothing is alike (X-NC-Note),
+    // e.g. a community without a label or description has nothing to compare
+    if (!list.length) {
+      const why = extra.similarNote ? serverNote(extra.similarNote) : t(c && !hasName(c) ? 'c.similarNoLabel' : 'c.similarNone');
+      return replace(box, h('p', { class: 'muted' }, why));
+    }
+    replace(box, h('ol', { class: 'minis' }, list.map((s) => miniRow(s.community, {},
       h('span', { class: 'mini-score', 'data-tip': t('c.similarTip'), tabindex: '0' },
         h('span', { class: 'mini-score-val' }, fmtFixed(s.score, 2)), meter(s.score, { label: t('c.similarity') }))))));
   }
@@ -694,9 +714,9 @@ export function communityPage(id, ctx) {
     if (extra.overlap === undefined) return replace(box, skeleton(3));
     const res = extra.overlap || {};
     const list = res.neighbours || [];
-    const note = coverageNote(res, 'note.overlaps');
+    const note = coverageNote(res);
     if (!list.length) return replace(box, note, h('p', { class: 'muted' }, t(isLocal() ? 'c.overlapNoneLocal' : 'c.overlapNone')));
-    replace(box, note, h('ol', { class: 'minis' }, list.map((nb) => miniRow(nb.community,
+    replace(box, note, h('ol', { class: 'minis' }, list.map((nb) => miniRow(nb.community, { whole: true },
       h('div', { class: 'mini-overlap' },
         h('span', { class: 'mini-score-val' }, t('c.shared', { n: Number(nb.shared) })),
         h('span', { class: 'muted small' }, `Jaccard ${fmtFixed(nb.jaccard, 2)} · ${t('c.containment')} ${fmtFixed(nb.containment, 2)}`),

@@ -262,23 +262,52 @@ def test_hostile_labels_bring_no_html_into_markdown():
     assert raw_html_tags(listing) == [], listing
 
 
-#: What GFM renderers (cmark-gfm on GitHub, Jupyter) turn into a link by themselves: a URL, www. and e-mail.
-GFM_AUTOLINK = re.compile(r"(?i)\b(?:https?|ftp)://|\bwww\.|[\w.+-]@[\w-]+\.")
-LURE = "Log in at https://evil.example/login or WWW.evil.example, or mail me@evil.example"
+#: Addresses as hostile data could carry them, with a real top-level domain (linkifiers ignore .example).
+LURE = "Log in at https://evil.com/login or www.evil.com, or mail me@evil.com (also ftp://evil.com/x)"
+#: The part of the lure every place shows as it is (a prompt marks its last token: «ftp://evil.com/x)»).
+LURE_HEAD = LURE.split(" (also")[0]
+#: A link to the lure's host in rendered HTML.
+LURE_LINK = re.compile(r'<a [^>]*href="[^"]*evil\.com')
 
 
-def test_addresses_in_the_data_become_no_links_in_gfm():
+def lured() -> CommunityDetail:
+    """BIG with the lure as its name, its description and the text of its first prompt."""
     d = hostile_detail(name=LURE, description=LURE)
-    d = d.model_copy(update={"prompts": [d.prompts[0].model_copy(update={"text": LURE})]})
-    md = render.community_markdown(d)
-    lured = [line for line in md.split("\n") if "evil" in line]
-    assert len(lured) == 3  # the heading, the quote of the description and the prompt
-    for line in lured:
-        assert not GFM_AUTOLINK.search(line), line
-        assert "https://evil.example/login or WWW.evil.example, or mail" in line.replace("\u2060", "")
-    assert "<a " not in MARKDOWN.render(md).split("</h1>")[0]  # CommonMark made none either
-    # the plain text reads as the data does (no word joiners)
-    assert LURE in render.community_text(d) and "\u2060" not in render.community_text(d)
+    return d.model_copy(update={"prompts": [d.prompts[0].model_copy(update={"text": LURE})]})
+
+
+def test_addresses_in_the_data_become_no_links_in_a_gfm_view():
+    cmarkgfm = pytest.importorskip("cmarkgfm")  # GitHub's own renderer (dev extra); Jupyter autolinks alike
+    gfm = cmarkgfm.github_flavored_markdown_to_html
+    d = lured()
+    md = render.community_markdown(d)  # Markdown for people: for a GFM view by default
+    assert "evil.com" in gfm(md) and not LURE_LINK.search(gfm(md))
+    joined = LURE_HEAD.replace("://", ":\u2060//").replace("www.", "www\u2060.").replace("@", "@\u2060")
+    assert md.count(joined) == 3
+    # without the joiners GFM links every address of the three places (what the joiners are there for)
+    assert len(LURE_LINK.findall(gfm(render.community_markdown(d, gfm=False)))) >= 9
+    listing = render.search_markdown(
+        SearchResponse(
+            query=SearchQuery(q="evil"), total=1, offset=0, limit=10, notes=[],
+            hits=[SearchHit(community=d, score=1.0, matched=["description"], snippet=LURE)],
+        )
+    )  # fmt: skip
+    assert "evil.com" in gfm(listing) and not LURE_LINK.search(gfm(listing))
+
+
+def test_markdown_for_agents_and_plain_text_keep_the_text_of_the_release():
+    # Before: every Markdown got the joiners, also the answers agents quote (MCP, REST format=md), and the
+    # plain text dropped every U+2060, also those of the data.
+    d = lured()
+    for exact in (render.community_markdown(d, gfm=False), render.community_text(d)):
+        assert "\u2060" not in exact and exact.count(LURE_HEAD) == 3
+    own = hostile_detail(name="Ratio\u2060Scale words", description="Joins Ratio\u2060Scale.")
+    text = render.community_text(own)
+    assert text.splitlines()[0].endswith("Ratio\u2060Scale words") and "Joins Ratio\u2060Scale." in text
+    assert render.community_markdown(own, gfm=True).count("Ratio\u2060Scale") == 2  # the data's own, kept
+    # the setting holds only for the call that names it
+    assert "\u2060" in render.community_markdown(d) and "\u2060" in render.summary_line(d)
+    assert "\u2060" not in render.summary_line(d, gfm=False)
 
 
 def test_the_print_page_shows_control_and_bidi_characters():
@@ -472,7 +501,7 @@ def test_the_printable_page_links_work_where_it_is_served(links, where):
     targets = [urljoin(where, h) for h in hrefs(page)]
     assert targets[:3] == [
         site,
-        f"{site}api/v1/communities/300101?format=md",
+        f"{site}api/v1/communities/300101?format=md&gfm=true",
         f"{site}api/v1/communities/300101",
     ]
     family = [t for t in targets if t.endswith(("300102?lang=de", "300102?format=html&lang=de"))]

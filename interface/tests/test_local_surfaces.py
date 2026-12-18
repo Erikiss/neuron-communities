@@ -492,6 +492,31 @@ def test_shell_commands_in_the_notebook_read_the_same_release(
     assert not notebook.open_communities(local=None).is_local and "NC_LOCAL_RELEASE" not in os.environ
 
 
+def test_a_release_url_after_a_local_release_is_goodfires_release(
+    built, tmp_path, monkeypatch, no_http, no_notebook_state
+):
+    # Before: the NC_LOCAL_RELEASE the notebook had set itself made open_communities(release_url=URL) fail with
+    # "a local release ... and a release URL ... are both set", and a release URL never reached shell commands.
+    for name in ("NC_LOCAL_RELEASE", "NC_RELEASE_URL"):  # registered, so that monkeypatch removes them again
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("NC_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("NC_OFFLINE", "1")
+    assert notebook.open_communities(local=built).is_local
+    url = fr.RELEASE_URL
+    nc = notebook.open_communities(release_url=url)
+    assert not nc.is_local and nc.settings.release_url == url
+    shell = Settings.from_env()  # what `!communities ...` reads
+    assert shell.release_url == url and shell.local_release is None
+    assert notebook.open_communities().settings.release_url == url  # later services keep to it
+    # and back: the release URL handed to the shell does not stand in the way of a local release
+    again = notebook.open_communities(local=built)
+    assert again.is_local and "NC_RELEASE_URL" not in os.environ
+    assert notebook.open_communities(local=None).settings.release_url is None
+    with pytest.raises(ValueError, match=r"local=None: Goodfire's release"):
+        notebook.open_communities(local=built, release_url=url)
+
+
 def test_mcp_info_for_a_local_world_names_its_directory(
     built, tmp_path, monkeypatch, no_http, no_notebook_state, capsys
 ):

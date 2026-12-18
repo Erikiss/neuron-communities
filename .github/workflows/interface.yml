@@ -47,6 +47,10 @@ jobs:
           for f in src/nc_interface/web/app.js src/nc_interface/web/js/*.js; do
             node --input-type=module --check < "$f" || { echo "::error file=interface/$f::not a valid ES module"; exit 1; }
           done
+      # Linked as a browser links them before it runs any (nothing is run here): an import of a file that is
+      # not there, or of a name its module does not export, leaves the page without its scripts as well.
+      - name: The web page's modules link
+        run: node --experimental-vm-modules --no-warnings tests/web_modules.mjs
 
   test:
     runs-on: ubuntu-latest
@@ -68,11 +72,16 @@ jobs:
       # resolves, which is a later release.
       - name: Install
         run: python -m pip install -e ".[dev]" "opentelemetry-api!=1.46.0"
+      # What pip resolved for the optional test dependencies: a new upstream release that breaks a test shows
+      # here at once (tokenizers 1.0, with another API, is why the extras say <1).
+      - name: Versions of the optional test dependencies
+        run: python -m pip list 2>/dev/null | grep -iE '^(tokenizers|numpy|nbformat|cmarkgfm) ' || true
       # The dev extra brings numpy and tokenizers for the tests of `communities local build` (a synthetic
-      # world written by the tests) and nbformat for the check of the Colab notebook; pyproject's addopts
-      # deselect the tests marked live (they would talk to static.goodfire.ai) and slow (they run the
-      # pipeline's smoke test, which needs torch).  The contract tests of the hive and of PeTTa need
-      # checkouts of those projects (OMEGAHIVE_SRC, OMEGA_SRC, PETTA_PATH) and are skipped here.
+      # world written by the tests), nbformat for the check of the Colab notebook and cmarkgfm for the check
+      # of the Markdown that GitHub-flavoured views show; pyproject's addopts deselect the tests marked live
+      # (they would talk to static.goodfire.ai) and slow (they run the pipeline's smoke test, which needs
+      # torch).  The contract tests of the hive and of PeTTa need checkouts of those projects
+      # (OMEGAHIVE_SRC, OMEGA_SRC, PETTA_PATH) and are skipped here.
       - name: Test
         run: python -m pytest
 

@@ -49,6 +49,7 @@ from .models import (
 )
 from .search import (
     Doc,
+    ParsedQuery,
     RegexBudget,
     SearchHit,
     SearchIndex,
@@ -153,6 +154,17 @@ class CompareReport(BaseModel):
     note: str | None = None
 
 
+class _Matched(NamedTuple):
+    """Every hit of one search in its order, with what makes their snippets (:meth:`Communities._match`)."""
+
+    query: SearchQuery
+    parsed: ParsedQuery
+    index: SearchIndex
+    ordered: list[tuple[CommunitySummary, float | None, list[str]]]
+    notes: list[str]
+    with_prompts: bool
+
+
 class BatchResult(NamedTuple):
     found: list[CommunityDetail]
     #: Ids that are not in this release.
@@ -171,7 +183,7 @@ _log = logging.getLogger("nc_interface")
 def storage_trouble(exc: Exception, what: str) -> str:
     """Log an error of the operating system (with its path, for the operator) and return what a client
     learns about it: :data:`~nc_interface.upstream.STORAGE_TROUBLE`, which names no path."""
-    _log.error("cannot read or write the data directory (%s): %s", what, exc)
+    _log.error("cannot read or write the data directory or local release (%s): %s", what, exc)
     return STORAGE_TROUBLE
 
 
@@ -543,12 +555,14 @@ class Communities:
         limit = min(max(0, query.limit), self.settings.max_page_size)
         return query if limit == query.limit else query.model_copy(update={"limit": limit})
 
-    def search(self, query: SearchQuery | str, *, regex_budget: RegexBudget | None = None) -> SearchResponse:
-        """One page of hits.  Regular expressions may match for ``Settings.regex_seconds`` in total;
-        ``regex_budget`` shares that time with other searches (a batch)."""
+    def _match(self, query: SearchQuery | str, regex_budget: RegexBudget | None) -> _Matched:
+        """Every hit of ``query`` in its order (paging aside): parsed, filtered, text-matched and sorted once.
+
+        The regular expressions share ``regex_budget``, or a budget of ``Settings.regex_seconds`` of their
+        own, with the snippets later made from the result.
+        """
         if isinstance(query, str):
             query = SearchQuery(q=query)
-        query = self._clamp(query)
         catalog = self.catalog
         parsed = parse_query(
             query,
@@ -560,6 +574,9 @@ class Communities:
         q = parsed.query
         if q.match == "regex" and not self.settings.allow_regex:
             raise ValueError("regex search is switched off on this server (NC_ALLOW_REGEX=0)")
+        for ref in q.neurons or ():
+            # a neuron the model cannot have is a mistake, not a question more mirroring could answer
+            self._check_neuron(parse_neuron(ref), ref)
         notes: list[str] = list(parsed.notes)  # e.g. the seed drawn for sort:random
         with_prompts = "prompts" in (q.scopes or [])
         index = self._search_index(with_prompts=with_prompts)
@@ -577,20 +594,30 @@ class Communities:
             neuron_members=lambda n: self.deep.members(n.layer, n.index),
         )
         matched = index.run(parsed, candidates, prompts=with_prompts)
-        ordered = sort_hits(matched, q)
+        return _Matched(query, parsed, index, sort_hits(matched, q), notes, with_prompts)
+
+    def _hit(self, m: _Matched, c: CommunitySummary, score: float | None, fields: list[str]) -> SearchHit:
+        hit = SearchHit(
+            community=self._with_flag(c),
+            score=round(score, 4) if score is not None else None,
+            matched=fields,
+            snippet=m.index.snippet(c.id, m.parsed, fields),
+        )
+        if m.with_prompts and "prompts" in fields:
+            hit.prompts = m.index.prompt_matches(c.id, m.parsed)
+        return hit
+
+    def search(self, query: SearchQuery | str, *, regex_budget: RegexBudget | None = None) -> SearchResponse:
+        """One page of hits.  Regular expressions may match for ``Settings.regex_seconds`` in total;
+        ``regex_budget`` shares that time with other searches (a batch)."""
+        if isinstance(query, str):
+            query = SearchQuery(q=query)
+        query = self._clamp(query)
+        m = self._match(query, regex_budget)
+        q, ordered = m.parsed.query, m.ordered
         total = len(ordered)
         page = ordered[q.offset : q.offset + q.limit]
-        hits = []
-        for c, score, fields in page:
-            hit = SearchHit(
-                community=self._with_flag(c),
-                score=round(score, 4) if score is not None else None,
-                matched=fields,
-                snippet=index.snippet(c.id, parsed, fields),
-            )
-            if with_prompts and "prompts" in fields:
-                hit.prompts = index.prompt_matches(c.id, parsed)
-            hits.append(hit)
+        hits = [self._hit(m, c, score, fields) for c, score, fields in page]
         end = q.offset + len(page)
         return SearchResponse(
             query=q.model_copy(update={"q": query.q}),
@@ -601,7 +628,7 @@ class Communities:
             next_offset=end if end < total and q.limit > 0 else None,
             hits=hits,
             facets=facets(c for c, _, _ in ordered) if q.facets else {},
-            notes=[n for n in notes if n],
+            notes=[n for n in m.notes if n],
         )
 
     def batch_search(self, queries: Iterable[SearchQuery | str]) -> list[SearchResponse]:
@@ -612,20 +639,32 @@ class Communities:
         budget = RegexBudget(self.settings.regex_seconds, per="one batch of searches")
         return [self.search(q, regex_budget=budget) for q in queries]
 
-    def iter_search(self, query: SearchQuery | str, page: int = 500) -> Iterator[SearchHit]:
-        """Every hit of a query, page by page (for exports; not limited by max_page_size)."""
+    def iter_search(
+        self, query: SearchQuery | str, *, regex_budget: RegexBudget | None = None
+    ) -> Iterator[SearchHit]:
+        """Every hit of a query from its offset on, with snippets (not limited by max_page_size).
+
+        The query is matched once, when this is called: a bad query (or regular expressions that run out of
+        their time) raises here, before the first hit.  Its regular expressions share one budget of
+        ``Settings.regex_seconds`` (or ``regex_budget``) with the snippets of every hit, as in one search;
+        ``sort:random`` keeps one order (one seed) for every hit.
+        """
+        m = self._match(query, regex_budget)
+        return (self._hit(m, c, score, fields) for c, score, fields in m.ordered[m.parsed.query.offset :])
+
+    def matching(
+        self, query: SearchQuery | str, *, regex_budget: RegexBudget | None = None
+    ) -> list[CommunitySummary]:
+        """Every community a query matches, in its order, without snippets (paging is ignored).
+
+        For exports, random draws and mirror plans: matched once, its regular expressions within one budget
+        of ``Settings.regex_seconds`` (or ``regex_budget``) as in one search, so a bad or slow query fails
+        before anything is written.
+        """
         if isinstance(query, str):
             query = SearchQuery(q=query)
-        offset = query.offset
-        while True:
-            resp = self.search(query.model_copy(update={"offset": offset, "limit": page, "facets": False}))
-            yield from resp.hits
-            if resp.next_offset is None:
-                return
-            offset = resp.next_offset
-            if query.seed is None and resp.query.seed is not None:
-                # sort:random drew a seed for the first page: the next pages continue that order
-                query = query.model_copy(update={"seed": resp.query.seed})
+        m = self._match(query.model_copy(update={"offset": 0, "facets": False}), regex_budget)
+        return [self._with_flag(c) for c, _, _ in m.ordered]
 
     def random(
         self, n: int = 5, *, seed: int | None = None, query: SearchQuery | str | None = None
@@ -646,8 +685,7 @@ class Communities:
             seed = secrets.randbelow(1_000_000)
         pool: list[CommunitySummary]
         if query:
-            q = SearchQuery(q=query) if isinstance(query, str) else query
-            pool = [h.community for h in self.iter_search(q.model_copy(update={"offset": 0}))]
+            pool = self.matching(query)
         else:
             pool = [self._with_flag(c) for c in self.catalog]
         pool.sort(key=lambda c: _id_key(c.id))
@@ -693,12 +731,7 @@ class Communities:
     def neuron(self, ref: str) -> NeuronReport:
         """Communities that contain an MLP neuron (``L2:1857``), from the mirrored detail files."""
         n = parse_neuron(ref)
-        max_layer, max_index = self._neuron_bounds()
-        if not (0 <= n.layer < max_layer and 0 <= n.index < max_index):
-            raise ValueError(
-                f"neuron {ref!r} is out of range: the model of this release has {max_layer} layers "
-                f"(L0-L{max_layer - 1}) of {max_index:,} MLP neurons each (0-{max_index - 1})"
-            )
+        self._check_neuron(n, ref)
         members = self.deep.members(n.layer, n.index)
         cat = self.catalog
         comms = sorted(
@@ -726,6 +759,15 @@ class Communities:
             total=len(cat),
             note=note,
         )
+
+    def _check_neuron(self, n: NeuronRef, ref: str) -> None:
+        """ValueError (400) for a neuron the model of this release cannot have (``L40:5`` in Llama-3.1-8B)."""
+        max_layer, max_index = self._neuron_bounds()
+        if not (0 <= n.layer < max_layer and 0 <= n.index < max_index):
+            raise ValueError(
+                f"neuron {ref!r} is out of range: the model of this release has {max_layer} layers "
+                f"(L0-L{max_layer - 1}) of {max_index:,} MLP neurons each (0-{max_index - 1})"
+            )
 
     def _neuron_bounds(self) -> tuple[int, int]:
         """Upper bounds (exclusive) of layer and index of a neuron reference: the model's geometry, as a
@@ -879,7 +921,7 @@ class Communities:
         elif request.ids:
             ids, _missing = self.catalog.resolve_many(request.ids)
         elif request.query:
-            ids = [h.community.id for h in self.iter_search(SearchQuery(q=request.query))]
+            ids = [c.id for c in self.matching(request.query)]
         else:
             raise ValueError("say what to mirror: ids, a query, or all")
         if request.top is not None:

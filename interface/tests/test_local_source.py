@@ -7,7 +7,9 @@ build it; serving it needs no numpy, which :func:`test_serving_needs_no_numpy` c
 
 from __future__ import annotations
 
+import errno
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -32,7 +34,7 @@ from nc_interface.local import (
 from nc_interface.models import display_name
 from nc_interface.search import SearchQuery
 from nc_interface.service import Communities, MirrorRequest, open_source
-from nc_interface.upstream import ABSENT, DAMAGED, PRESENT, DamagedFile
+from nc_interface.upstream import ABSENT, DAMAGED, PRESENT, STORAGE_TROUBLE, DamagedFile
 
 from .conftest import serve
 
@@ -277,6 +279,75 @@ def test_a_link_out_of_the_release_is_not_read(built, tmp_path, no_http):
     assert LocalSource(root=release).status("communities/4.json") == DAMAGED
 
 
+def _unreadable(monkeypatch: pytest.MonkeyPatch, *paths: Path) -> None:
+    """The operating system refuses to open these files, as for a file of another user with mode 600."""
+    real_open = os.open
+    refused = {str(p.resolve()) for p in paths}
+
+    def guarded(path, flags, *args, **kwargs):
+        if os.fspath(path) in refused:
+            raise PermissionError(errno.EACCES, "Permission denied", os.fspath(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", guarded)
+
+
+def test_a_file_this_server_may_not_read_is_storage_trouble_not_a_link(
+    built, tmp_path, no_http, monkeypatch, caplog
+):
+    # Before: EACCES was reported as 503 damaged "leads outside the release (a symbolic link)", /healthz said
+    # 200 and nothing was logged, so the operator went looking for links that were never there.
+    release = copy_of(built, tmp_path)
+    _unreadable(monkeypatch, release / "communities" / "4.json")
+    nc = service_on(release, tmp_path)
+    try:
+        with serve(nc) as client, caplog.at_level(logging.ERROR, logger="nc_interface"):
+            r = client.get("/api/v1/communities/4")
+            assert (r.status_code, r.json()) == (503, {"error": "storage", "detail": STORAGE_TROUBLE})
+            assert "communities/4.json" in caplog.text and str(release) not in r.text
+            assert client.get("/healthz").status_code == 200  # one file: the release itself is served
+            assert client.get("/api/v1/communities/3").status_code == 200
+    finally:
+        nc.close()
+    assert "communities/4.json cannot be read: Permission denied" in check_release(release)["problems"]
+    _unreadable(monkeypatch, release / "index.json")
+    caplog.clear()
+    nc = service_on(release, tmp_path)
+    try:
+        with serve(nc) as client, caplog.at_level(logging.ERROR, logger="nc_interface"):
+            r = client.get("/api/v1/search", params={"q": "x"})
+            assert (r.status_code, r.json()) == (503, {"error": "storage", "detail": STORAGE_TROUBLE})
+            health = client.get("/healthz")
+            assert health.status_code == 503 and health.json()["error"] == "storage"
+            assert f"{release.resolve() / 'index.json'}" in caplog.text
+    finally:
+        nc.close()
+    assert check_release(release)["problems"] == ["index.json cannot be read: Permission denied"]
+
+
+def test_a_directory_this_server_may_not_enter_is_storage_trouble(built, tmp_path, no_http):
+    release = copy_of(built, tmp_path)
+    communities = release / "communities"
+    communities.chmod(0o600)  # listed, but not entered
+    try:
+        try:
+            (communities / "4.json").stat()
+        except PermissionError:
+            pass
+        else:
+            pytest.skip("this user may enter any directory (root with CAP_DAC_READ_SEARCH)")
+        nc = service_on(release, tmp_path)
+        try:
+            with serve(nc) as client:
+                r = client.get("/api/v1/communities/4")
+                assert (r.status_code, r.json()["error"]) == (503, "storage")
+                assert client.get("/healthz").status_code == 200
+        finally:
+            nc.close()
+    finally:
+        communities.chmod(0o755)
+
+
 def test_missing_damaged_and_absent_files(built, tmp_path, no_http):
     release = copy_of(built, tmp_path)
     (release / "communities" / "2.json").unlink()
@@ -447,6 +518,8 @@ def test_the_command_line_never_prints_the_control_codes_of_a_release(built, tmp
         ("search", "Plural", "--md"),
         ("search", "Plural", "--json"),
         ("export", "Plural", "--format", "ndjson"),
+        ("export", "Plural", "--format", "csv"),  # stdout is no file here: a pipe such as | head, a terminal
+        ("export", "Plural", "--format", "md"),
     ):
         result = cli(*args, **env)
         assert result.exit_code == 0, result.output
@@ -461,9 +534,29 @@ def test_the_command_line_never_prints_the_control_codes_of_a_release(built, tmp
     target = tmp_path / "4.txt"
     assert cli("show", "4", "--format", "txt", "-o", str(target), **env).exit_code == 0
     assert ESCAPES in target.read_text(encoding="utf-8")
+    exported = tmp_path / "plural.csv"
+    assert cli("export", "Plural", "-o", str(exported), **env).exit_code == 0
+    assert ESCAPES in exported.read_text(encoding="utf-8")
     # `local check` names the codes instead of saying ok
     check = cli("local", "check", str(release), data_dir=tmp_path / "data")
     assert check.exit_code == 1 and "communities/4.json: name holds control characters" in check.stderr
+
+
+def test_an_export_redirected_into_a_file_keeps_every_byte(built, tmp_path):
+    """`export > FILE` is a file like -o FILE: the text of the release as it is, control codes included."""
+    release = crafted(built, tmp_path)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NC_")}
+    env.update(NC_DATA_DIR=str(tmp_path / "data"), NC_LOCAL_RELEASE=str(release), NC_OFFLINE="1")
+    run = [sys.executable, "-c", "from nc_interface.cli import app; app()", "export", "Plural"]
+    exported = tmp_path / "redirected.csv"
+    with exported.open("wb") as stdout:
+        done = subprocess.run(run, stdout=stdout, stderr=subprocess.PIPE, text=True, env=env, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert ESCAPES in exported.read_text(encoding="utf-8")
+    # the same export into a pipe (| head, | cat) shows the codes instead of sending them on
+    piped = subprocess.run(run, capture_output=True, text=True, env=env, timeout=120)
+    assert piped.returncode == 0, piped.stderr
+    assert "Plural ⟨U+001B⟩[2K" in piped.stdout and "\x1b" not in piped.stdout and "\x07" not in piped.stdout
 
 
 def test_a_manifest_with_control_codes_is_refused(built, tmp_path, no_http):

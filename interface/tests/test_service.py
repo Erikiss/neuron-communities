@@ -691,7 +691,10 @@ def test_upstream_failures_reach_the_caller(nc, release):
 
 # --------------------------------------------------------------------------- second review round
 
-#: How the web page reads a coverage note (web/js/i18n.js NOTE_RE): the notes must keep this beginning.
+#: How the web page reads a coverage note (web/js/i18n.js NOTE_GOODFIRE and NOTE_LOCAL): it translates a note only
+#: when the whole wording matches, the advice and "(N more have no detail file in the release)" included; a change
+#: of the wording in service.py (_coverage_note, similar_with_note) needs the same change there, or the page shows
+#: the server's English words.
 NOTE_RE = re.compile(
     r"^(.+?) cover(?:s)? only the ([\d,.]+) of ([\d,.]+) communities whose detail files are mirrored", re.I
 )
@@ -796,14 +799,16 @@ def test_a_random_order_says_its_seed(nc, monkeypatch):
     monkeypatch.setattr(search_module.secrets, "randbelow", lambda _n: 4242)
     res = nc.search("sort:random")
     assert res.query.seed == 4242
-    assert res.notes == ["random order, seed 4242; add seed:4242 to repeat it"]
+    assert res.notes == [
+        "random order, seed 4242; add seed:4242 to the query to page through or repeat this order"
+    ]
     assert nc.search("sort:random seed:7").notes == []  # a given seed needs no note
 
 
 def test_every_page_of_a_random_export_keeps_one_order(nc, monkeypatch):
     seeds = iter(range(100, 200))
     monkeypatch.setattr(search_module.secrets, "randbelow", lambda _n: next(seeds))
-    ids = [h.community.id for h in nc.iter_search("sort:random", page=3)]
+    ids = [h.community.id for h in nc.iter_search("sort:random")]
     assert len(ids) == len(set(ids)) == 14  # no community twice, none left out
     one_page = nc.search(SearchQuery(q="sort:random", seed=100, limit=100))
     assert ids == [h.community.id for h in one_page.hits]  # the order of the first page's seed
@@ -828,6 +833,91 @@ def test_a_batch_shares_one_regex_time(nc, settings, monkeypatch):
     assert nc.search(query).total == 1 and nc.batch_search([query])[0].total == 1  # one search fits
     with pytest.raises(ValueError, match=r"one batch of searches may match for"):
         nc.batch_search([query, query])  # two do not: the batch shares one search's time
+
+
+def test_exports_draws_and_mirror_plans_match_once_within_one_regex_time(mirrored, monkeypatch, tmp_path):
+    # before, every 500-hit page of an export, a draw or a plan by query matched the whole release again with
+    # a regex budget of its own (and an export ran a search of its own first): several times NC_REGEX_SECONDS
+    from typer.testing import CliRunner
+
+    from nc_interface import notebook
+    from nc_interface.cli import app
+
+    from .conftest import serve
+
+    budgets: list[object] = []
+    runs: list[object] = []
+    made = search_module.RegexBudget.__init__
+    run = search_module.SearchIndex.run
+
+    def counted_budget(self, *args, **kwargs):
+        budgets.append(self)
+        made(self, *args, **kwargs)
+
+    def counted_run(self, *args, **kwargs):
+        runs.append(self)
+        return run(self, *args, **kwargs)
+
+    monkeypatch.setattr(search_module.RegexBudget, "__init__", counted_budget)
+    monkeypatch.setattr(search_module.SearchIndex, "run", counted_run)
+    query = "match:regex ^(plural|suppress|medieval)"
+
+    def once(what, action):
+        budgets.clear()
+        runs.clear()
+        result = action()
+        assert (len(budgets), len(runs)) == (1, 1), what
+        return result
+
+    hits = once("iter_search", lambda: list(mirrored.iter_search(query)))
+    assert len(hits) == 6 and all(h.snippet for h in hits)  # the snippets share that one budget
+    assert [c.id for c in once("matching", lambda: mirrored.matching(query))] == [
+        h.community.id for h in hits
+    ]
+    picks, _seed = once("draw", lambda: mirrored.draw(3, seed=1, query=query))
+    assert len(picks) == 3
+    once("plan", lambda: mirrored.select(MirrorRequest(query=query)))
+    once("notebook export", lambda: notebook.export(query, tmp_path / "x.csv", nc=mirrored))
+    with serve(mirrored) as client:
+        text = once(
+            "REST export", lambda: client.get("/api/v1/export", params={"q": query, "format": "csv"}).text
+        )
+    assert len(text.splitlines()) == 7
+    mirrored.deep.save()
+    env = {
+        "NC_DATA_DIR": str(mirrored.settings.data_dir),
+        "NC_RELEASE_URL": fr.RELEASE_URL,
+        "NC_OFFLINE": "1",
+    }
+    out = once(
+        "CLI export", lambda: CliRunner().invoke(app, ["export", query], env=env, catch_exceptions=False)
+    )
+    assert out.exit_code == 0 and len(out.stdout.splitlines()) == 7
+
+
+def test_a_regex_export_that_runs_out_of_time_fails_before_it_starts(mirrored, settings, monkeypatch):
+    def charged(self, rx, text):  # every match costs one "second", whatever it really takes
+        if self.seconds - self.spent <= 0:
+            raise self._too_slow(rx)
+        self.spent += 1.0
+        return rx.search(text)
+
+    monkeypatch.setattr(search_module.RegexBudget, "search", charged)
+    mirrored.settings = settings.with_overrides(regex_seconds=3)
+    with pytest.raises(ValueError, match="one search may match for 3 s in total"):
+        mirrored.matching("match:regex plural")  # 14 communities, several fields each: far more than 3
+    with pytest.raises(ValueError, match="one search may match for 3 s in total"):
+        mirrored.iter_search("match:regex plural")  # raises when called, not after the first hits
+
+
+@pytest.mark.parametrize("query", ["L40:5", "neuron:L2:99999", "L31:14336", "plural L63:999999"])
+def test_a_search_for_a_neuron_the_model_cannot_have_is_refused(nc, query):
+    # before: 0 hits and the advice that mirroring more detail files might find it
+    with pytest.raises(ValueError, match="is out of range: the model of this release has 32 layers"):
+        nc.search(query)
+    with pytest.raises(ValueError, match="out of range"):
+        nc.search(SearchQuery(neurons=["L40:5"]))
+    assert nc.search("L31:14335").total == 0  # the last neuron of Llama-3.1-8B is a question, not a mistake
 
 
 def test_a_new_detail_file_joins_the_search_without_a_rebuild(nc, monkeypatch):

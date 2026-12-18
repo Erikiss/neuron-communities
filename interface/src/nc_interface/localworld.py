@@ -598,11 +598,33 @@ def load_tokenizer(path: str | os.PathLike[str]) -> Decoder:
         tok = Tokenizer.from_file(str(file))
     except Exception as exc:  # noqa: BLE001 - the package raises its own exception types
         raise BuildError(f"{file} cannot be read as a tokenizer: {exc}") from None
+    # Checked before any data is read: tokenizers 1.0 has another API (no Tokenizer.decode).
+    decode = getattr(tok, "decode", None)
+    problem = None if callable(decode) else "it has no Tokenizer.decode"
+    if problem is None:
+        try:
+            decode([], skip_special_tokens=True)
+        except Exception as exc:  # noqa: BLE001 - the package raises its own exception types
+            problem = f"Tokenizer.decode fails ({exc})"
+    if problem is not None:
+        raise BuildError(
+            f"--tokenizer needs the API of tokenizers 0.x, but the installed version "
+            f"{_installed_version('tokenizers')} differs: {problem}; pip install 'tokenizers>=0.15,<1'"
+        )
     try:
         size = int(tok.get_vocab_size(with_added_tokens=True))
     except Exception:  # noqa: BLE001
         size = None
-    return Decoder(lambda ids: tok.decode(ids, skip_special_tokens=True), size)
+    return Decoder(lambda ids: decode(ids, skip_special_tokens=True), size)
+
+
+def _installed_version(package: str) -> str:
+    try:
+        from importlib.metadata import version
+
+        return version(package)
+    except Exception:  # noqa: BLE001 - not installed as a distribution (a stand-in in a test)
+        return "?"
 
 
 def _ids_text(ids: Sequence[int], limit: int = CONTEXT_CHARS) -> tuple[str, bool]:
@@ -647,12 +669,16 @@ def _decode_after(tail: list[int], ids: list[int], decode: Callable[[list[int]],
 
     Decoded on their own, tokenizers of the SentencePiece kind (Llama-2, Mistral: Metaspace and a decoder
     that strips a leading space) drop the space of a word-start token, so ``▁the`` would read ``the``;
-    decoded after the context it keeps it.  Where the context's text is no prefix of the longer text (a
-    character split between context and target), the ids are decoded on their own.
+    decoded after the context it keeps it.  Where the context ends inside a character (byte-level BPE, as
+    Llama-3's, splits one into several tokens) or its text is no prefix of the longer text, the ids are
+    decoded on their own: ``�`` for a piece of a character, as in Goodfire's release, never an empty text
+    (which every surface shows as the end of the document).
     """
     base = decode(tail)
     whole = decode(tail + ids)
-    return whole[len(base) :] if whole.startswith(base) else decode(ids)
+    if base.endswith("\ufffd") or not whole.startswith(base):
+        return decode(ids)
+    return whole[len(base) :] or decode(ids)
 
 
 # --------------------------------------------------------------------------- geometry
@@ -1085,6 +1111,16 @@ def _check_out(out: Path, force: bool, inputs: Sequence[tuple[str, Path | None]]
             f"(a directory with {MANIFEST_FILE})"
         )
     # --force replaces the whole directory: anything else in it (notes, a labels file, results) would go too
+    extra = _not_of_a_release(out)
+    if extra:
+        raise BuildError(
+            f"--out {out} holds more than a local release ({_shown(extra)}); --force replaces the whole "
+            "directory, so move them out of --out first"
+        )
+
+
+def _not_of_a_release(out: Path) -> list[str]:
+    """What the directory ``out`` holds besides the files of a local release (names relative to ``out``)."""
     extra = sorted(
         p.name + ("/" if p.is_dir() else "") for p in out.iterdir() if p.name not in _RELEASE_ENTRIES
     )
@@ -1095,12 +1131,11 @@ def _check_out(out: Path, force: bool, inputs: Sequence[tuple[str, Path | None]]
             for p in details.iterdir()
             if not (p.is_file() and not p.is_symlink() and _DETAIL_FILE.fullmatch(p.name))
         )
-    if extra:
-        shown = ", ".join(extra[:5]) + (f" and {len(extra) - 5} more" if len(extra) > 5 else "")
-        raise BuildError(
-            f"--out {out} holds more than a local release ({shown}); --force replaces the whole directory, "
-            "so move them out of --out first"
-        )
+    return extra
+
+
+def _shown(names: list[str]) -> str:
+    return ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
 
 
 class _Builder:
@@ -1805,6 +1840,13 @@ def _write_release(
                 "the release that was built does not pass its check: " + "; ".join(report["problems"][:5])
             )
         if out.exists():
+            # Checked again: a file saved into --out while the build ran would go with the previous release.
+            extra = _not_of_a_release(out)
+            if extra:
+                raise BuildError(
+                    f"--out {out} changed while the release was built: it now holds {_shown(extra)}, which "
+                    "replacing it would delete; move them out of --out and build again"
+                )
             _move_into(staging, out)
             staging.rmdir()
         else:

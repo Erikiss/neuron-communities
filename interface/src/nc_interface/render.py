@@ -7,13 +7,22 @@ end of each prompt's context marked «like this».
 
 Labels, descriptions, prompt texts and ids come from the release and are
 treated as untrusted text: in Markdown every character with a meaning there is
-escaped (no HTML, link, code span or heading can come from the data; an address
-or e-mail that GFM renderers such as GitHub and Jupyter would link by themselves
-gets an invisible word joiner, U+2060), in HTML everything is escaped, control
-and bidi characters are shown as ``⟨U+202E⟩`` (as the web UI shows them) and only
-checked ids and http(s) addresses become links, and in CSV a cell that a
-spreadsheet would read as a formula starts with an apostrophe.
-:func:`terminal_safe` makes text safe for a terminal (the command line uses it).
+escaped (no HTML, link, code span or heading of Markdown's own syntax can come
+from the data), in HTML everything is escaped, control and bidi characters are
+shown as ``⟨U+202E⟩`` (as the web UI shows them) and only checked ids and http(s)
+addresses become links, and in CSV a cell that a spreadsheet would read as a
+formula starts with an apostrophe.  :func:`terminal_safe` makes text safe for a
+terminal (the command line uses it).
+
+GFM renderers (GitHub's cmark-gfm, JupyterLab) also make links of plain text by
+themselves (``https://…``, ``www.…``, e-mail addresses).  The Markdown that people
+read (``gfm=True``, the default: the command line, the notebook, files) puts an
+invisible word joiner (U+2060) into such addresses of the data, so that a GFM view
+makes no link of them; renderers with a looser link finder (markdown-it with its
+linkify option, as in VS Code's preview) may still link a bare domain or an e-mail
+address.  Markdown read as data (``gfm=False``: MCP, the REST API unless it is asked
+for ``gfm=true``) keeps the text exactly as the release has it, so that a quoted
+phrase still finds it; so does the plain text (:func:`community_text`).
 """
 
 from __future__ import annotations
@@ -25,8 +34,9 @@ import html
 import io
 import json
 import re
-from collections.abc import Iterable
-from typing import Any
+from collections.abc import Callable, Iterable
+from contextvars import ContextVar
+from typing import Any, TypeVar
 from urllib.parse import quote, urlsplit
 
 from .models import (
@@ -155,12 +165,30 @@ _MD_MARKUP = re.compile(r"\\([\\`*_\[\]<>|#&~$+=.)-])|(?<!`)(`+)(?!`)(.*?[^`])\2
 _AUTOLINK = re.compile(r"(?<=[A-Za-z0-9]:)(?=//)|(?<=[Ww][Ww][Ww])(?=\.)|(?<=[\w.+-]@)(?=[\w-])")
 #: An invisible word joiner: put there, it stops the link and the text reads the same.
 _WORD_JOINER = "\u2060"
+#: Whether :func:`_md_escape` puts word joiners into the addresses of the data (Markdown for GFM views),
+#: set by the ``gfm`` argument of the documents below for everything they write.
+_GFM: ContextVar[bool] = ContextVar("nc_markdown_gfm", default=True)
+
+_T = TypeVar("_T")
+
+
+def _with_gfm(gfm: bool | None, make: Callable[[], _T]) -> _T:
+    """``make()``, its Markdown written for a GFM view (``True``), as exact text (``False``) or as the caller's
+    (``None``)."""
+    if gfm is None:
+        return make()
+    token = _GFM.set(gfm)
+    try:
+        return make()
+    finally:
+        _GFM.reset(token)
 
 
 def _md_escape(text: str) -> str:
-    """Text with every Markdown special character escaped (line breaks are kept: see :func:`_md_line`), and
-    no address or e-mail that a GFM renderer would turn into a link by itself."""
-    return _AUTOLINK.sub(_WORD_JOINER, _MD_SPECIAL.sub(r"\\\1", text or ""))
+    """Text with every Markdown special character escaped (line breaks are kept: see :func:`_md_line`); for a
+    GFM view (see the module doc) also no address or e-mail that the renderer would link by itself."""
+    escaped = _MD_SPECIAL.sub(r"\\\1", text or "")
+    return _AUTOLINK.sub(_WORD_JOINER, escaped) if _GFM.get() else escaped
 
 
 def _md_line(text: str | None) -> str:
@@ -196,13 +224,18 @@ _CID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 # --------------------------------------------------------------------------- one-liners
 
 
-def summary_line(c: CommunitySummary) -> str:
+def summary_line(c: CommunitySummary, *, gfm: bool | None = None) -> str:
     """One line of Markdown (the data in it escaped):
 
     ``228121 · Grammar · γ64 · 10 neurons · L0–L3 · 19,755 prompts · nec 1.68 · suff 0.121 — name``
 
-    A community without a label (a local release) ends ``— unlabelled community <id>``.
+    A community without a label (a local release) ends ``— unlabelled community <id>``.  ``gfm``: see the
+    module doc (``None``: as the document it is part of, else for a GFM view).
     """
+    return _with_gfm(gfm, lambda: _summary_line(c))
+
+
+def _summary_line(c: CommunitySummary) -> str:
     parts = [
         _md_line(c.id),
         _md_line(c.class_name or c.class_id),
@@ -290,8 +323,22 @@ def community_markdown(
     sections: Iterable[str] | None = None,
     max_prompts: int | None = 5,
     max_neurons: int | None = 200,
+    gfm: bool | None = None,
 ) -> str:
-    """The whole community as one Markdown document (sections can be chosen)."""
+    """The whole community as one Markdown document (sections can be chosen).
+
+    ``gfm=False`` keeps the text of the data exactly (for agents, who quote it); the default writes it for a
+    GFM view (see the module doc).
+    """
+    return _with_gfm(gfm, lambda: _community_markdown(d, sections, max_prompts, max_neurons))
+
+
+def _community_markdown(
+    d: CommunityDetail | CommunitySummary,
+    sections: Iterable[str] | None,
+    max_prompts: int | None,
+    max_neurons: int | None,
+) -> str:
     want = set(sections) if sections else set(SECTIONS)
     unknown = want - set(SECTIONS)
     if unknown:
@@ -426,14 +473,20 @@ def _unmark(m: re.Match[str]) -> str:
 
 
 def community_text(d: CommunityDetail | CommunitySummary, **kwargs: Any) -> str:
-    """Plain text: the Markdown without its markup (backticks and asterisks of the data stay)."""
-    md = community_markdown(d, **kwargs)
+    """Plain text: the Markdown without its markup (backticks and asterisks of the data stay).  It is no
+    Markdown, so it gets no word joiners; those of the data stay."""
+    md = community_markdown(d, gfm=False, **kwargs)
     text = re.sub(r"(?<!\\)\[([^\]]+)\]\(([^)\s]+)\)", r"\1 <\2>", md)
     text = re.sub(r"^#+\s*", "", text, flags=re.M)
-    return _MD_MARKUP.sub(_unmark, text).replace(_WORD_JOINER, "")
+    return _MD_MARKUP.sub(_unmark, text)
 
 
-def search_markdown(resp: SearchResponse, *, examples: bool = False) -> str:
+def search_markdown(resp: SearchResponse, *, examples: bool = False, gfm: bool | None = None) -> str:
+    """A page of hits as a compact Markdown list (``gfm``: as :func:`community_markdown`)."""
+    return _with_gfm(gfm, lambda: _search_markdown(resp, examples))
+
+
+def _search_markdown(resp: SearchResponse, examples: bool) -> str:
     q = resp.query.q or "(all)"
     out = [
         f"**{num(resp.total)}** communities for {code(q)}"
@@ -668,7 +721,8 @@ def community_html(
         tools.append(f'<a href="{root}">← ' + L("all communities", "alle Communities") + "</a>")
         if _CID.fullmatch(d.id):
             api = f"{root}api/v1/communities/{d.id}"
-            tools += [f'<a href="{api}?format=md">Markdown</a>', f'<a href="{api}">JSON</a>']
+            # Markdown for people (GFM views): the addresses of the data get their word joiners
+            tools += [f'<a href="{api}?format=md&amp;gfm=true">Markdown</a>', f'<a href="{api}">JSON</a>']
     if explorer:
         tools.append(f'<a href="{html.escape(explorer)}" rel="noopener">Goodfire</a>')
     tools.append('<button type="button" id="print">' + L("Print", "Drucken") + "</button>")

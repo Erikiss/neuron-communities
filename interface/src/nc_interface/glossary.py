@@ -238,10 +238,15 @@ Base URL: {base}
      a neuron (L2:1857) and inline filters written without a space after the colon:
      class:grammar,topic gamma:64 neurons:<=16 layers:>=3 layer:10..14 prompts:>=1000 nec:>=1.5
      suff:<0.1 curated:yes has:detail in:prompts sort:prompts
-   - sort keys: relevance, prompts, neurons, layers, layer, nec, suff, gamma, name, id, random
-   - Unknown parameters, unknown or malformed filters, reversed ranges (layer:14..10) and unknown keys in
-     a POST body are refused with HTTP 400 and an explanation.
-   - format=md returns a compact Markdown list (good for quoting).
+   - sort keys: relevance, prompts, neurons, layers, layer, nec, suff, gamma, name, id, random.
+     sort:random without a seed draws one and names it in `notes`; keep seed:N in q on every page
+     (next_offset), or the next page is shuffled anew and repeats or misses communities.
+   - Unknown parameters, unknown or malformed filters, filters that name nothing (class:,), reversed
+     ranges (layer:14..10), contradicting yes/no filters (curated:yes curated:no) and unknown keys in a POST
+     body are refused with HTTP 400 and an explanation.
+   - format=md returns a compact Markdown list that keeps the release's text exactly (good for quoting).
+     gfm=true is for Markdown that people read in a GFM view: it puts an invisible word joiner (U+2060)
+     into each address of the data, so that the view makes no link of it (a query ignores such joiners).
 2. Read one:    GET {base}/api/v1/communities/228121?max_prompts=5
    - format=md (Markdown), txt, html (print-ready page); sections=overview,tests,neurons,family,coverage,prompts
 3. Neurons:     GET {base}/api/v1/neurons/L2:1857          communities that contain a neuron
@@ -303,10 +308,15 @@ Base URL: {base}
    - q takes words, "exact phrases", -exclusions, prefix*, OR / NOT (operators in capitals only), an id,
      a neuron (L0:3) and inline filters written without a space after the colon:
      class:unlabelled gamma:0.5 neurons:<=16 layers:>=3 prompts:>=10 nec:>=1.5 suff:<0.1 sort:gamma
-   - sort keys: relevance, prompts, neurons, layers, layer, nec, suff, gamma, name, id, random
-   - Unknown parameters, unknown or malformed filters, reversed ranges (layer:3..1) and unknown keys in
-     a POST body are refused with HTTP 400 and an explanation.
-   - format=md returns a compact Markdown list (good for quoting).
+   - sort keys: relevance, prompts, neurons, layers, layer, nec, suff, gamma, name, id, random.
+     sort:random without a seed draws one and names it in `notes`; keep seed:N in q on every page
+     (next_offset), or the next page is shuffled anew and repeats or misses communities.
+   - Unknown parameters, unknown or malformed filters, filters that name nothing (class:,), reversed
+     ranges (layer:3..1), contradicting yes/no filters (curated:yes curated:no) and unknown keys in a POST
+     body are refused with HTTP 400 and an explanation.
+   - format=md returns a compact Markdown list that keeps the release's text exactly (good for quoting).
+     gfm=true is for Markdown that people read in a GFM view: it puts an invisible word joiner (U+2060)
+     into each address of the data, so that the view makes no link of it (a query ignores such joiners).
 2. Read one:    GET {base}/api/v1/communities/4?max_prompts=5
    - format=md (Markdown), txt, html (print-ready page); sections=overview,tests,neurons,family,coverage,prompts
 3. Neurons:     GET {base}/api/v1/neurons/L0:3          communities that contain a neuron

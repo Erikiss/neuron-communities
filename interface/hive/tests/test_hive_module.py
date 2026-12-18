@@ -261,6 +261,54 @@ def test_a_cut_page_goes_on_after_the_last_hit_shown(monkeypatch, fake_server):
     assert " offset=40 next_offset=60" in lines[0] and not any(line.startswith("...") for line in lines)
 
 
+def test_notes_never_crowd_out_every_hit(monkeypatch, fake_server):
+    # Before: the notes took the room first; long ones left not one hit, and next_offset named the offset asked
+    # for again, so a mind that follows it never got further.
+    page = {
+        "kind": "search", "release": "r1", "q": "plural", "total": 200, "offset": 40, "limit": 20,
+        "next_offset": 60, "hits": _long_hits(20, 40), "notes": ["n" * 1500] * 5,
+    }  # fmt: skip
+    fake_server.answer(ACT, body=_done(page))
+    nc = load_membrane(monkeypatch, fake_server.url)
+    out = nc.search('{"q": "plural", "offset": 40, "limit": 20}')
+    lines = out.splitlines()
+    assert len(out) <= nc.MAX_TEXT and lines[1].startswith("900040 |")
+    assert " next_offset=41" in lines[0] and "continue with offset=41" in out
+    assert sum(line.startswith("note: n") for line in lines) >= 3  # whole or cut ...
+    assert lines[-2] == "note: 1 more note not shown"  # ... and what is left out is counted
+    # A hit too long for any room is cut, not dropped: the page still goes on after it.
+    page = dict(page, hits=[_hit(40, name="z" * 6000), *_long_hits(3, 41)], notes=[])
+    fake_server.answer(ACT, body=_done(page))
+    lines = nc.search('{"q": "plural", "offset": 40, "limit": 20}').splitlines()
+    assert lines[1].startswith("900040 | ") and lines[1].endswith("\u2026") and " next_offset=41" in lines[0]
+
+
+def test_a_random_order_names_its_seed_in_every_continuation(monkeypatch, fake_server):
+    page = {
+        "kind": "search", "release": "r1", "q": "plural", "total": 200, "offset": 40, "limit": 20,
+        "next_offset": 60, "seed": 4242, "hits": _long_hits(20, 40), "notes": [],
+    }  # fmt: skip
+    fake_server.answer(ACT, body=_done(page))
+    nc = load_membrane(monkeypatch, fake_server.url)
+    lines = nc.search('{"q": "plural", "offset": 40, "limit": 20, "sort": "random"}').splitlines()
+    shown = [line for line in lines if line.startswith("9000")]
+    assert f" next_offset={40 + len(shown)} seed=4242" in lines[0]
+    assert lines[-2] == (
+        f"... {20 - len(shown)} more hits not shown: continue with offset={40 + len(shown)} (keep seed:4242 in q)"
+    )
+
+
+def test_lines_name_the_whole_span_where_it_reaches_further(monkeypatch, fake_server):
+    hit = dict(_hit(1), span="L0-L3", span_whole="L0-L21", neurons=10, neurons_whole=77)
+    fake_server.answer(
+        ACT,
+        body=_done({"kind": "neuron", "release": "r1", "neuron": "L6:887", "communities": [hit],
+                    "communities_total": 1, "searched": "3 of 3 communities"}),
+    )  # fmt: skip
+    nc = load_membrane(monkeypatch, fake_server.url)
+    assert "| L0-L3 span_whole=L0-L21 | neurons=10 neurons_whole=77 |" in nc.neuron("L6:887")
+
+
 def test_other_answers_cut_say_only_how_many_are_left_out(monkeypatch, fake_server):
     """nc-neuron, nc-similar and nc-overlap take no offset: their tail gives none."""
     fake_server.answer(
@@ -590,8 +638,8 @@ def test_a_local_world_through_the_app(local_mind):
         "stats": nc.stats(),
     }
     unlabelled = (
-        "7 | unlabelled community 7 | class=unlabelled | gamma=0.5 | L1-L2 | neurons=3 neurons_whole=4 | prompts=12"
-        " | nec=1.2 suff=0.1"
+        "7 | unlabelled community 7 | class=unlabelled | gamma=0.5 | L1-L2 span_whole=L0-L2"
+        " | neurons=3 neurons_whole=4 | prompts=12 | nec=1.2 suff=0.1"
     )
     labelled = (
         "12 | Plural nouns (operator's label) | class=grammar | gamma=64 | L1 | neurons=2 | prompts=40"

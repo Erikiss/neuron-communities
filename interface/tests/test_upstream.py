@@ -1,6 +1,7 @@
 import dataclasses
 import gzip
 import json
+import sqlite3
 import threading
 import time
 
@@ -272,6 +273,51 @@ def test_a_damaged_manifest_is_set_aside_and_rebuilt(tmp_path):
     assert list(root.glob("manifest.sqlite.damaged-*"))
     assert rebuilt.status("communities/7.json") == PRESENT  # adopted again
     rebuilt.close()
+
+
+def test_a_finished_mirror_in_a_directory_it_may_not_write_is_read_through_a_copy_of_its_manifest(
+    tmp_path, monkeypatch
+):
+    # Before: SQLite has to write next to a manifest in WAL mode even to read it, so a cleanly closed mirror
+    # (no -wal/-shm files) on a read-only mount failed on every statement: /healthz and every route said 503.
+    root = tmp_path / "rel"
+    first = Store(root)
+    first.write("communities/7.json", b'{"id": "7"}')
+    first.mark_absent("communities/8.json")
+    first.close()
+    assert not list(root.glob("manifest.sqlite-*"))
+    prepare = Store._prepare
+
+    def read_only_disk(db: sqlite3.Connection) -> None:  # what SQLite says in a directory it may not write
+        if db.execute("PRAGMA database_list").fetchone()[2]:  # a file, not a database in memory
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+        prepare(db)
+
+    with monkeypatch.context() as m:
+        m.setattr(Store, "_prepare", staticmethod(read_only_disk))
+        store = Store(root)
+        assert store.read_only
+        statuses = store.statuses(["communities/7.json", "communities/8.json", "communities/9.json"])
+        assert statuses == {
+            "communities/7.json": PRESENT,
+            "communities/8.json": ABSENT,
+            "communities/9.json": UNKNOWN,
+        }
+        assert store.read("communities/7.json") == b'{"id": "7"}'
+        store.mark_absent("communities/9.json")  # remembered while the process runs
+        assert store.status("communities/9.json") == ABSENT
+        store.close()
+
+        def locked(db: sqlite3.Connection) -> None:
+            raise sqlite3.OperationalError("database is locked")
+
+        # other trouble is still raised: a lock is a problem of the moment, not a read-only directory
+        m.setattr(Store, "_prepare", staticmethod(locked))
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            Store(root)
+    again = Store(root)  # the file itself was never changed
+    assert not again.read_only and again.status("communities/9.json") == UNKNOWN
+    again.close()
 
 
 def test_missing_files_are_remembered_as_absent(settings, router, release):

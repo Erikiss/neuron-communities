@@ -30,6 +30,7 @@ import pytest
 from nc_interface import notebook
 from nc_interface.config import Settings
 from nc_interface.mirror import MirrorReport
+from nc_interface.search import SearchHit, SearchQuery, SearchResponse
 from nc_interface.service import Communities, MirrorRequest
 
 from . import fakerelease as fr
@@ -488,6 +489,26 @@ def test_rows_for_every_kind_of_answer(mirrored):
         notebook.rows([object()])
 
 
+def test_neuron_and_overlap_rows_name_the_main_span_and_the_whole_community(mirrored, monkeypatch):
+    # Before: L12:50 was reported in 300101 with "neurons 10, span L0–L3", the main span's numbers without a
+    # word, so the row seemed to leave out the very neuron asked about (the whole community: 12, L0–L12).
+    found = {r["id"]: r for r in notebook.rows(mirrored.neuron("L12:50"))}
+    big = found[fr.BIG]
+    assert list(big) == list(notebook._WHOLE_COLUMNS)
+    assert (big["span neurons"], big["main span"]) == (10, "L0–L3")
+    assert (big["all neurons"], big["all layers"]) == (12, "L0–L12")
+    neighbours = notebook.rows(mirrored.overlap(fr.INNER))
+    assert neighbours and all(
+        {"main span", "all neurons", "all layers", "shared"} <= set(r) for r in neighbours
+    )
+    assert "neurons" not in neighbours[0] and "span" not in neighbours[0]
+    assert set(notebook.rows(mirrored.search("castles"))[0]) >= {"neurons", "span"}  # a search: as before
+    monkeypatch.setitem(
+        sys.modules, "pandas", types.SimpleNamespace(DataFrame=lambda data=None, columns=None: columns)
+    )
+    assert notebook.table(mirrored.neuron("L31:1")) == list(notebook._WHOLE_COLUMNS)  # empty, same columns
+
+
 def test_table_is_a_dataframe_with_pandas_and_rows_without(mirrored, monkeypatch):
     res = mirrored.search("collective nouns")
     monkeypatch.setitem(sys.modules, "pandas", None)
@@ -515,6 +536,26 @@ def test_inline_documents_with_ipython(mirrored, fake_ipython):
     assert isinstance(doc, fake_ipython.Markdown) and "Café" in doc.data
     listing = notebook.show_search(mirrored.search("castles"))
     assert isinstance(listing, fake_ipython.Markdown) and "castles" in listing.data
+
+
+#: What a crafted label tries in a cell output: turn the rest of its line around (U+202E), act in a terminal.
+TURNED = "Plural \u202egnirts \u2066x\u2069 \x1b]0;TITLE\x07 \x9d end"
+
+
+@pytest.mark.parametrize("ipython", [True, False], ids=["notebook", "terminal"])
+def test_inline_documents_show_the_control_characters_of_the_data(mirrored, ipython, request):
+    shown = request.getfixturevalue("fake_ipython" if ipython else "no_ipython")
+    crafted = mirrored.community(fr.CAFE).model_copy(update={"name": TURNED, "description": f"desc {TURNED}"})
+    hit = SearchHit(community=crafted, score=1.0, matched=["name"], snippet=TURNED)
+    found = SearchResponse(query=SearchQuery(q="plural"), total=1, offset=0, limit=10, notes=[], hits=[hit])
+    for doc in (notebook.show_community(crafted, sections=["overview"]), notebook.show_search(found)):
+        if ipython:
+            assert isinstance(doc, shown.Markdown)
+        text = doc.data if ipython else doc
+        assert isinstance(text, str)
+        for raw in ("\u202e", "\u2066", "\u2069", "\x1b", "\x07", "\x9d"):
+            assert raw not in text, (raw, text)
+        assert "Plural ⟨U+202E⟩gnirts ⟨U+2066⟩x⟨U+2069⟩ ⟨U+001B⟩" in text
 
 
 # --------------------------------------------------------------------------- mirror, export, download
@@ -750,8 +791,11 @@ def install_needs() -> set[str]:
     return set(ast.literal_eval(found[0]))
 
 
-def run_install_cell(monkeypatch, installed: str | None, lacks: dict[str, list[str]]) -> list[str]:
-    """Run the install cell against a fake pip; ``lacks`` maps an installed revision to the names it lacks.
+def run_install_cell(
+    monkeypatch, installed: str | None, lacks: dict[str, list[str]], broken: frozenset[str] = frozenset()
+) -> list[str]:
+    """Run the install cell against a fake pip; ``lacks`` maps an installed revision to the names it lacks,
+    ``broken`` names the refs that pip cannot install (a deleted branch, no access).
 
     Returns what was done, in order: ``probe <revision>``, ``install <ref>``, ``uninstall``.
     """
@@ -772,6 +816,10 @@ def run_install_cell(monkeypatch, installed: str | None, lacks: dict[str, list[s
             return subprocess.CompletedProcess(args, 0, "", "")
         ref = re.search(r"\.git@([^#]+)#", args[-1]).group(1)
         done.append(f"install {ref}")
+        if ref in broken:
+            return subprocess.CompletedProcess(
+                args, 1, "", f"ERROR: Failed to build when running git checkout -q {ref}\n"
+            )
         if state["installed"] is None:  # pip installs only into an empty place (same version number)
             state["installed"] = ref
         return subprocess.CompletedProcess(
@@ -803,25 +851,47 @@ def test_the_install_cell_takes_the_branch_when_main_lacks_what_the_notebook_use
     assert done == ["install main", "probe main", "uninstall", f"install {BRANCH}", f"probe {BRANCH}"]
     out = capsys.readouterr().out
     assert "too old for this notebook, lacks: status" in out and "Successfully installed" in out
-    # An older package of this runtime is replaced the same way (pip alone would keep it: same version).
+    # An older package of this runtime goes first (pip alone would keep it: same version), then main is probed.
     done = run_install_cell(monkeypatch, "old", {"old": ["status"], "main": ["status"]})
     assert done == [
         "probe old",
+        "uninstall",
         "install main",
-        "probe old",
+        "probe main",
         "uninstall",
         f"install {BRANCH}",
         f"probe {BRANCH}",
     ]
 
 
+def test_an_old_package_of_the_runtime_gives_way_to_main_after_the_merge(monkeypatch, capsys):
+    # Before: main's install was a no-op (same version number), the old package's probe sent the cell on to the
+    # deleted branch, and it ended uninstalled, with a hint about private repositories.
+    done = run_install_cell(monkeypatch, "old", {"old": ["status"]}, broken=frozenset({BRANCH}))
+    assert done == ["probe old", "uninstall", "install main", "probe main"]
+    out = capsys.readouterr().out
+    assert "Successfully installed" in out and "GITHUB_TOKEN" not in out
+    # this process imported nc_interface already: the cell says to restart (before: never for the package)
+    assert "replaced while in use: nc_interface" in out and "restart the session" in out
+
+
 def test_the_install_cell_keeps_to_main_when_it_has_everything(monkeypatch, capsys):
     assert run_install_cell(monkeypatch, None, {}) == ["install main", "probe main"]
     assert run_install_cell(monkeypatch, "main", {}) == ["probe main"]
     assert "Schon installiert · already installed" in capsys.readouterr().out
-    with pytest.raises(RuntimeError, match="Installation fehlgeschlagen"):
+
+
+def test_a_failed_install_says_why(monkeypatch, capsys):
+    # installed, but too old everywhere: no word about tokens (nothing failed to download)
+    with pytest.raises(RuntimeError, match="Installation fehlgeschlagen") as too_old:
         run_install_cell(monkeypatch, None, {"main": ["status"], BRANCH: ["status"]})
-    assert "ERROR: this notebook needs nc_interface.notebook.status" in capsys.readouterr().out
+    assert "main: ohne · lacks nc_interface.notebook.status" in str(too_old.value)
+    assert "GITHUB_TOKEN" not in str(too_old.value)
+    # pip or git failed: perhaps a private repository
+    with pytest.raises(RuntimeError, match="GITHUB_TOKEN") as unreachable:
+        run_install_cell(monkeypatch, None, {}, broken=frozenset({"main", BRANCH}))
+    assert f"{BRANCH}: pip/git fehlgeschlagen" in str(unreachable.value)
+    assert f"git checkout -q {BRANCH}" in capsys.readouterr().out
 
 
 def test_the_colab_notebook_states_the_rules_and_the_examples():
@@ -847,6 +917,22 @@ def test_the_colab_notebook_states_the_rules_and_the_examples():
     steps = [cells[i].split(".")[0] for i in ("drive-md", "mirror-md", "backup-md")]
     assert steps == ["## 3", "## 6", "## 9"]
     assert "notebook.status(nc)" in cells["start"] and "open_communities(local=" in cells["start"]
+
+
+def test_the_code_the_notebooks_texts_name_runs(nc):
+    # Before: the start text named `nc.search("").hits[0].id` for a community of one's own world; a SearchHit
+    # has no id (it is hit.community.id), so the hint raised AttributeError.
+    spans = [
+        span
+        for cell in notebook_json()["cells"]
+        if cell["cell_type"] == "markdown"
+        for span in re.findall(r"`(nc\.[^`\n]+)`", cell_text(cell))
+        if "…" not in span and "..." not in span
+    ]
+    assert 'nc.search("").hits[0].community.id' in spans
+    for span in spans:
+        value = eval(compile(span, "<markdown>", "eval"), {"nc": nc, "notebook": notebook})  # noqa: S307
+        assert value is not None, span
 
 
 def test_the_colab_notebook_passes_nbformat_validation():

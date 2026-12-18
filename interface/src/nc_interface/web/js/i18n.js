@@ -234,6 +234,7 @@ const S = {
   'card.clean': ['normal:', 'clean:'],
   'prompt.eod': ['Ende des Dokuments', 'end of document'],
   'strip.aria': ['Layer mit Neuronen: {layers}; Bereich {span}', 'Layers with neurons: {layers}; span {span}'],
+  'strip.ariaMain': ['Layer mit Neuronen des Hauptbereichs: {layers}; Bereich {span}', 'Layers with neurons of the main span: {layers}; span {span}'],
 
   // ---------------------------------------------------------------- charts
   'chart.explore': ['{title}: mit den Pfeiltasten erkunden', '{title}: explore with the arrow keys'],
@@ -288,7 +289,7 @@ const S = {
   'c.similarTip': ['Textähnlichkeit (Kosinus, 0 bis 1)', 'Text similarity (cosine, 0 to 1)'],
   'c.similarity': ['Ähnlichkeit', 'similarity'],
   'c.overlap': ['Überlappende Communities', 'Overlapping communities'],
-  'c.overlapIntro': ['Communities mit gemeinsamen Neuronen; Containment 1,0 heißt: die kleinere liegt ganz in der größeren.', 'Communities that share neurons; containment 1.0 means the smaller one lies entirely inside the larger.'],
+  'c.overlapIntro': ['Communities mit gemeinsamen Neuronen, gezählt über alle Neuronen beider, nicht nur über ihre Hauptbereiche; Containment 1,0 heißt: die kleinere liegt ganz in der größeren.', 'Communities that share neurons, counted over all neurons of both, not only those of their main spans; containment 1.0 means the smaller one lies entirely inside the larger.'],
   'c.overlapNone': ['Keine andere gespiegelte Community teilt Neuronen mit dieser.', 'No other mirrored community shares neurons with this one.'],
   'c.overlapNeedsDetail': ['Überlappungen brauchen die Detaildatei', 'Overlaps need the detail file'],
   'c.shared': [['{n} gemeinsames Neuron', '{n} gemeinsame Neuronen'], ['{n} shared neuron', '{n} shared neurons']],
@@ -421,13 +422,25 @@ const S = {
   'n.nonePartial': ['Keine der gespiegelten Communities enthält dieses Neuron.', 'None of the mirrored communities contains this neuron.'],
   'n.nonePartialLocal': ['Keine der Communities, deren Detaildatei im Verzeichnis der lokalen Welt liegt, enthält dieses Neuron.', "None of the communities whose detail file is in the local world's directory contains this neuron."],
   'n.noneHub': ['Als Always-on-Hub gehört es zu keiner Community.', 'As an always-on hub it belongs to no community.'],
-  'note.partial': ['Berücksichtigt sind nur die {n} von {total} Communities mit gespiegelter Detaildatei ({what}).', 'Only the {n} of {total} communities with a mirrored detail file are covered ({what}).'],
-  'note.partialLocal': ['Berücksichtigt sind nur die {n} von {total} Communities, deren Detaildatei im Verzeichnis der lokalen Welt liegt ({what}).', "Only the {n} of {total} communities whose detail file is in the local world's directory are covered ({what})."],
+  'n.wholeNote': ['Gezählt über alle Neuronen jeder Community, nicht nur über die ihres Hauptbereichs.', 'Counted over all neurons of each community, not only those of its main span.'],
+  // the server's coverage notes (serverNote below), in parts
+  'note.partial': [['Berücksichtigt ist nur {n} von {total} Communities, die einzige mit gespiegelter Detaildatei ({what}).', 'Berücksichtigt sind nur die {n} von {total} Communities mit gespiegelter Detaildatei ({what}).'], ['Only {n} of {total} communities is covered, the only one with a mirrored detail file ({what}).', 'Only the {n} of {total} communities with a mirrored detail file are covered ({what}).']],
+  'note.partialNone': ['Noch ist keine Detaildatei gespiegelt: Berücksichtigt ist keine der {total} Communities ({what}).', 'No detail file is mirrored yet: none of the {total} communities is covered ({what}).'],
+  'note.absent': [['{n} weitere Community hat keine Detaildatei im Release.', '{n} weitere Communities haben keine Detaildatei im Release.'], ['{n} more community has no detail file in the release.', '{n} more communities have no detail file in the release.']],
+  'note.partialAdvice': ['Eine vollständige Antwort braucht die Detaildateien aller Communities; sie alle zu spiegeln, entscheidet der Betreiber (auf der Kommandozeile), und es braucht Goodfires Zustimmung.', "A complete answer needs the detail files of all communities; mirroring all of them is the operator's decision (on the command line) and needs Goodfire's consent."],
+  'note.partialLocal': [['Berücksichtigt ist nur {n} von {total} Communities, die einzige, deren Detaildatei sich in diesem lokalen Release lesen lässt ({what}).', 'Berücksichtigt sind nur die {n} von {total} Communities, deren Detaildateien sich in diesem lokalen Release lesen lassen ({what}).'], ['Only {n} of {total} communities is covered, the only one whose detail file can be read in this local release ({what}).', 'Only the {n} of {total} communities whose detail files can be read in this local release are covered ({what}).']],
+  'note.partialLocalNone': ['In diesem lokalen Release lässt sich keine Detaildatei lesen: Berücksichtigt ist keine der {total} Communities ({what}).', 'No detail file can be read in this local release: none of the {total} communities is covered ({what}).'],
+  'note.partialLocalAdvice': ['Die übrigen brauchen einen neuen Build des Releases (`communities local build`).', 'The others need the release built again (`communities local build`).'],
   'note.overlaps': ['Überlappungen', 'overlaps'],
   'note.neurons': ['Neuron-Abfrage', 'neuron look-up'],
   'note.neuronFilters': ['Neuron-Filter', 'neuron filters'],
   'note.prompts': ['Prompt-Suche', 'prompt search'],
-  'note.seed': ['Zufällige Reihenfolge mit dem Startwert {seed}; seed:{seed} in der Suche wiederholt sie.', 'Random order, seed {seed}; add seed:{seed} to repeat it.'],
+  'note.seed': ['Zufällige Reihenfolge mit dem Startwert {seed}; mit seed:{seed} in der Suche bleibt sie beim Blättern erhalten und lässt sich wiederholen.', 'Random order, seed {seed}; add seed:{seed} to the query to page through or repeat this order.'],
+  // why the list of similar communities is empty (the server's X-NC-Note; serverNote below)
+  'similar.noWords': ['Community {id} hat weder Label noch Beschreibung, die sich vergleichen ließen (die Ähnlichkeit vergleicht ihre Wörter).', 'Community {id} has no label or description to compare (similarity compares their words).'],
+  'similar.noShared': ['Keine andere Community hat in Label oder Beschreibung ein Wort mit denen von Community {id} gemeinsam.', "No other community's label or description shares a word with those of community {id}."],
+  'similar.noSharedText': ['Label und Beschreibung keiner Community haben ein Wort mit diesem Text gemeinsam.', "No community's label or description shares a word with this text."],
+  'similar.unlabelled': ['Die Communities dieses Releases haben keine Labels; es gibt also noch nichts zu vergleichen.', 'The communities of this release are unlabelled, so there is nothing to compare yet.'],
 
   // ---------------------------------------------------------------- in a frame, or a window another site opened
   'gate.community': ['Community', 'Community'],
@@ -435,6 +448,11 @@ const S = {
   'gate.text': ['Eine andere Seite zeigt diese in einem Rahmen oder hat ihr Fenster geöffnet und kann ihre Adresse setzen. Communities und Neuronen aus der Adresse öffnen sich deshalb erst auf Klick: Die andere Seite soll diesen Server keine Daten laden lassen.', 'Another page shows this one in a frame or opened its window, and can set its address. Communities and neurons named in the address therefore open only when you click: the other page must not make this server load data.'],
   'gate.openCommunity': ['Community {id} öffnen', 'Open community {id}'],
   'gate.openNeuron': ['Neuron {ref} öffnen', 'Open neuron {ref}'],
+  'frame.noTab': ['Hat sich kein neuer Tab geöffnet, lässt dieser Rahmen (oder der Browser) die Seite keine neuen Fenster öffnen.', 'If no new tab opened, this frame (or the browser) does not let the page open new windows.'],
+  'frame.noPrint': ['Dieser Rahmen lässt die Seite nicht drucken.', 'This frame does not let the page print.'],
+  'frame.openOwn': ['Die Adresse kopieren und in einem eigenen Tab öffnen:', 'Copy the address and open it in a tab of its own:'],
+  'frame.address': ['Adresse', 'Address'],
+  'frame.copy': ['Adresse kopieren', 'Copy address'],
 
   // ---------------------------------------------------------------- mirror
   'mirror.loading': ['Spiegel-Status wird geladen …', 'Loading the mirror status…'],
@@ -510,24 +528,53 @@ export function className(id, fallback) {
   return t(`class.${id}`, null, fallback || id || '?');
 }
 
-const NOTE_RE = /^(.+?) cover(?:s)? only the ([\d,.]+) of ([\d,.]+) communities whose detail files are mirrored/i;
-const SEED_RE = /^random order, seed (\d{1,15}); add seed:\1 to repeat it\.?$/i;
+// The coverage notes of the server (service.py, _coverage_note), every wording it sends; <what> is
+// "neuron filters cover", "prompt search covers", "neuron look-ups cover" or "overlaps cover":
+//   Goodfire: "<what> only the N of M communities whose detail files are mirrored[ (K more have no
+//   detail file in the release)]; a complete answer needs the detail files of all communities, and
+//   mirroring all of them is the operator's decision (on the command line) and needs Goodfire's consent"
+//   local: "<what> only the N of M communities whose detail files can be read in this local release;
+//   the others need the release built again (`communities local build`)"
+// A note matches as a whole or not at all: any other wording is shown in the server's own words.
+const NUM = '(\\d{1,3}(?:,\\d{3})+|\\d+)';
+const NOTE_GOODFIRE = new RegExp(`^(.+?) covers? only the ${NUM} of ${NUM} communities whose detail files are mirrored(?: \\(${NUM} more have no detail file in the release\\))?; a complete answer needs the detail files of all communities, and mirroring all of them is the operator's decision \\(on the command line\\) and needs Goodfire's consent\\.?$`);
+const NOTE_LOCAL = new RegExp(`^(.+?) covers? only the ${NUM} of ${NUM} communities whose detail files can be read in this local release; the others need the release built again \\(\`communities local build\`\\)\\.?$`);
+const SEED_RE = /^random order, seed (\d{1,15}); add seed:\1 to (?:the query to page through or repeat this order|repeat it)\.?$/i;
+// Why a list of similar communities is empty (X-NC-Note of api/v1/similar; service.py,
+// similar_with_note), with the remark of a release without labels at its end, or not.
+const SIMILAR_NOTES = [
+  [/^community (\d{1,12}) has no label or description to compare \(similarity compares their words\)$/, 'similar.noWords'],
+  [/^no other community's label or description shares a word with those of community (\d{1,12})$/, 'similar.noShared'],
+  [/^no community's label or description shares a word with this text()$/, 'similar.noSharedText'],
+];
+const UNLABELLED_RELEASE = '; the communities of this release are unlabelled, so there is nothing to compare yet';
 const NOTE_WHAT = {
   'prompt search': 'note.prompts', 'neuron look-ups': 'note.neurons', 'neuron look-up': 'note.neurons',
   'neuron filters': 'note.neuronFilters', 'neuron filter': 'note.neuronFilters', overlaps: 'note.overlaps',
 };
 
 /**
- * A note of the server (English) in the interface language, where its form is known; the
- * server's own words otherwise (never a sentence half in German, half in English).  `local`: the
- * server serves a local release, whose detail files are in its directory rather than mirrored.
+ * A note of the server (English) in the interface language, where its wording is known (the seed of a
+ * random order, why no community is similar, the coverage notes above, each whole); the server's own
+ * words otherwise: never a sentence half in German, half in English, and nothing of it left out.
  */
-export function serverNote(text, { local = false } = {}) {
-  const seed = SEED_RE.exec(String(text || ''));
+export function serverNote(text) {
+  const s = String(text || '');
+  const seed = SEED_RE.exec(s);
   if (seed) return t('note.seed', { seed: seed[1] }); // a string: a seed is not written as 650,704
-  const m = NOTE_RE.exec(String(text || ''));
-  const what = m && NOTE_WHAT[m[1].trim().toLowerCase()];
-  if (!what) return String(text || '');
-  const num = (s) => Number(String(s).replace(/[^\d]/g, ''));
-  return t(local ? 'note.partialLocal' : 'note.partial', { what: t(what), n: num(m[2]), total: num(m[3]) });
+  const bare = s.endsWith(UNLABELLED_RELEASE) ? s.slice(0, -UNLABELLED_RELEASE.length) : s;
+  for (const [re, key] of SIMILAR_NOTES) {
+    const sim = re.exec(bare);
+    if (sim) return bare === s ? t(key, { id: sim[1] }) : `${t(key, { id: sim[1] })} ${t('similar.unlabelled')}`;
+  }
+  const goodfire = NOTE_GOODFIRE.exec(s);
+  const local = goodfire ? null : NOTE_LOCAL.exec(s);
+  const m = goodfire || local;
+  const whatKey = m && Object.hasOwn(NOTE_WHAT, m[1]) ? NOTE_WHAT[m[1]] : null;
+  if (!whatKey) return s;
+  const num = (v) => Number(String(v).replace(/,/g, ''));
+  const vars = { n: num(m[2]), total: num(m[3]), what: t(whatKey) };
+  if (local) return `${t(vars.n ? 'note.partialLocal' : 'note.partialLocalNone', vars)} ${t('note.partialLocalAdvice')}`;
+  const absent = goodfire[4] != null ? `${t('note.absent', { n: num(goodfire[4]) })} ` : '';
+  return `${t(vars.n ? 'note.partial' : 'note.partialNone', vars)} ${absent}${t('note.partialAdvice')}`;
 }

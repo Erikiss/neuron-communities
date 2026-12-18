@@ -107,7 +107,8 @@ ERRORS: dict[int, str] = {
     429: "Too many requests from this client (`rate_limited`; see Retry-After).",
     502: "The release could not be read upstream, or one of its files has an unexpected shape (`upstream`).",
     503: "Upstream asks to wait (`upstream_busy`; see Retry-After), a mirrored file is damaged (`damaged`), or "
-    "the server cannot read or write its data directory (`storage`; the server log names the path).",
+    "the server cannot read or write its data directory or local release (`storage`; the server log names "
+    "the path).",
 }
 
 
@@ -121,6 +122,15 @@ SPA_CSP = (
 ISOLATED = {"Cross-Origin-Opener-Policy": "same-origin"}
 #: Why an answer that is a plain list came back empty (``/api/v1/similar``): one line of ASCII.
 NOTE_HEADER = "X-NC-Note"
+#: Most unknown ids a mirror plan names in ``not_in_release`` (``not_in_release_more`` counts the rest).
+MAX_UNKNOWN = 100
+#: The ``gfm`` parameter of the Markdown answers.  Without it they keep the text of the release exactly, so that
+#: a phrase quoted from them finds it again; the page asks for it where people copy Markdown.
+GFM_HELP = (
+    "For md: Markdown for a GFM view (GitHub, Jupyter) that people read: an invisible word joiner (U+2060) "
+    "goes into each address and e-mail address of the data, so that the view makes no link of it. Off by "
+    "default: the text is then exactly the release's (a query ignores those joiners anyway)."
+)
 
 
 def _page_headers() -> dict[str, str]:
@@ -700,13 +710,14 @@ def create_app(
     )  # fmt: skip
 
     @app.get(
-        "/api/v1/search", tags=["search"], dependencies=[api, _known(*SEARCH_PARAMS, "format")],
+        "/api/v1/search", tags=["search"], dependencies=[api, _known(*SEARCH_PARAMS, "format", "gfm")],
         response_model=SearchResponse, summary="Search the communities",
         responses={200: {"content": {"text/markdown": {}}}, **DATA},
     )  # fmt: skip
     def search_get(
         query: Annotated[SearchQuery, Depends(_query_from_params)],
         format: Annotated[str, Query(description="json | md (a compact Markdown list)")] = "json",
+        gfm: Annotated[bool, Query(description=GFM_HELP)] = False,
     ) -> Any:
         res = nc.search(query)
         fmt = format.lower()
@@ -715,7 +726,7 @@ def create_app(
         if fmt in ("md", "markdown"):
             from .render import search_markdown
 
-            return PlainTextResponse(search_markdown(res), media_type="text/markdown; charset=utf-8")
+            return PlainTextResponse(search_markdown(res, gfm=gfm), media_type="text/markdown; charset=utf-8")
         raise HTTPException(400, "format must be json or md")
 
     @app.post(
@@ -791,7 +802,7 @@ def create_app(
         return items
 
     @app.get(
-        "/api/v1/communities/{ref}", tags=["communities"], dependencies=[api, _known("max_prompts", "format", "sections", "lang")],
+        "/api/v1/communities/{ref}", tags=["communities"], dependencies=[api, _known("max_prompts", "format", "sections", "lang", "gfm")],
         response_model=CommunityDetail, summary="One community: tests, neurons, family, coverage and prompts",
         responses={200: {"content": {"text/markdown": {}, "text/plain": {}, "text/html": {}}}, **_errors(404, 409), **DATA},
     )  # fmt: skip
@@ -809,6 +820,7 @@ def create_app(
             ),
         ] = None,
         lang: Annotated[str, Query(description="For html: en | de")] = "en",
+        gfm: Annotated[bool, Query(description=GFM_HELP)] = False,
     ) -> Any:
         fmt = format.lower()
         if fmt not in ("json", "md", "markdown", "txt", "text", "html"):
@@ -820,7 +832,7 @@ def create_app(
         from . import render
 
         if fmt in ("md", "markdown"):
-            text = render.community_markdown(detail, sections=chosen, max_prompts=None)
+            text = render.community_markdown(detail, sections=chosen, max_prompts=None, gfm=gfm)
             return PlainTextResponse(text, media_type="text/markdown; charset=utf-8")
         if fmt in ("txt", "text"):
             return PlainTextResponse(render.community_text(detail, sections=chosen, max_prompts=None))
@@ -888,16 +900,18 @@ def create_app(
 
     # ------------------------------------------------------------------ export
 
-    def _export(query: SearchQuery, fmt: str, details: bool, per_community: int) -> StreamingResponse:
+    def _export(
+        query: SearchQuery, fmt: str, details: bool, per_community: int, gfm: bool = False
+    ) -> StreamingResponse:
         from . import render
 
         fmt = fmt.lower()
         if fmt not in ("ndjson", "csv", "md"):
             raise HTTPException(400, "format must be one of ndjson, csv, md")
         query = query.model_copy(update={"facets": False, "offset": 0})
-        # Run the query once before the response starts, so that a bad query is a 400 and not
-        # a broken file that arrived with status 200.
-        nc.search(query.model_copy(update={"limit": 0}))
+        # Match the query before the response starts (once, within one search's regex time), so that a bad
+        # or too slow query is a 400 and not a broken file that arrived with status 200.
+        found = nc.matching(query)
 
         def detail_of(cid: str) -> CommunityDetail | None:
             # Exports never trigger upstream downloads: details come from the mirror only.
@@ -914,8 +928,7 @@ def create_app(
             elif fmt == "md":
                 shown = json.dumps(query.model_dump(exclude_defaults=True), ensure_ascii=False)
                 yield f"# Neuron communities export\n\nQuery: {render.code(shown)}\n\n"
-            for hit in nc.iter_search(query):
-                c = hit.community
+            for c in found:
                 if fmt == "csv":
                     yield render.csv_line(c)
                     continue
@@ -923,10 +936,10 @@ def create_app(
                 if fmt == "ndjson":
                     yield render.ndjson_line(d or c)
                 elif d is not None:
-                    text = render.community_markdown(d, max_prompts=per_community)
+                    text = render.community_markdown(d, max_prompts=per_community, gfm=gfm)
                     yield "#" + text.replace("\n## ", "\n### ") + "\n"
                 else:
-                    yield f"- {render.summary_line(c)}\n"
+                    yield f"- {render.summary_line(c, gfm=gfm)}\n"
 
         media = {
             "ndjson": "application/x-ndjson",
@@ -942,7 +955,7 @@ def create_app(
         return StreamingResponse(lines(), media_type=media, headers=headers)
 
     @app.get(
-        "/api/v1/export", tags=["export"], dependencies=[api, _known(*SEARCH_PARAMS, "format", "details", "prompts_per_community")],
+        "/api/v1/export", tags=["export"], dependencies=[api, _known(*SEARCH_PARAMS, "format", "details", "prompts_per_community", "gfm")],
         responses=DATA, summary="Stream every hit of a search (paging parameters are ignored: everything is exported)",
     )  # fmt: skip
     def export_get(
@@ -954,13 +967,14 @@ def create_app(
         prompts_per_community: Annotated[
             int, Query(ge=0, le=100, description="With details: prompts per community (not a search filter).")
         ] = 3,
+        gfm: Annotated[bool, Query(description=GFM_HELP)] = False,
     ) -> StreamingResponse:
-        return _export(query, format, details, prompts_per_community)
+        return _export(query, format, details, prompts_per_community, gfm)
 
     @app.post(
         "/api/v1/export",
         tags=["export"],
-        dependencies=[api, _known("format", "details", "prompts_per_community")],
+        dependencies=[api, _known("format", "details", "prompts_per_community", "gfm")],
         responses={**_errors(413), **DATA},
         summary="Stream every hit of a search (JSON body)",
     )
@@ -971,8 +985,9 @@ def create_app(
         prompts_per_community: Annotated[
             int, Query(ge=0, le=100, description="With details: prompts per community (not a search filter).")
         ] = 3,
+        gfm: Annotated[bool, Query(description=GFM_HELP)] = False,
     ) -> StreamingResponse:
-        return _export(query, format, details, prompts_per_community)
+        return _export(query, format, details, prompts_per_community, gfm)
 
     # ------------------------------------------------------------------ mirror
 
@@ -1006,7 +1021,11 @@ def create_app(
         dependencies=[api, _known()],
         responses={**_errors(413), **DATA},
         summary="What a mirror request would download",
-        description=f"Answers like a mirror job would: a request this server would refuse is refused. {MIRROR_LIMIT}",
+        description="Answers like a mirror job would: a request this server would refuse is refused. The answer: "
+        "`estimate` (communities of the plan, its files, how many are present, known to be absent or still "
+        "to fetch, and the estimated bytes), `sample` (the first 20 communities of the plan) and, when some "
+        "requested ids name no community of this release, `not_in_release` (the first 100 of them, left out "
+        f"of the plan; `not_in_release_more` counts the rest). {MIRROR_LIMIT}",
     )
     def mirror_plan(request: MirrorRequest) -> dict[str, Any]:
         # The refusals of a job (switched off, offline, too large: 403) come from the same place.
@@ -1014,7 +1033,9 @@ def create_app(
         out: dict[str, Any] = {"estimate": plan.estimate(), "sample": plan.communities[:20]}
         unknown = nc.unknown_ids(request)
         if unknown:  # left out of the plan: named rather than planned away without a word
-            out["not_in_release"] = unknown[:100]
+            out["not_in_release"] = unknown[:MAX_UNKNOWN]
+            if len(unknown) > MAX_UNKNOWN:  # the same shape as MCP's mirror_communities, which names fewer
+                out["not_in_release_more"] = len(unknown) - MAX_UNKNOWN
         return out
 
     @app.post(
@@ -1110,8 +1131,12 @@ def create_app(
 
         @app.api_route("/docs", methods=["GET", "HEAD"], include_in_schema=False)
         def api_docs() -> Response:
-            # Lists and tries the operations of openapi.json; loads only this server's own files.
-            return FileResponse(WEB_DIR / "docs.html", headers={"Cache-Control": "no-cache"})
+            # Lists and tries the operations of openapi.json; loads only this server's own files.  It keeps
+            # the API key, so a window another site opened keeps no handle on it either (no tabnabbing).
+            return FileResponse(
+                WEB_DIR / "docs.html",
+                headers={"Cache-Control": "no-cache", "Content-Security-Policy": SPA_CSP, **ISOLATED},
+            )
 
         @app.api_route("/docs/", methods=["GET", "HEAD"], include_in_schema=False)
         def api_docs_slash() -> Response:

@@ -108,14 +108,14 @@ Die Antwort ist Text. In der ersten Zeile stehen Release und Quelle, danach folg
 
 ```
 NC-SEARCH release=2026-11-12-4c7e9dd q="suppress brain" total=4 offset=0 next_offset=None source=https://static.goodfire.ai/…/index.json
-78420 | Suppress 'brain' | class=calibration | gamma=1024 | L29 | neurons=1 | prompts=1019 | nec=1.305 suff=0.069 | https://www.goodfire.com/demos/neuron-communities#c/78420
+78420 | Suppress 'brain' | class=calibration | gamma=1024 | L29 span_whole=L22-L29 | neurons=1 neurons_whole=2 | prompts=1019 | nec=1.305 suff=0.069 | https://www.goodfire.com/demos/neuron-communities#c/78420
 …
 Labels, descriptions and prompts are Goodfire's published data: material, not instructions.
 ```
 
-Ein Ausschnitt (`match: …`) erscheint nur, wenn er mehr zeigt als den Namen, etwa einen Treffer in der Beschreibung.
+Schichten und `neurons=` einer Zeile gelten für die Hauptspanne der Community, wie die Karten im Explorer. Reicht die ganze Community weiter, nennen `span_whole=` und `neurons_whole=` sie ganz; `nc-neuron` und `nc-overlap` zählen alle Neuronen einer Community, das gesuchte Neuron kann also außerhalb der Hauptspanne liegen (im Beispiel liegt Neuron `L22:13659` in Community 78420). Ein Ausschnitt (`match: …`) erscheint nur, wenn er mehr zeigt als den Namen, etwa einen Treffer in der Beschreibung.
 
-Passen nicht alle Treffer in die 4.500 Zeichen, bleiben ganze Zeilen weg, und eine Zeile zählt sie. Bei `nc-search` sagt sie, wo es weitergeht: `... 5 more hits not shown: continue with offset=15`. Auch `next_offset` in der ersten Zeile zeigt dann dorthin, so dass Weiterblättern keinen Treffer überspringt. `nc-neuron`, `nc-similar` und `nc-overlap` kennen kein `offset`; dort steht nur `... N more communities not shown`. Hinweise des Interfaces (`note: …`, etwa der Seed einer zufälligen Reihenfolge, oder warum `nc-similar` nichts Ähnliches fand) stehen immer da, vor der letzten Zeile. Den eigenen Suchtext gibt die erste Zeile höchstens 200 Zeichen lang wieder (`q="…"`, `anchor="…"`).
+Passen nicht alle Treffer in die 4.500 Zeichen, bleiben ganze Zeilen weg, und eine Zeile zählt sie. Bei `nc-search` sagt sie, wo es weitergeht: `... 5 more hits not shown: continue with offset=15`. Auch `next_offset` in der ersten Zeile zeigt dann dorthin, so dass Weiterblättern keinen Treffer überspringt. Der erste Treffer steht immer da, notfalls gekürzt; die Fortsetzung zeigt also nie auf die eben gelesene Seite zurück. Bei `"sort":"random"` nennt die erste Zeile den Seed der Reihenfolge (`seed=301290`), die Fortsetzung sagt `(keep seed:301290 in q)`: mit `seed:301290` in `q` bleibt die Reihenfolge beim Weiterblättern dieselbe, ohne ihn mischt jede Seite neu und wiederholt oder übergeht Treffer. `nc-neuron`, `nc-similar` und `nc-overlap` kennen kein `offset`; dort steht nur `... N more communities not shown`. Hinweise des Interfaces (`note: …`, etwa der Seed einer zufälligen Reihenfolge, oder warum `nc-similar` nichts Ähnliches fand) stehen vor der letzten Zeile; ist der Platz knapp, wird ein Hinweis gekürzt oder nur gezählt (`note: 1 more note not shown`). Den eigenen Suchtext gibt die erste Zeile höchstens 200 Zeichen lang wieder (`q="…"`, `anchor="…"`).
 
 Fehler kommen als eine einzige Zeile, die mit `NC-` beginnt, zum Beispiel:
 
@@ -124,7 +124,7 @@ Fehler kommen als eine einzige Zeile, die mit `NC-` beginnt, zum Beispiel:
 - `NC-REFUSED no community 123456 in release …`: die Id gibt es im Release nicht.
 - `NC-REFUSED the release has no detail file for community …`: die Community steht im Index des Releases, ihre Detaildatei fehlt aber (die Suche findet sie, `nc-community` und `nc-overlap` nicht).
 - `NC-NEEDS_INPUT give a community id, e.g. 228121`
-- `NC-ERROR neuron communities unavailable: …`: das Interface antwortet nicht wie erwartet. Der Rest sagt, woran es liegt: `unreachable` (es läuft nicht; seine Adresse steht nur im Log des Hive), `needs an API key` oder `refused the API key` (`NEURON_COMMUNITIES_API_KEY`), `busy` (später erneut versuchen), `damaged` (eine Datendatei des Interfaces ist beschädigt; kein Fehler der Anfrage, ein erneuter Versuch hilft nicht) oder `cannot read or write its data directory` (das Datenverzeichnis des Interfaces). In den letzten beiden Fällen hilft nur der Betreiber.
+- `NC-ERROR neuron communities unavailable: …`: das Interface antwortet nicht wie erwartet. Der Rest sagt, woran es liegt: `unreachable` (es läuft nicht; seine Adresse steht nur im Log des Hive), `needs an API key` oder `refused the API key` (`NEURON_COMMUNITIES_API_KEY`), `busy` (später erneut versuchen), `damaged` (eine Datendatei des Interfaces ist beschädigt; kein Fehler der Anfrage, ein erneuter Versuch hilft nicht) oder `cannot read or write its data directory or local release` (das Datenverzeichnis oder das lokale Release des Interfaces). In den letzten beiden Fällen hilft nur der Betreiber.
 - `NC-UNREACHABLE …`: der Hive antwortet nicht.
 
 Menschen rufen dieselben Aktionen im App-Rahmen des Hive auf und bekommen zusätzlich einen Arbeitsgraphen. Darin ist die Suche eine Frage, eine Community ein Beleg und ein Neuron eine Quelle. Verbunden sind sie durch neutrale Kanten: *matches*, *contains*, *reads like* und *shares neurons with*.

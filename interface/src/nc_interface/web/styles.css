@@ -303,6 +303,38 @@ kbd,
   top: 0;
 }
 
+/* index.html's note for a page whose scripts did not run.  boot.js marks the page (.js) before the
+   first paint and app.js removes the note first thing: while the scripts load, it takes no room and
+   stays out of sight; should they never run (a module the browser refused or could not load), it
+   shows after a while.  Without scripting it stays hidden: the noscript note says what to do. */
+.boot-fallback {
+  max-width: 720px;
+  margin: 24px auto;
+}
+
+.js .boot-fallback {
+  visibility: hidden;
+  max-height: 0;
+  overflow: hidden;
+  margin: 0 auto;
+  animation: boot-fallback 0s 8s forwards;
+}
+
+@keyframes boot-fallback {
+  to {
+    visibility: visible;
+    max-height: none;
+    overflow: visible;
+    margin: 24px auto;
+  }
+}
+
+@media (scripting: none) {
+  .boot-fallback {
+    display: none;
+  }
+}
+
 .icon {
   flex: none;
   vertical-align: middle;
@@ -1181,6 +1213,11 @@ kbd {
   color: var(--ink);
 }
 
+/* "Main span:" and "Whole community:" where a card shows both (a neuron look-up, a neuron filter) */
+.card-stats-label {
+  font-weight: 600;
+}
+
 .card-strip {
   display: flex;
   align-items: center;
@@ -1347,6 +1384,47 @@ kbd {
   font-size: 0.88rem;
   max-width: min(420px, calc(100vw - 32px));
   cursor: pointer;
+}
+
+/* a message that stays until closed (a frame that does not let the page open a tab or print) */
+.toast-sticky {
+  cursor: default;
+  align-items: flex-start;
+}
+
+.toast-body {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.toast-body p {
+  margin: 0;
+}
+
+.toast-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.toast-address {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+}
+
+.toast .toast-close {
+  width: 28px;
+  height: 28px;
+  margin: -4px -6px 0 0;
+  color: inherit;
+}
+
+.toast .toast-close:hover {
+  background: color-mix(in srgb, currentColor 16%, transparent);
+  color: inherit;
 }
 
 .toast-error {
@@ -2694,6 +2772,11 @@ kbd {
     animation: none !important;
     transition: none !important;
     scroll-behavior: auto !important;
+  }
+
+  /* no motion: it only shows index.html's note for a page whose scripts did not run */
+  .js .boot-fallback {
+    animation: boot-fallback 0s 8s forwards !important;
   }
 }
 

@@ -66,7 +66,7 @@ import threading
 import time
 import zlib
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -131,6 +131,22 @@ _RESERVED_PORTS = frozenset({8080, 9000, 6000, 3453})
 _MCP_HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 #: Table columns of :func:`rows` (an empty table keeps them too).
 _COLUMNS = ("id", "name", "class", "gamma", "neurons", "span", "prompts", "nec", "suff", "mirrored")
+#: The same for a neuron or overlap report, which counts every neuron of a community: the main span's columns
+#: say so, and all of the community follows (as on the command line and the web page).
+_WHOLE_COLUMNS = (
+    "id",
+    "name",
+    "class",
+    "gamma",
+    "span neurons",
+    "main span",
+    "all neurons",
+    "all layers",
+    "prompts",
+    "nec",
+    "suff",
+    "mirrored",
+)
 #: Largest file :func:`restore` takes from an archive (compressed, and once unpacked).  The biggest
 #: file of a release, index.json, is about 0.4 MB packed and 2 MB unpacked.
 _MAX_MEMBER_BYTES = 64 * 1024 * 1024
@@ -162,12 +178,22 @@ def settings_for_notebook(**overrides: Any) -> Settings:
     In Colab the mirror lives on the session's own disk (:data:`COLAB_DATA_DIR`)
     unless ``NC_DATA_DIR`` names another place.  ``local=DIR`` (or
     ``local_release=DIR``) serves the local release in that directory, and
-    ``local=None`` Goodfire's release even when ``NC_LOCAL_RELEASE`` names one.
+    ``local=None`` Goodfire's release even when ``NC_LOCAL_RELEASE`` names one;
+    so does ``release_url=URL``.  The release a call names wins over the one in
+    the environment, where an earlier call left its own for shell commands.
     """
     if "local" in overrides:
         overrides["local_release"] = overrides.pop("local")
-    goodfire = "local_release" in overrides and not str(overrides["local_release"] or "").strip()
-    settings = Settings.from_env(local_release=not goodfire)
+    local = str(overrides.get("local_release") or "").strip()
+    url = str(overrides.get("release_url") or "").strip()
+    if local and url:
+        raise ValueError(
+            "local= and release_url= name two releases, and one process serves one: give only one of them "
+            "(local=None: Goodfire's release)"
+        )
+    settings = Settings.from_env(local_release="local_release" not in overrides and not url)
+    if local and settings.release_url:  # a release URL of the environment gives way to the local release
+        settings = replace(settings, release_url=None)
     if in_colab() and not os.environ.get("NC_DATA_DIR", "").strip():
         settings = settings.with_overrides(data_dir=COLAB_DATA_DIR)
     return settings.with_overrides(**overrides) if overrides else settings
@@ -244,8 +270,9 @@ def open_communities(**settings: Any) -> Communities:
 
     Shell commands in the notebook (``!communities search ...``) get the same
     release: ``NC_LOCAL_RELEASE`` is set for this process to a local release and
-    removed for Goodfire's (so later services, too, keep the release until
-    ``local=`` names another; ``local=None`` is Goodfire's).  In Colab,
+    removed for Goodfire's, and ``NC_RELEASE_URL`` names a release URL given
+    here (so later services, too, keep the release until ``local=`` or
+    ``release_url=`` names another; ``local=None`` is Goodfire's).  In Colab,
     ``NC_DATA_DIR`` is also set when it is unset, so that they use the same mirror.
     """
     global _nc
@@ -264,6 +291,10 @@ def _hand_to_shell(settings: Settings) -> None:
         os.environ.pop("NC_RELEASE_URL", None)  # a local release excludes a release URL
     else:
         os.environ.pop("NC_LOCAL_RELEASE", None)
+        if settings.release_url:  # as `communities serve` hands on --release-url
+            os.environ["NC_RELEASE_URL"] = settings.release_url
+        else:
+            os.environ.pop("NC_RELEASE_URL", None)
 
 
 def _service(nc: Communities | None) -> Communities:
@@ -659,12 +690,16 @@ def _refresh(base: Path) -> None:
 
 
 def _markdown(text: str) -> Any:
-    """IPython's Markdown display object, or the text itself without IPython."""
+    """IPython's Markdown display object, or the text itself without IPython (for a terminal).  Either way the
+    control and bidi characters of the data are shown as ``⟨U+202E⟩``, as on the web page: a raw U+202E would
+    turn a label and the rest of its line around, an escape code would act in a terminal."""
+    from .render import show_controls, terminal_safe
+
     try:
         from IPython.display import Markdown
     except ImportError:
-        return text
-    return Markdown(text)
+        return terminal_safe(text)
+    return Markdown(show_controls(text))
 
 
 def show_community(
@@ -674,7 +709,8 @@ def show_community(
     max_prompts: int | None = 5,
     nc: Communities | None = None,
 ) -> Any:
-    """A community as a Markdown document in the cell output (the same document as ``?format=md``).
+    """A community as a Markdown document in the cell output (the document of ``?format=md&gfm=true``, its
+    control and bidi characters shown as ``⟨U+202E⟩``).
 
     ``ref`` is an id (fetched once if it is not mirrored yet) or what
     ``nc.community(...)`` returned; ``sections`` picks some of overview, tests,
@@ -729,9 +765,14 @@ def rows(result: Any) -> list[dict[str, Any]]:
     of communities.  Columns: id, name, class, gamma, neurons and span (of the
     main span), prompts explained, median KL of the necessity and sufficiency
     tests, ``score`` where there is one, and whether the detail file is mirrored.
+
+    A neuron or overlap report counts every neuron of a community, also those outside its main span: its
+    rows name the main span's columns ``span neurons`` and ``main span`` and add ``all neurons`` and
+    ``all layers`` (the whole community), so that a row never seems to leave out the neuron asked about.
     """
     from .render import span_text
 
+    whole = _whole(result)
     out: list[dict[str, Any]] = []
     for item in _items(result):
         extra: dict[str, Any] = {}
@@ -744,14 +785,25 @@ def rows(result: Any) -> list[dict[str, Any]]:
             extra.update(shared=item.shared, jaccard=item.jaccard, containment=item.containment)
         if not isinstance(c, CommunitySummary):
             raise TypeError(f"cannot make a table row of {type(item).__name__}")
+        span = span_text(c.layer_min, c.layer_max)
+        if whole:
+            total = c.total
+            reach = None if total.layer_min is None else span_text(total.layer_min, total.layer_max)
+            counts = {
+                "span neurons": c.n_neurons,
+                "main span": span,
+                "all neurons": total.n_neurons,
+                "all layers": reach,
+            }
+        else:
+            counts = {"neurons": c.n_neurons, "span": span}
         out.append(
             {
                 "id": c.id,
                 "name": c.name,
                 "class": c.class_id,
                 "gamma": c.gamma,
-                "neurons": c.n_neurons,
-                "span": span_text(c.layer_min, c.layer_max),
+                **counts,
                 "prompts": c.n_prompts,
                 "nec": c.nec_med,
                 "suff": c.suff_med,
@@ -762,6 +814,11 @@ def rows(result: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _whole(result: Any) -> bool:
+    """Whether ``result`` counts every neuron of its communities (a neuron or overlap report)."""
+    return isinstance(result, (NeuronReport, OverlapReport, Neighbour))
+
+
 def table(result: Any) -> Any:
     """:func:`rows` as a pandas DataFrame (Colab has pandas); without pandas, the rows themselves."""
     data = rows(result)
@@ -769,7 +826,8 @@ def table(result: Any) -> Any:
         import pandas as pd
     except ImportError:
         return data
-    return pd.DataFrame(data) if data else pd.DataFrame(columns=list(_COLUMNS))
+    columns = _WHOLE_COLUMNS if _whole(result) else _COLUMNS
+    return pd.DataFrame(data) if data else pd.DataFrame(columns=list(columns))
 
 
 # --------------------------------------------------------------------------- mirror, export, download
@@ -886,7 +944,7 @@ def export(
     if kind not in ("csv", "ndjson", "md"):
         raise ValueError(f"format must be one of csv, ndjson, md (got {kind!r})")
     q = SearchQuery(q=query, facets=False)
-    nc.search(q.model_copy(update={"limit": 0}))  # a bad query is an error here, not a broken file
+    found = nc.matching(q)  # matched once: a bad (or too slow) query is an error here, not a broken file
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(path.name + ".part")
     count = 0
@@ -896,8 +954,7 @@ def export(
                 fh.write(render.csv_header())
             elif kind == "md":
                 fh.write(f"# Neuron communities export\n\nQuery: {render.code(query or '(all)')}\n\n")
-            for hit in nc.iter_search(q):
-                c = hit.community
+            for c in found:
                 count += 1
                 if kind == "csv":
                     fh.write(render.csv_line(c))

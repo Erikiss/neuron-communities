@@ -21,6 +21,7 @@ import gzip
 import hashlib
 import html
 import json
+import logging
 import math
 import os
 import re
@@ -40,6 +41,8 @@ from urllib.parse import urlsplit
 import httpx
 
 from .config import ALLOWED_RELEASE_HOSTS, KNOWN_RELEASE_URL, PAGE_URL, Settings, release_id
+
+_log = logging.getLogger("nc_interface")
 
 # --------------------------------------------------------------------------- paths
 
@@ -115,8 +118,9 @@ class Refused(PermissionError):
     """
 
 
-#: What a client learns when the server cannot read or write its data directory (the path goes to the log).
-STORAGE_TROUBLE = "the server cannot read or write its data directory; see the server log"
+#: What a client learns when the server cannot read or write its data directory, or the directory of the local
+#: release it serves (the path goes to the log).
+STORAGE_TROUBLE = "the server cannot read or write its data directory or local release; see the server log"
 
 
 class Cancelled(CommunitiesError):
@@ -199,6 +203,12 @@ class FileInfo:
 _DAMAGED = (EOFError, zlib.error, gzip.BadGzipFile)
 
 
+def _read_only(exc: sqlite3.OperationalError) -> bool:
+    """Whether SQLite refused to write because the database (or its directory) is read-only."""
+    name = getattr(exc, "sqlite_errorname", "")  # Python 3.11+
+    return name.startswith("SQLITE_READONLY") if name else "readonly" in str(exc).lower()
+
+
 def _json_like(raw: bytes) -> bool:
     """A cheap test that ``raw`` is a JSON object or array (catches HTML pages and cut-off bodies)."""
     body = raw.strip().removeprefix(b"\xef\xbb\xbf").strip()
@@ -212,6 +222,10 @@ class Store:
     present is checked against its recorded size before it is trusted, a file
     on disk that it does not know is checked and adopted, and a damaged
     manifest is set aside and rebuilt.
+
+    A directory this process may not write (a finished mirror on a read-only mount) is read through a copy
+    of its manifest in memory (``read_only``): what the process learns stays in memory, and storing a file
+    fails as the directory says.
     """
 
     def __init__(self, root: Path):
@@ -220,18 +234,26 @@ class Store:
         self.files_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self.rebuilt_from: str | None = None  # name of a damaged manifest that was set aside
+        self.read_only = False  # the manifest is a copy in memory (see :meth:`_manifest_in_memory`)
         self._adopting: dict[str, threading.Lock] = {}
         self._db = self._open_manifest()
 
     def _open_manifest(self) -> sqlite3.Connection:
         path = self.root / "manifest.sqlite"
-        db = sqlite3.connect(path, check_same_thread=False, timeout=30)
+        try:
+            db = sqlite3.connect(path, check_same_thread=False, timeout=30)
+        except sqlite3.OperationalError as exc:  # there is none, and it cannot be made here
+            if path.exists() or os.access(self.root, os.W_OK):
+                raise
+            return self._manifest_in_memory(path, exc)
         try:
             self._prepare(db)
             return db
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
             db.close()
-            raise  # locked, disk full, read-only, I/O trouble: a problem of the moment, not of the manifest
+            if _read_only(exc):  # a manifest in WAL mode is written even to be read, unless it is immutable
+                return self._manifest_in_memory(path, exc)
+            raise  # locked, disk full, I/O trouble: a problem of the moment, not of the manifest
         except (
             sqlite3.DatabaseError
         ) as exc:  # not a database, malformed, failed check: the manifest is damaged
@@ -246,6 +268,36 @@ class Store:
         self.rebuilt_from = f"manifest.sqlite.damaged-{stamp} ({damaged})"
         db = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self._prepare(db)
+        return db
+
+    def _manifest_in_memory(self, path: Path, why: Exception) -> sqlite3.Connection:
+        """A copy in memory of the manifest of a directory this process may not write.
+
+        The file is read as immutable (SQLite would otherwise have to write next to a manifest in WAL mode,
+        just to read it); without a usable one the copy starts empty and the files are adopted on demand.
+        """
+        db = sqlite3.connect(":memory:", check_same_thread=False)
+        try:
+            if path.exists():
+                source = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+                try:
+                    source.backup(db)
+                finally:
+                    source.close()
+            self._prepare(db)
+        except sqlite3.DatabaseError as exc:
+            _log.warning("the manifest %s cannot be read (%s): its files are adopted again", path, exc)
+            db.close()
+            db = sqlite3.connect(":memory:", check_same_thread=False)
+            self._prepare(db)
+        _log.warning(
+            "the manifest %s cannot be written (%s): it is read from a copy in memory, and files cannot be "
+            "stored in %s",
+            path,
+            why,
+            self.root,
+        )
+        self.read_only = True
         return db
 
     @staticmethod

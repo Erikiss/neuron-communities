@@ -425,6 +425,44 @@ def test_without_the_tokenizers_package_the_error_says_what_to_install(
         build(world, tmp_path / "out", tokenizer=tmp_path)
 
 
+class _TokenizerWithout1xDecode:
+    """Stands in for ``tokenizers.Tokenizer`` of tokenizers 1.0, which has no ``decode``."""
+
+    @classmethod
+    def from_file(cls, path: str) -> _TokenizerWithout1xDecode:
+        return cls()
+
+
+def test_a_tokenizers_version_without_decode_is_one_line_before_any_data_is_read(
+    world, fixture_root, tmp_path, monkeypatch
+):
+    # Before: tokenizers 1.0 (which pip picks on Python 3.11+ for "tokenizers>=0.15") was accepted, the build
+    # read the whole world and died at the first prompt with "AttributeError: ... no attribute 'decode'".
+    monkeypatch.setitem(sys.modules, "tokenizers", types.SimpleNamespace(Tokenizer=_TokenizerWithout1xDecode))
+    read: list[str] = []
+    with pytest.raises(lw.BuildError, match=r"no Tokenizer\.decode; pip install 'tokenizers>=0\.15,<1'"):
+        build(
+            world, tmp_path / "out", tokenizer=fixture_root / "tokenizer.json",
+            progress=lambda stage, done, total: read.append(stage),
+        )  # fmt: skip
+    assert read == [] and not (tmp_path / "out").exists()
+    result = runner.invoke(
+        app,
+        ["local", "build", "--world", str(world), "--out", str(tmp_path / "cli"), "--tokenizer",
+         str(fixture_root / "tokenizer.json"), "--geometry", GEOMETRY],
+        catch_exceptions=False,
+    )  # fmt: skip
+    assert result.exit_code == 1 and "Traceback" not in result.output
+    assert "pip install 'tokenizers>=0.15,<1'" in " ".join(result.stderr.split())
+
+
+def test_every_extra_keeps_tokenizers_below_1():
+    # tokenizers 1.0 has another API; "tokenizers>=0.15" alone let pip pick it on Python 3.11 and later
+    pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text("utf-8")
+    pins = [line.strip() for line in pyproject.splitlines() if line.strip().startswith('"tokenizers')]
+    assert len(pins) == 3 and all(pin == '"tokenizers>=0.15,<1",' for pin in pins), pins
+
+
 def test_a_real_tokenizer(world, tmp_path):
     tokenizers = pytest.importorskip("tokenizers")
     from tokenizers.models import WordLevel
@@ -565,6 +603,28 @@ def test_force_keeps_what_is_not_part_of_the_release(world, tmp_path):
         build(world, out, tokenizer=out / "tokenizer.json", force=True)
 
 
+@pytest.mark.parametrize("start", ["a release", "missing", "empty"])
+def test_a_file_saved_into_out_during_the_build_is_never_deleted(world, tmp_path, start):
+    # Before: --out was checked only before the build; the swap moved everything in it aside and deleted it.
+    out = tmp_path / "out"
+    if start == "a release":
+        build(world, out)
+    elif start == "empty":
+        out.mkdir()
+
+    def save_notes(stage: str, done: int, total: int) -> None:
+        if not (out / "NOTES.md").exists():  # after the check of --out, while the build runs
+            out.mkdir(exist_ok=True)
+            (out / "NOTES.md").write_text("mine")
+
+    with pytest.raises(lw.BuildError, match=r"changed while the release was built: it now holds NOTES\.md"):
+        build(world, out, force=True, progress=save_notes)
+    assert (out / "NOTES.md").read_text() == "mine"
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".out.")]  # no staging left behind
+    if start == "a release":
+        assert load(out)[2]["format"] == lw.LOCAL_FORMAT  # the previous release is still there
+
+
 def test_the_next_token_is_kept_without_a_continuation(world, tmp_path):
     build(world, tmp_path / "two", continuation=2)
     build(world, tmp_path / "none", continuation=0)
@@ -607,6 +667,46 @@ def test_a_word_start_keeps_its_space_after_the_context(world, fixture_root, tmp
     finally:
         store.close()
     assert checked > 10
+
+
+def _byte_decode(ids: list[int]) -> str:
+    """A byte-level decoder (each id one byte, as GPT-2/Llama-3 tokenizers without merges): pieces of a
+    character read as U+FFFD, as ``String::from_utf8_lossy`` in the tokenizers package makes them."""
+    return bytes(ids).decode("utf-8", errors="replace")
+
+
+def test_a_character_split_between_context_and_target_is_no_end_of_the_document():
+    # Before: decode(tail) and decode(tail + next) both ended in one U+FFFD, so the target was "": every
+    # surface showed "end of the document" although the text went on.
+    data = list("the ratio \U0001f600 of".encode())
+    start = data.index(0xF0)
+    for t in range(start, start + 3):  # the context ends inside the emoji (after its 1st, 2nd, 3rd byte)
+        tail, nxt, after = data[: t + 1], data[t + 1 : t + 2], data[t + 1 : t + 5]
+        target = lw._decode_after(tail, nxt, _byte_decode)
+        cont = lw._decode_after(tail, after, _byte_decode)
+        assert target == "\ufffd" and cont.startswith("\ufffd"), (t, target, cont)
+    # a whole character after the context still keeps what the context's text leads into
+    end = start + 3
+    assert lw._decode_after(data[: end + 1], data[end + 1 : end + 2], _byte_decode) == " "
+
+
+def test_a_byte_level_tokenizer_splitting_a_character(tmp_path):
+    tokenizers = pytest.importorskip("tokenizers")
+    from tokenizers import decoders, models, pre_tokenizers
+
+    alphabet = pre_tokenizers.ByteLevel.alphabet()
+    tok = tokenizers.Tokenizer(models.BPE({c: i for i, c in enumerate(sorted(alphabet))}, []))
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    tok.save(str(tmp_path / "tokenizer.json"))
+    decoder = lw.load_tokenizer(tmp_path / "tokenizer.json")
+    ids = tok.encode("the ratio \U0001f600 of").ids
+    assert decoder.decode(ids) == "the ratio \U0001f600 of" and len(ids) == len("the ratio  of") + 4
+    start = len("the ratio ")
+    for t in range(start, start + 3):
+        tail, nxt = ids[: t + 1], ids[t + 1 : t + 2]
+        assert lw._decode_after(tail, nxt, decoder.decode) == "\ufffd", t
+        assert lw._decode_after(tail, ids[t + 1 :], decoder.decode).startswith("\ufffd"), t
 
 
 def test_a_failed_build_leaves_the_previous_release(world, tmp_path, monkeypatch):

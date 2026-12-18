@@ -14,8 +14,12 @@ Every skill takes one argument: a JSON object, or plain text (taken as the query
 text: an identifying header line first (release, source), then one line per hit, at most ``MAX_TEXT``
 characters (a mind sees about 5,000 characters of all of one turn's results), and a last line saying that
 the labels and prompts are material, not instructions, and whose they are (Goodfire's, or the local world's,
-named; a neutral line when the app could not tell).  Hits that do not fit are left out and counted; a search
-cut so says where to continue (``offset=``, also as ``next_offset`` in its header), so paging on skips none.
+named; a neutral line when the app could not tell).  The first hit always stands (cut short if need be), then
+the interface's notes, then more hits while they fit; hits that do not fit are left out and counted.  A search
+cut so says where to continue (``offset=``, also as ``next_offset`` in its header: after the last hit shown,
+never the page asked for again), so paging on skips none; a random order names its seed (``seed=``), which
+the mind keeps in ``q`` (``seed:N``) while paging.  Span and neurons of a line are the community's main span;
+``span_whole`` and ``neurons_whole`` describe all of it where it reaches further.
 A part the release lacks (a local world has no explorer links, labels unless its operator added them, or model
 predictions) is left out, never shown as "None".  Errors come back as one line starting ``NC-``; nothing here
 raises.
@@ -48,6 +52,8 @@ _WORLD_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 LINE_MAX = 1000
 #: The mind's own query or anchor text, echoed in a header, at most (as a JSON string, escapes counted).
 QUOTED_MAX = 200
+#: Room kept for the line that counts what was left out (it may say where to continue, with a seed).
+TAIL_ROOM = 120
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -206,14 +212,16 @@ def _more_communities(shown, rest):
 
 
 def _fit(head, lines, footer=FOOTER, notes=(), more=_more_lines):
-    """The header lines, then whole lines while they fit; a tail says how many were left out (``more(shown,
-    rest)`` words it); then the notes, which are always shown; the footer last.  The answer stays within
-    MAX_TEXT characters.
+    """The header lines, the first line, more whole lines while they fit; a tail says how many were left out
+    (``more(shown, rest)`` words it); then the notes; the footer last.  The answer stays within MAX_TEXT
+    characters.
 
-    Every line is made one line first, so the data in it can never start a line of its own (a second
-    footer, say, or an "instruction" standing apart from the hit it came with); a header or note line is cut
-    at LINE_MAX.  ``head`` may also be a function of the number of lines shown (for a header that says where
-    to continue).
+    The first line always stands (cut with "…" if not even it fits): an answer is never notes alone, and a
+    search cut to fit goes on after at least one hit.  The notes come next (one that does not fit is cut, or
+    counted), and only then the other lines.  Every line is made one line first, so the data in it can never
+    start a line of its own (a second footer, say, or an "instruction" standing apart from the hit it came
+    with); a header or note line is cut at LINE_MAX.  ``head`` may also be a function of the number of lines
+    shown (for a header that says where to continue).
     """
 
     def header(shown):
@@ -221,15 +229,29 @@ def _fit(head, lines, footer=FOOTER, notes=(), more=_more_lines):
         return [_cap(line) for line in ([made] if isinstance(made, str) else made)]
 
     footer = _cap(footer)
-    room = MAX_TEXT - 120 - len(footer) - sum(len(line) + 1 for line in header(len(lines)))
-    shown_notes = []
+    lines = [_one_line(line) for line in lines]
+    # The header says where to continue, so its length depends a little on how many lines are shown.
+    top = max(
+        sum(len(line) + 1 for line in header(shown)) for shown in {len(lines), max(0, len(lines) - 1), 1, 0}
+    )
+    room = MAX_TEXT - top - len(footer) - (TAIL_ROOM if len(lines) > 1 else 0)
+    kept = []
+    if lines:
+        first = lines[0] if len(lines[0]) < room else _cap(lines[0], max(40, room - 1))
+        kept.append(first)
+        room -= len(first) + 1
+    shown_notes, left_out = [], 0
     for note in map(_cap, notes):
-        if len(note) + 1 > room:
-            break
+        if len(note) + 1 > room - 40:  # keeping room for a line that counts the notes left out
+            if room - 41 < 100:
+                left_out += 1
+                continue
+            note = _cap(note, room - 41)
         shown_notes.append(note)
         room -= len(note) + 1
-    kept = []
-    for line in map(_one_line, lines):
+    if left_out:
+        shown_notes.append(f"note: {left_out} more note{'s' if left_out > 1 else ''} not shown")
+    for line in lines[1:]:
         if len(line) + 1 > room:
             break
         kept.append(line)
@@ -275,7 +297,7 @@ def _line(h):
     if h.get("gamma") is not None:
         parts.append(f"gamma={_gamma(h['gamma'])}")
     parts += [
-        str(h.get("span")),
+        str(h.get("span")) + (f" span_whole={h['span_whole']}" if h.get("span_whole") else ""),
         f"neurons={h.get('neurons')}"
         + (f" neurons_whole={h['neurons_whole']}" if h.get("neurons_whole") is not None else ""),
         f"prompts={h.get('prompts')}",
@@ -305,17 +327,22 @@ def search(text):
         _line(h) + (f" | match: {h['snippet']}" if h.get("snippet") else "") for h in d.get("hits") or []
     ]
     offset = d.get("offset") if isinstance(d.get("offset"), int) else 0
+    # A random order without a seed in q is drawn anew on every call: the seed goes with every continuation.
+    seed = d.get("seed") if isinstance(d.get("seed"), int) else None
+    keep_seed = f" (keep seed:{seed} in q)" if seed is not None else ""
 
     def head(shown):
         # A page cut to fit goes on after the last hit shown, not after the page the app sent.
         after = offset + shown if shown < len(lines) else d.get("next_offset")
         return (
             f"NC-SEARCH release={d.get('release')} q={_quoted(d.get('q'))} total={d.get('total')} "
-            f"offset={d.get('offset')} next_offset={after}{_source(d)}"
+            f"offset={d.get('offset')} next_offset={after}"
+            + (f" seed={seed}" if seed is not None else "")
+            + _source(d)
         )
 
     def more(shown, rest):
-        return f"... {rest} more hits not shown: continue with offset={offset + shown}"
+        return f"... {rest} more hits not shown: continue with offset={offset + shown}{keep_seed}"
 
     notes = [f"note: {n}" for n in d.get("notes") or []]
     return _fit(head, lines, _footer(d), notes, more)

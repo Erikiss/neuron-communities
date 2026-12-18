@@ -346,7 +346,9 @@ class LocalSource:
             real = path.resolve(strict=True)
         except FileNotFoundError:
             return None
-        except (OSError, RuntimeError) as exc:  # a loop of links, no permission
+        except PermissionError:  # this server's user may not enter the directory: storage trouble, no link
+            raise
+        except (OSError, RuntimeError) as exc:  # a loop of links
             raise self._outside(relpath) from exc
         if real.parent != home:
             raise self._outside(relpath)
@@ -375,6 +377,8 @@ class LocalSource:
             fd = os.open(real, flags)
         except FileNotFoundError:
             return None
+        except PermissionError:  # this server's user may not read it (in Docker: uid 10001): storage trouble
+            raise
         except OSError as exc:  # ELOOP: replaced by a link since it was resolved
             raise self._outside(relpath) from exc
         with os.fdopen(fd, "rb") as fh:
@@ -562,6 +566,9 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
     except DamagedFile as exc:
         problem(str(exc))
         return report
+    except OSError as exc:  # no permission: what the server would report as storage trouble
+        problem(f"{_INDEX} cannot be read: {exc.strerror or exc}")
+        return report
     if not isinstance(index, dict) or not isinstance(index.get("communities"), list):
         problem(f"{_INDEX} has no 'communities' list")
         return report
@@ -585,7 +592,11 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
         for h in manifest.get("hubs") or []
         if isinstance(h, dict) and h.get("layer") is not None
     }
-    files = {info.relpath: info for info in source.files(_DETAIL_PREFIX, None)}
+    try:
+        files = {info.relpath: info for info in source.files(_DETAIL_PREFIX, None)}
+    except OSError as exc:
+        problem(f"{_DETAIL_PREFIX} cannot be read: {exc.strerror or exc}")
+        return report
     for info in files.values():
         if info.status == DAMAGED:
             problem(str(source._outside(info.relpath)))
@@ -601,6 +612,9 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
             raw = source.get_json(relpath)
         except DamagedFile as exc:
             problem(str(exc))
+            continue
+        except OSError as exc:
+            problem(f"{relpath} cannot be read: {exc.strerror or exc}")
             continue
         if raw is None:
             problem(f"{relpath} is missing (the community is in {_INDEX})")

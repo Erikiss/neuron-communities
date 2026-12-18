@@ -390,6 +390,10 @@ def test_an_api_key_the_interface_needs_but_was_not_given(monkeypatch, fake_serv
     assert "set NEURON_COMMUNITIES_API_KEY" in out["message"]
 
 
+#: What the interface says in ``detail`` when the operating system refuses its files (upstream.STORAGE_TROUBLE).
+STORAGE_DETAIL = "the server cannot read or write its data directory or local release; see the server log"
+
+
 @pytest.mark.parametrize(
     ("status", "body", "expected"),
     [
@@ -406,8 +410,9 @@ def test_an_api_key_the_interface_needs_but_was_not_given(monkeypatch, fake_serv
         ),
         (
             503,
-            {"error": "storage", "detail": "the server cannot read or write its data directory"},
-            "cannot read or write its data directory (not a mistake in this call); tell the operator",
+            {"error": "storage", "detail": STORAGE_DETAIL},
+            "cannot read or write its data directory or local release (not a mistake in this call); "
+            "tell the operator",
         ),
         (500, {"detail": "boom"}, "HTTP 500: boom"),
     ],
@@ -621,6 +626,52 @@ def test_the_whole_community_size_is_named_where_it_differs(monkeypatch, fake_se
     hits = act(program, MIND, "search", {"q": "plural"})["detail"]["hits"]
     assert hits[0]["neurons"] == 1 and hits[0]["neurons_whole"] == 2
     assert "neurons_whole" not in hits[1] and "neurons_whole" not in hits[2]
+
+
+def test_the_whole_community_span_is_named_where_it_reaches_further(monkeypatch, fake_server):
+    # A neuron look-up counts every neuron of a community: before, its line showed only the main span, so the
+    # community listed for L6:887 seemed not to reach layer 6.
+    fake_server.answer("/api/v1/info", body={"release_id": "r1", "release_url": RELEASE_URL})
+    further = {
+        "id": "1",
+        "name": "plural",
+        "layer_min": 0,
+        "layer_max": 3,
+        "n_neurons": 10,
+        "total": {"n_neurons": 77, "layer_min": 0, "layer_max": 21},
+    }
+    same = {
+        "id": "2",
+        "name": "verbs",
+        "layer_min": 29,
+        "layer_max": 29,
+        "total": {"layer_min": 29, "layer_max": 29},
+    }
+    fake_server.answer(
+        "/api/v1/neurons/L6%3A887",
+        body={"neuron": {"id": "L6:887"}, "always_on": False, "communities": [further, same, {"id": "3"}],
+              "indexed": 3, "total": 3},
+    )  # fmt: skip
+    program = load_program(monkeypatch, fake_server.url)
+    hits = act(program, MIND, "neuron", {"neuron": "L6:887"})["detail"]["communities"]
+    assert (hits[0]["span"], hits[0]["span_whole"], hits[0]["neurons_whole"]) == ("L0-L3", "L0-L21", 77)
+    assert hits[1]["span"] == "L29" and "span_whole" not in hits[1] and "span_whole" not in hits[2]
+
+
+def test_a_random_order_names_its_seed(monkeypatch, fake_server):
+    fake_server.answer("/api/v1/info", body={"release_id": "r1", "release_url": RELEASE_URL})
+    fake_server.answer(
+        "/api/v1/search",
+        body={"query": {"q": "plural", "sort": "random", "seed": 4242}, "total": 9, "next_offset": 3,
+              "hits": [{"community": {"id": "1"}}], "notes": ["random order, seed 4242; add seed:4242 ..."]},
+    )  # fmt: skip
+    program = load_program(monkeypatch, fake_server.url)
+    detail = act(program, MIND, "search", {"q": "plural", "sort": "random"})["detail"]
+    assert detail["seed"] == 4242 and detail["next_offset"] == 3
+    fake_server.answer(
+        "/api/v1/search", body={"query": {"q": "plural", "sort": "prompts", "seed": None}, "hits": []}
+    )
+    assert "seed" not in act(program, MIND, "search", {"q": "plural", "sort": "prompts"})["detail"]
 
 
 # --------------------------------------------------------------------------- a local world

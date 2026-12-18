@@ -5,13 +5,16 @@
 import { api, configure, getApiKey, setApiKey } from './js/api.js';
 import { h, icon, replace, clear, isTyping, skeleton, showControls } from './js/dom.js';
 import { t, getLang, setLang } from './js/i18n.js';
-import { toast, initTooltips, promptDialog, openDialog, errorBox, closePopovers, hideTip, notice } from './js/ui.js';
+import { toast, initTooltips, promptDialog, openDialog, errorBox, closePopovers, hideTip, notice, inFrame, openTab } from './js/ui.js';
 import { parseRoute, intendLink, navigate, takeIntent } from './js/state.js';
 import { createSearchView } from './js/search.js';
 import { communityPage } from './js/community.js';
 import { neuronPage } from './js/neuron.js';
 import { createMirrorStatus, rerenderMirror, onMirrorChange } from './js/mirror.js';
 import { setRelease, isLocal, localName, modelText, geometry, builtText, capsText, tokenIds } from './js/release.js';
+
+// index.html's note for a page whose scripts did not run: they do.
+document.getElementById('boot-fallback')?.remove();
 
 const THEME_KEY = 'nc.theme';
 
@@ -33,13 +36,15 @@ let toInput = false; // "/" on a page: the list that comes next gets the focus i
 
 if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
 
-// Notebooks show this page in a frame, and so can any web page; a page of another site can also open
-// it in a window of its own (window.open).  Such a page can set the address (#c/<id>) as often as it
-// likes, and every community opened makes this server load its detail file, from Goodfire when it
-// is not mirrored.  There, a community or a neuron therefore opens by itself only where the page
-// went itself: a click on one of its links, its own code, or back and forward to an entry it opened.
-// Any other address shows a button that opens it.  The list (#q=...) reads only the index and opens
-// as always; a page in a tab of its own works as always.
+// Notebooks show this page in a frame, and so can any web page.  The page around the frame can set the
+// address (#c/<id>) as often as it likes, and every community opened makes this server load its detail
+// file, from Goodfire when it is not mirrored.  There, a community or a neuron therefore opens by itself
+// only where the page went itself: a click on one of its links, its own code, or back and forward to an
+// entry it opened.  Any other address shows a button that opens it.  A window that a page of another
+// site opened (window.open) is cut off from that page by Cross-Origin-Opener-Policy (on 127.0.0.1,
+// localhost and HTTPS): window.opener is null there, and the address opens like a followed link.  The
+// opener check below is the fallback where browsers ignore that header (plain HTTP on a LAN address).
+// The list (#q=...) reads only the index and opens as always; a page in a tab of its own works as always.
 const STEERABLE = (() => {
   try {
     if (window.top !== window) return true; // in a frame
@@ -60,6 +65,19 @@ if (STEERABLE) {
     if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
     const a = ev.target instanceof Element ? ev.target.closest('a[href]') : null;
     if (a instanceof HTMLAnchorElement && (!a.target || a.target === '_self') && !a.hasAttribute('download')) intendLink(a.href);
+  });
+}
+
+// A frame may not let the page open tabs (sandboxed without allow-popups): a link to a new tab would
+// do nothing at all there.  In a frame such links open through openTab, which says so when no tab
+// opens and offers the address to copy.  (Links that need the API key prevent the default themselves.)
+if (inFrame()) {
+  document.addEventListener('click', (ev) => {
+    if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    const a = ev.target instanceof Element ? ev.target.closest('a[href]') : null;
+    if (!(a instanceof HTMLAnchorElement) || a.target !== '_blank' || a.hasAttribute('download')) return;
+    ev.preventDefault();
+    openTab(a.href);
   });
 }
 

@@ -34,16 +34,24 @@ Query syntax (the search box of the web page, ``GET /api/v1/search?q=…``, the
 ==========================  ===========================================================
 
 Filters must be written without a space after the colon; inside quotes they are text.  An unknown
-filter (``frobnicate:1``) and a reversed range (``layer:14..10``) are errors, not empty results.  In
-ranges ``>`` and ``<`` are strict, ``>=`` and ``<=`` include the bound.  Two bounds of the same range
+filter (``frobnicate:1``), a reversed range (``layer:14..10``) and a filter that names nothing
+(``class:,``, ``nec:..``, ``nec:nan``) are errors, not empty results or no filter.  In ranges ``>`` and
+``<`` are strict, ``>=`` and ``<=`` include the bound.  Two bounds of the same range
 (``neurons:>=4 neurons:<=16``, or an inline filter next to a structured ``min_neurons``) both hold; bounds
-with nothing in common are an error, and so is ``layer:`` next to ``span:``.  ``match:`` applies to the
-whole query, wherever it stands; a regular expression matches the original text (ignoring case only),
-words, phrases and substrings match without accents and case.
+with nothing in common are an error, and so is ``layer:`` next to ``span:``.  The yes/no filters
+(``curated:``, ``has:``/``lacks:``) narrow alike: next to one that says the opposite (in the query or the
+structured ``curated``/``mirrored``) they are an error.  The list filters ``class:``, ``gamma:`` and
+``id:`` add alternatives instead: ``class:grammar`` next to a structured ``classes=["topic"]`` keeps either
+class (every neuron named, by contrast, must be in the community).  ``match:`` applies to the whole query,
+wherever it stands; a regular expression matches the original text (ignoring case only), words, phrases
+and substrings match without accents and case.  The word joiners that Markdown for GFM views puts into
+addresses (U+2060) mean nothing in a query.  ``sort:random`` without ``seed:`` shuffles anew on every call:
+to page through one random order, keep the seed the first page names in the query.
 
 Limits keep every search cheap: a query has at most 1,000 characters and 64 different terms, a filter
 value at most 200 characters, and the regular expressions of one search (of a whole batch of
-searches) may match for ``Settings.regex_seconds`` (``NC_REGEX_SECONDS``, 2 s) in total.
+searches, of an export, a random draw or a mirror plan by query) may match for
+``Settings.regex_seconds`` (``NC_REGEX_SECONDS``, 2 s) in total.
 """
 
 from __future__ import annotations
@@ -176,10 +184,11 @@ class SearchQuery(BaseModel):
     span_within: bool = False
     min_prompts: int | None = None
     max_prompts: int | None = None
-    min_nec: float | None = None
-    max_nec: float | None = None
-    min_suff: float | None = None
-    max_suff: float | None = None
+    #: Median KL bounds: finite numbers (``nan`` would match nothing and ``inf`` bounds nothing, as in ``nec:``).
+    min_nec: float | None = Field(default=None, allow_inf_nan=False)
+    max_nec: float | None = Field(default=None, allow_inf_nan=False)
+    min_suff: float | None = Field(default=None, allow_inf_nan=False)
+    max_suff: float | None = Field(default=None, allow_inf_nan=False)
     curated: bool | None = None
     mirrored: bool | None = None
     neurons: list[_Value] | None = Field(
@@ -311,11 +320,15 @@ FIELD_WEIGHTS: dict[str, float] = {
 }
 
 _WORD = re.compile(r"\w+", re.UNICODE)
+#: Invisible characters that only join: the word joiner (U+2060) that the Markdown of this project puts into
+#: the addresses of the data for GFM views, and the zero width no-break space (U+FEFF).  Matching ignores
+#: them in the data and in a query, so a phrase copied from such Markdown still finds its text.
+_JOINERS = re.compile("[\u2060\ufeff]")
 
 
 def fold(text: str) -> str:
-    """Lower case, accents removed, whitespace collapsed: the form all matching works on."""
-    text = unicodedata.normalize("NFKD", text)
+    """Lower case, accents and joiners removed, whitespace collapsed: the form all matching works on."""
+    text = unicodedata.normalize("NFKD", _JOINERS.sub("", text))
     text = "".join(c for c in text if not unicodedata.combining(c))
     return " ".join(text.lower().split())
 
@@ -452,7 +465,7 @@ class ParsedQuery:
 
 def _number(text: str, cast: Callable[[str], Any]) -> Any:
     x = cast(text)
-    if x != x:  # NaN: never in range
+    if isinstance(x, float) and not math.isfinite(x):  # nan is never in range, inf no bound
         raise ValueError(text)
     return x
 
@@ -496,6 +509,8 @@ def _bounds(value: str, name: str, cast: Callable[[str], Any] = int) -> tuple[An
         if sides is None:
             x = _number(v, cast)
             return x, x
+        if not sides[0] and not sides[1]:  # "..": a range without either end is no filter
+            raise ValueError(v)
         lo = _number(sides[0], cast) if sides[0] else None
         hi = _number(sides[1], cast) if sides[1] else None
     except ValueError:
@@ -506,15 +521,37 @@ def _bounds(value: str, name: str, cast: Callable[[str], Any] = int) -> tuple[An
 
 
 def _fmt_bound(x: Any) -> str:
-    return f"{x:g}" if isinstance(x, float) else str(x)
+    """A bound as written in a query: ``2``, ``1.5``, ``0.1`` (the shortest form that reads back the same)."""
+    if isinstance(x, float):
+        text = repr(x)
+        return text[:-2] if text.endswith(".0") else text
+    return str(x)
+
+
+def _fmt_side(x: Any, inclusive: str, strict: str, towards: float) -> str:
+    """One bound of a range: ``>=1.5``, or ``>1.5`` for the float that :func:`_bounds` made of ``>1.5``.
+
+    ``>x`` is kept as the float right after ``x`` (``math.nextafter``); a bound whose neighbour (``towards``
+    the other side) is written shorter is shown in the strict form, which means exactly the same.
+    """
+    if isinstance(x, float) and math.isfinite(x):
+        before = math.nextafter(x, towards)
+        if len(_fmt_bound(before)) < len(_fmt_bound(x)):
+            return f"{strict}{_fmt_bound(before)}"
+    return f"{inclusive}{_fmt_bound(x)}"
 
 
 def _fmt_range(lo: Any, hi: Any) -> str:
-    if lo is not None and hi is not None:
-        return _fmt_bound(lo) if lo == hi else f"{_fmt_bound(lo)}..{_fmt_bound(hi)}"
-    if lo is not None:
-        return f">={_fmt_bound(lo)}"
-    return f"<={_fmt_bound(hi)}"
+    """A range as a filter value: ``4``, ``4..16``, ``>=4``, ``<=16``, ``>1.5`` or ``>1.5 <3`` (strict ends)."""
+    low = _fmt_side(lo, ">=", ">", -math.inf) if lo is not None else None
+    high = _fmt_side(hi, "<=", "<", math.inf) if hi is not None else None
+    if low is not None and high is not None:
+        if lo == hi:
+            return _fmt_bound(lo)
+        if low.startswith(">=") and high.startswith("<="):
+            return f"{low[2:]}..{high[2:]}"
+        return f"{low} {high}"
+    return low or high or ""
 
 
 def _narrow(
@@ -546,6 +583,32 @@ def _narrow(
         )
     setattr(q, low, lo)
     setattr(q, high, hi)
+
+
+def _agree(q: SearchQuery, field_name: str, value: bool, what: str, spelled: tuple[str, str]) -> None:
+    """Set the yes/no field ``field_name`` of ``q`` to ``value`` (from the filter ``what``).
+
+    Like a range, a yes/no filter narrows the search: next to an earlier one of the same field in the query,
+    or the structured field (``curated=true``, the filter bar of the web page), it must agree; ``curated:no``
+    after ``curated:yes`` could match nothing and is an error instead of replacing it.  ``spelled`` writes
+    the field's yes and no as filters.
+    """
+    before = getattr(q, field_name)
+    if before is not None and before != value:
+        raise ValueError(
+            f"{what} contradicts {spelled[0] if before else spelled[1]}, which this search already asks for "
+            f"(in the query or the {field_name} parameter); nothing could match"
+        )
+    setattr(q, field_name, value)
+
+
+#: How each list filter is written, for the message when one lists nothing (``class:,``).
+_EXAMPLES = {
+    "id": "id:228121,213330",
+    "in": "in:prompts",
+    "class": "class:grammar,topic",
+    "cls": "cls:grammar,topic",
+}
 
 
 def _yes(value: str, name: str) -> bool:
@@ -660,6 +723,9 @@ def apply_filter(
         raise ValueError(f"{key}: no value given (write the value right after the colon, e.g. {key}:…)")
     if len(val) > MAX_VALUE_CHARS:
         raise ValueError(f"{key}: the value is longer than {MAX_VALUE_CHARS} characters")
+    if key in ("id", "in", *_NEGATABLE) and not any(v.strip() for v in val.split(",")):
+        # "class:," lists nothing: silently read as no filter, it would widen the search to everything
+        raise ValueError(f"{key}: no value given (e.g. {_EXAMPLES[key]})")
     if key == "id":
         _extend(q, "ids", [plain_id(v) for v in val.split(",") if v.strip()])
     elif key in _NEGATABLE:
@@ -695,11 +761,11 @@ def apply_filter(
     elif key == "suff":
         _narrow(q, "min_suff", "max_suff", _bounds(val, key, float), f"{key}:{val}")
     elif key == "curated":
-        q.curated = _yes(val, key)
+        _agree(q, "curated", _yes(val, key), f"{key}:{val}", ("curated:yes", "curated:no"))
     elif key in ("has", "lacks"):
         if val.lower() not in ("detail", "details", "mirrored", "mirror"):
             raise ValueError(f"{key}: only 'detail' is known (has:detail = detail file is mirrored)")
-        q.mirrored = key == "has"
+        _agree(q, "mirrored", key == "has", f"{key}:{val}", ("has:detail", "lacks:detail"))
     elif key == "neuron":
         parse_neuron(val)  # validates
         _extend(q, "neurons", [val])
@@ -738,6 +804,9 @@ def parse_query(
     text = query.q or ""
     if len(text) > MAX_QUERY_CHARS:
         raise ValueError(f"the query has {len(text):,} characters; at most {MAX_QUERY_CHARS:,} are allowed")
+    # A query pasted from Markdown for GFM views may hold its word joiners ("https:\u2060//…"): they are
+    # nothing, also where they would split a filter or a regular expression.
+    text = _JOINERS.sub("", text)
     q = query.model_copy(deep=True)
     q.q = ""
     if class_id is not None:
@@ -831,7 +900,9 @@ def parse_query(
         )
     if q.sort == "random" and q.seed is None:
         q.seed = secrets.randbelow(1_000_000)
-        parsed.notes.append(f"random order, seed {q.seed}; add seed:{q.seed} to repeat it")
+        parsed.notes.append(
+            f"random order, seed {q.seed}; add seed:{q.seed} to the query to page through or repeat this order"
+        )
     return parsed
 
 
@@ -1196,9 +1267,10 @@ class SearchIndex:
             return None
         order = sorted((f for f in fields if f in doc.fields), key=lambda f: -FIELD_WEIGHTS.get(f, 1.0))
         terms = parsed.terms
+        folded = self._folded.get(cid, {})
         for name in order:
             text = doc.fields[name]
-            span = _find(text, terms, parsed.regex)
+            span = _find(text, terms, parsed.regex, folded.get(name))
             if span is None:
                 continue
             return _mark(text, span, width)
@@ -1209,9 +1281,15 @@ class SearchIndex:
         if doc is None or not parsed.has_text:
             return []
         terms = parsed.terms
+        # the folded prompts that matching used (the blob has one line per prompt): a prompt without a match
+        # is passed over at once
+        blob = self._prompt_blob.get(cid)
+        folded: list[str | None] = blob.split("\n") if blob is not None else []
+        if len(folded) != len(doc.prompts):
+            folded = [None] * len(doc.prompts)
         out = []
-        for pid, text in doc.prompts:
-            span = _find(text, terms, parsed.regex)
+        for (pid, text), quick in zip(doc.prompts, folded, strict=True):
+            span = _find(text, terms, parsed.regex, quick)
             if span is not None:
                 out.append(PromptMatch(prompt_id=pid, snippet=_mark(text, span, 160)))
                 if len(out) >= limit:
@@ -1219,18 +1297,40 @@ class SearchIndex:
         return out
 
 
-def _find(text: str, terms: list[Term], budget: RegexBudget | None = None) -> tuple[int, int] | None:
-    """Position of the first match of any term in the original ``text`` (case-insensitive)."""
+def _find(
+    text: str, terms: list[Term], budget: RegexBudget | None = None, folded: str | None = None
+) -> tuple[int, int] | None:
+    """Position of the first match of any term in the original ``text``.
+
+    A regular expression is searched in the original text (as in matching); every other kind of term in the
+    folded text, as matching does, and its position is then mapped back to the original text: ``zurich``
+    marks «Zürich».  ``folded`` (``fold(text)``, when the caller has it) skips that work for a text that
+    contains none of the terms.
+    """
     best: tuple[int, int] | None = None
     for t in terms:
         if t.kind == "regex":
             m = (budget or RegexBudget()).search(_regex(t.text), text)
-        elif t.kind == "word":
-            m = re.search(r"(?<!\w)" + re.escape(t.text) + r"(?!\w)", text, re.IGNORECASE) or (
-                re.search(r"(?<!\w)" + re.escape(t.text), text, re.IGNORECASE) if len(t.text) >= 3 else None
+            if m and (best is None or m.start() < best[0]):
+                best = (m.start(), m.end())
+    plain = [t for t in terms if t.kind != "regex"]
+    if plain:
+        span = _find_folded(text, plain, folded)
+        if span is not None and (best is None or span[0] < best[0]):
+            best = span
+    return best
+
+
+def _first(text: str, terms: list[Term], flags: int = 0) -> tuple[int, int] | None:
+    """Span of the first match of any (word, prefix, phrase or substring) term in ``text``."""
+    best: tuple[int, int] | None = None
+    for t in terms:
+        if t.kind == "word":
+            m = re.search(r"(?<!\w)" + re.escape(t.text) + r"(?!\w)", text, flags) or (
+                re.search(r"(?<!\w)" + re.escape(t.text), text, flags) if len(t.text) >= 3 else None
             )
         elif t.kind == "prefix":
-            m = re.search(r"(?<!\w)" + re.escape(t.text), text, re.IGNORECASE)
+            m = re.search(r"(?<!\w)" + re.escape(t.text), text, flags)
         else:
             pattern = r"\s+".join(re.escape(p) for p in t.text.split())
             if t.kind == "phrase":  # on word boundaries, as in matching
@@ -1238,10 +1338,56 @@ def _find(text: str, terms: list[Term], budget: RegexBudget | None = None) -> tu
                     pattern = r"(?<!\w)" + pattern
                 if _WORD.match(t.text[-1:]):
                     pattern += r"(?!\w)"
-            m = re.search(pattern, text, re.IGNORECASE)
+            m = re.search(pattern, text, flags)
         if m and (best is None or m.start() < best[0]):
             best = (m.start(), m.end())
     return best
+
+
+def _find_folded(text: str, terms: list[Term], folded: str | None) -> tuple[int, int] | None:
+    """Where the (folded) ``terms`` match the folded ``text``, as a span of the original ``text``."""
+    if text.isascii():  # folding only lowers it and collapses its whitespace: search the text itself
+        return _first(text, terms, re.IGNORECASE)
+    if folded is not None and _first(folded, terms) is None:
+        return None  # none of the terms is in this text: no need to map it
+    chars, where = _fold_positions(text)
+    span = _first(chars, [Term(t.text.replace("ς", "σ"), t.kind) for t in terms])
+    if span is None:
+        return None
+    start, end = where[span[0]], where[span[1] - 1] + 1
+    while end < len(text) and unicodedata.combining(text[end]):  # the accents of the last letter go with it
+        end += 1
+    return start, end
+
+
+def _fold_positions(text: str) -> tuple[str, list[int]]:
+    """``fold(text)`` (a final ς written σ) and, for each of its characters, the index of the character of
+    ``text`` it comes from, so that a match in the folded text can be marked in the original one.
+
+    Folded one character at a time, which gives :func:`fold`'s text: the decomposition of each character,
+    without its accents, lower-cased (only the final sigma of a word depends on the next character).
+    """
+    out: list[str] = []
+    where: list[int] = []
+    gap = -1  # where a run of whitespace began that is not written yet
+    for i, ch in enumerate(text):
+        if _JOINERS.match(ch):
+            continue
+        for c in unicodedata.normalize("NFKD", ch):
+            if unicodedata.combining(c):
+                continue
+            for low in c.lower():
+                if low.isspace():
+                    if gap < 0:
+                        gap = i
+                    continue
+                if gap >= 0 and out:  # whitespace inside the text becomes one space
+                    out.append(" ")
+                    where.append(gap)
+                gap = -1
+                out.append("σ" if low == "ς" else low)
+                where.append(i)
+    return "".join(out), where
 
 
 def _mark(text: str, span: tuple[int, int], width: int) -> str:

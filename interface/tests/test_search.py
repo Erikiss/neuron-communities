@@ -154,6 +154,37 @@ def test_snippets_mark_the_first_match(mirrored):
     assert mirrored.search("class:topic").hits[0].snippet is None  # no text, no snippet
 
 
+@pytest.mark.parametrize("query", ["zurich", "Zürich", "ZURICH", '"vienna and zurich"', "zur*"])
+def test_a_snippet_marks_an_accented_word_found_without_its_accents(mirrored, query):
+    # matching folds the accents away; the snippet must still find the word in the original text (before: none)
+    hit = mirrored.search(query).hits[0]
+    assert hit.community.id == fr.CAFE
+    assert hit.snippet is not None and re.search("«[^»]*Zür", hit.snippet), hit.snippet  # (zur* marks «Zür»)
+
+
+@pytest.mark.parametrize("query", ["munchen", "München", '"grune lowen"', "LÖW*", "mannschaft grune"])
+def test_a_prompt_found_through_an_accented_word_is_shown(mirrored, query):
+    # before: matched ["prompts"] but no prompt and no snippet, the evidence for the hit missing
+    hit = next(h for h in mirrored.search(f"in:prompts {query}").hits if h.community.id == fr.BIG)
+    assert hit.matched == ["prompts"]
+    assert [p.prompt_id for p in hit.prompts] == ["p1000005"]
+    marked = re.search("«(.*?)»", hit.prompts[0].snippet).group(1)
+    assert fold(marked) in fold("Die Mannschaft „Grüne Löwen“ aus München") and marked[-1] != " "
+
+
+def test_snippets_mark_the_original_text_whatever_folding_does():
+    text = "Le Cha\u0302teau de Montrichard · ΟΔΟΣ ﬁnal · Oslo, Tōkyō"
+    for needle, kind, shown in [
+        ("chateau", "word", "Cha\u0302teau"),  # the accent written as a mark of its own goes with its letter
+        ("οδος", "word", "ΟΔΟΣ"),  # a final sigma
+        ("final", "word", "ﬁnal"),  # a ligature
+        ("tokyo", "prefix", "Tōkyō"),
+        ("oslo, tokyo", "substring", "Oslo, Tōkyō"),
+    ]:
+        span = search._find(text, [search.Term(fold(needle), kind)])
+        assert span is not None and text[span[0] : span[1]] == shown, needle
+
+
 # --------------------------------------------------------------------------- ids and neurons
 
 
@@ -350,7 +381,13 @@ def test_inline_ranges_narrow_the_structured_ones(mirrored):
             r"neurons:<=4 has nothing in common with the other bounds of this search \(>=8\)",
         ),
         ("layers:1 layers:3", r"layers:3 has nothing in common .* \(1\); every bound must hold"),
-        ("nec:<1 nec:>2", r"nec:>2 has nothing in common .* \(<=1\)"),
+        # a strict float bound reads as it was written (it is kept as the float next to it), not as "<=1"
+        ("nec:<1 nec:>2", r"nec:>2 has nothing in common .* \(<1\)"),
+        ("nec:>1.5 nec:<1.5", r"nec:<1.5 has nothing in common .* \(>1.5\)"),
+        ("suff:>0.1 suff:<=0.1", r"suff:<=0.1 has nothing in common .* \(>0.1\)"),
+        ("nec:>1.5 nec:<3 nec:>=4", r"nec:>=4 has nothing in common .* \(>1.5 <3\)"),
+        ("nec:>=0.25 nec:<=0.75 nec:>1", r"nec:>1 has nothing in common .* \(0.25..0.75\)"),
+        ("neurons:>5 neurons:<6", r"neurons:<6 has nothing in common .* \(>=6\)"),
         ("span:0..5 span:10..20", r"span:10..20 has nothing in common .* \(0..5\)"),
         (
             "layer:0..2 layer:10..12",
@@ -393,6 +430,35 @@ def test_has_and_lacks_detail(nc):
     assert ids(nc, "has:detail") == [fr.BIG]
     assert len(ids(nc, "lacks:details")) == 13 and fr.BIG not in ids(nc, "lacks:detail")
     assert ids(nc, SearchQuery(mirrored=True, limit=50)) == [fr.BIG]
+
+
+@pytest.mark.parametrize(
+    ("query", "fields", "message"),
+    [
+        ("curated:yes curated:no", {}, "curated:no contradicts curated:yes"),
+        ("curated:no", {"curated": True}, "curated:no contradicts curated:yes"),
+        ("curated:yes", {"curated": False}, "curated:yes contradicts curated:no"),
+        ("has:detail lacks:detail", {}, "lacks:detail contradicts has:detail"),
+        ("lacks:detail has:detail", {}, "has:detail contradicts lacks:detail"),
+        ("lacks:detail", {"mirrored": True}, "lacks:detail contradicts has:detail"),
+    ],
+)
+def test_yes_no_filters_narrow_like_ranges(mirrored, query, fields, message):
+    # before, the last one won: curated=true (the toggle of the web page) with curated:no gave the 11 others
+    with pytest.raises(
+        ValueError, match=f"{message}, which this search already asks for .* nothing could match"
+    ):
+        mirrored.search(SearchQuery(q=query, **fields))
+
+
+def test_yes_no_filters_that_agree_are_one_filter(mirrored):
+    curated = {fr.CASTLES, fr.CAFE, fr.IDIOM}
+    assert set(ids(mirrored, "curated:yes curated:ja")) == curated
+    assert set(ids(mirrored, "curated:yes", curated=True)) == curated
+    assert set(ids(mirrored, "has:detail has:details", mirrored=True)) == set(ids(mirrored, "has:detail"))
+    # list filters add alternatives (README): class=topic with class:grammar is either class
+    both = set(ids(mirrored, "class:grammar", classes=["topic"]))
+    assert both == set(ids(mirrored, "class:grammar")) | set(ids(mirrored, "class:topic"))
 
 
 def test_inline_filters_combine_with_text_and_are_echoed(mirrored):
@@ -438,6 +504,35 @@ def test_bad_structured_fields_are_value_errors():
     for fields in ({"sort": "weird"}, {"match": "fuzzy"}, {"scopes": ["everything"]}, {"limit": -1}):
         with pytest.raises(ValueError):
             SearchQuery(**fields)
+
+
+@pytest.mark.parametrize(
+    ("query", "message"),
+    [
+        # before, each of these was no filter at all: every community matched
+        ("class:,", "class: no value given"),
+        ("-class:,", "class: no value given"),
+        ("id:,", "id: no value given"),
+        ("in:,", "in: no value given"),
+        ("nec:..", "nec: cannot read '..'"),
+        ("neurons:..", "neurons: cannot read '..'"),
+        ("layer:..", "layer: cannot read '..'"),
+        ("prompts:–", "prompts: cannot read '–'"),
+        ("nec:inf", "nec: cannot read 'inf'"),
+        ("suff:<-inf", "suff: cannot read '<-inf'"),
+    ],
+)
+def test_filters_that_name_nothing_are_errors_not_every_community(mirrored, query, message):
+    with pytest.raises(ValueError, match=message):
+        mirrored.search(query)
+
+
+@pytest.mark.parametrize("field", ["min_nec", "max_nec", "min_suff", "max_suff"])
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_structured_kl_bounds_must_be_finite_like_inline_ones(field, value):
+    # before, min_nec=nan matched nothing (and was echoed as null), while nec:nan was refused
+    with pytest.raises(ValueError, match="finite number"):
+        SearchQuery(**{field: value})
 
 
 # --------------------------------------------------------------------------- prompt search
@@ -510,7 +605,9 @@ def test_random_order_without_a_seed_draws_one_and_names_it(monkeypatch):
     monkeypatch.setattr(search.secrets, "randbelow", lambda n: 4242)
     parsed = parse_query(SearchQuery(q="sort:random"))
     assert parsed.query.seed == 4242
-    assert parsed.notes == ["random order, seed 4242; add seed:4242 to repeat it"]
+    assert parsed.notes == [
+        "random order, seed 4242; add seed:4242 to the query to page through or repeat this order"
+    ]
     seeded = parse_query(SearchQuery(q="sort:random seed:9"))
     assert (seeded.query.seed, seeded.notes) == (9, [])
     assert parse_query(SearchQuery(sort="random", seed=0)).query.seed == 0  # 0 is a seed too
@@ -539,8 +636,10 @@ def test_paging(mirrored):
     assert beyond.hits == [] and beyond.total == 14 and beyond.next_offset is None
     empty = mirrored.search(SearchQuery(limit=0))
     assert empty.hits == [] and empty.total == 14
-    every = [h.community.id for h in mirrored.iter_search(SearchQuery(q="", limit=3), page=4)]
-    assert every == BY_PROMPTS
+    every = [h.community.id for h in mirrored.iter_search(SearchQuery(q="", limit=3))]
+    assert every == BY_PROMPTS  # every hit, whatever the limit
+    assert [h.community.id for h in mirrored.iter_search(SearchQuery(q="", offset=10))] == BY_PROMPTS[10:]
+    assert [c.id for c in mirrored.matching(SearchQuery(q="", limit=3, offset=10))] == BY_PROMPTS
 
 
 def test_the_page_size_is_capped(mirrored, settings):
