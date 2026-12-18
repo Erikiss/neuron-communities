@@ -1,6 +1,7 @@
 // Routes and the search state.
 //
-//   #q=plural&class=grammar&gamma=64     the list (same parameter names as GET api/v1/search)
+//   #q=plural&class=grammar&gamma=64     the list (same parameter names as GET api/v1/search;
+//                                        a local release can have fractional gammas: gamma=0.5)
 //   #c/228121                            one community
 //   #n/L2:1857                           one neuron
 //
@@ -9,7 +10,11 @@
 // with the explorer's meaning (see fromExplorer).  To tell the two apart, the list hashes of this
 // page always carry `q` (empty when only filters are set); the explorer never writes it.
 
-export const SORTS = ['relevance', 'prompts', 'neurons', 'layers', 'nec', 'suff', 'name'];
+import { fmtGamma } from './dom.js';
+
+// `gamma` (resolution, smallest first) is offered for a local release, whose gammas can be fractional,
+// and read from any address that names it.
+export const SORTS = ['relevance', 'prompts', 'neurons', 'layers', 'nec', 'suff', 'gamma', 'name'];
 export const MAX_NEURONS = [16, 32, 64, 128];
 export const MIN_LAYERS = [0, 4, 8, 12];
 
@@ -73,7 +78,8 @@ function fromExplorer(sp, { classes, gammas } = {}) {
   const all = Array.isArray(gammas) && gammas.length ? gammas.map(Number) : null;
   if (!all || all.length > 1) {
     const g = Number(sp.get('gamma'));
-    const ok = sp.has('gamma') && Number.isInteger(g) && g > 0 && (!all || all.includes(g));
+    // a gamma of the release (a local release can have fractional ones, 0.5); unknown release: whole ones
+    const ok = sp.has('gamma') && g > 0 && (all ? all.includes(g) : Number.isInteger(g));
     s.gammas = [ok ? g : !all || all.includes(EXPLORER_DEFAULTS.gamma) ? EXPLORER_DEFAULTS.gamma : Math.min(...all)];
   }
   s.min_layers = pick('layers', MIN_LAYERS, 0);
@@ -97,7 +103,8 @@ export function stateFromParams(sp, info) {
   if (sp.has('q')) s.q = sp.get('q') || '';
   // class ids are plain words; names (as the explorer accepts them) are kept and resolved by the server
   s.classes = csv(sp.get('class')).filter((c) => /^[\w .-]{1,40}$/.test(c)).map((c) => c.toLowerCase());
-  s.gammas = csv(sp.get('gamma')).map(Number).filter((g) => Number.isInteger(g) && g > 0);
+  // positive gammas; a local release can have fractional ones (0.5)
+  s.gammas = csv(sp.get('gamma')).map(Number).filter((g) => Number.isFinite(g) && g > 0);
   const maxN = Number(sp.get('max_neurons') ?? sp.get('size'));
   if (MAX_NEURONS.includes(maxN)) s.max_neurons = maxN;
   const minL = Number(sp.get('min_layers') ?? sp.get('layers'));
@@ -125,12 +132,20 @@ export function stateToParams(s) {
   return p;
 }
 
-/** State -> GET api/v1/search parameters (without paging). */
+/**
+ * State -> GET api/v1/search parameters (without paging).  Whole gammas go in the `gamma` parameter;
+ * fractional ones (a local release) are added to the query as an inline filter (gamma:0.5), which
+ * every version of the server reads (inline and structured gammas are one list: any of them).
+ */
 export function apiParams(s) {
   const p = {};
-  if (s.q && s.q.trim()) p.q = s.q.trim();
+  const whole = s.gammas.filter((g) => Number.isInteger(g));
+  const fractional = s.gammas.filter((g) => !Number.isInteger(g));
+  const q = [s.q ? s.q.trim() : '', fractional.length ? `gamma:${fractional.map(fmtGamma).join(',')}` : '']
+    .filter(Boolean).join(' ');
+  if (q) p.q = q;
   if (s.classes.length) p.class = s.classes;
-  if (s.gammas.length) p.gamma = s.gammas;
+  if (whole.length) p.gamma = whole;
   if (s.max_neurons != null) p.max_neurons = s.max_neurons;
   if (s.min_layers) p.min_layers = s.min_layers;
   if (s.sort !== 'relevance') p.sort = s.sort;

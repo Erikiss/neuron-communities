@@ -740,6 +740,13 @@ def test_the_colab_notebook_states_the_rules_and_the_examples():
     assert 'nc.neuron("L2:1857")' in cells["neuron"]  # a neuron of 228121; L2:4786 only as the hub
     assert all("hub" in line.lower() for line in cells["neuron"].splitlines() if "L2:4786" in line)
     assert "Apostroph" in cells["export-md"] and "leading apostrophe" in cells["export-md"]
+    # A local release: opened with local=DIR, named by status(); restore, mirror and backup do not apply.
+    start = " ".join(cells["start-md"].split())
+    assert 'notebook.open_communities(local="/content/…/release")' in start
+    assert "Die Schritte 3, 6 und 9 entfallen" in start and "`notebook.status(nc)`" in start
+    steps = [cells[i].split(".")[0] for i in ("drive-md", "mirror-md", "backup-md")]
+    assert steps == ["## 3", "## 6", "## 9"]
+    assert "notebook.status(nc)" in cells["start"] and "open_communities(local=" in cells["start"]
 
 
 def test_the_colab_notebook_passes_nbformat_validation():

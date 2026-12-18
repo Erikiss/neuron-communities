@@ -2,7 +2,9 @@
 
 Everything here is synthetic: a made-up release of four communities served through ``httpx.MockTransport`` to
 the real interface (``nc_interface``), which runs on a loopback port so the app's urllib client talks to it as
-it would in a hive.  No Goodfire data is read or needed, and nothing leaves the machine.
+it would in a hive; and a local release built by ``communities local build`` from the synthetic pipeline world
+of tests/localworld_fixture.py, served the same way.  No Goodfire data is read or needed, and nothing leaves
+the machine.
 """
 
 from __future__ import annotations
@@ -24,6 +26,9 @@ import pytest
 HIVE = Path(__file__).resolve().parents[1]
 APP_DIR = HIVE / "app" / "neuron-communities"
 MODULE_DIR = HIVE / "omega-module" / "neuron_communities"
+#: The synthetic pipeline world of the interface's own tests (numpy and the standard library only).
+WORLD_FIXTURE = HIVE.parent / "tests" / "localworld_fixture.py"
+PLUGIN_FILE = HIVE.parent / "omega" / "plugins" / "neuron_communities" / "nc_omega.py"
 
 RELEASE_ID = "2099-01-01-hivetest"
 RELEASE_URL = f"https://static.goodfire.ai/neuron-communities/{RELEASE_ID}/"
@@ -449,6 +454,46 @@ def interface_url(interface_service):
 
     with serve_asgi(create_app(interface_service, mcp=False)) as url:
         yield url
+
+
+#: Name of the local release built from the synthetic world (release id local-fx, source local:fx).
+BUILT_NAME = "fx"
+
+
+@pytest.fixture(scope="session")
+def built_release(tmp_path_factory):
+    """A local release that ``communities local build`` compiled from the synthetic pipeline world (numpy
+    builds it; serving it needs none)."""
+    pytest.importorskip("numpy")
+    from nc_interface import localworld
+
+    fixture = _load(WORLD_FIXTURE, "localworld_fixture")
+    root = tmp_path_factory.mktemp("built-world")
+    fixture.make_world(root)
+    out = root / "release"
+    localworld.build(
+        root / "world", out, name=BUILT_NAME, geometry=fixture.GEOMETRY, min_prompts=1, gammas=None
+    )
+    return out
+
+
+@pytest.fixture(scope="session")
+def built_interface(built_release, tmp_path_factory):
+    """A real interface process serving the built local release on a loopback port: its base URL, the
+    release directory and the data directory (neither may show up in an answer)."""
+    from types import SimpleNamespace
+
+    from nc_interface.api import create_app
+    from nc_interface.config import Settings
+    from nc_interface.service import Communities
+
+    data = tmp_path_factory.mktemp("built-data")
+    service = Communities(Settings(data_dir=data, local_release=built_release))  # nothing from NC_* variables
+    try:
+        with serve_asgi(create_app(service, mcp=False)) as url:
+            yield SimpleNamespace(url=url, release=built_release, data=data, service=service)
+    finally:
+        service.close()
 
 
 class FakeServer(ThreadingHTTPServer):

@@ -605,6 +605,43 @@ def test_local_build_and_check_on_the_command_line(world, tmp_path):
     assert not report["ok"] and any("3.json" in p and "not valid JSON" in p for p in report["problems"])
 
 
+def test_tau_layer_sets_the_layer_necessity_pass_fraction(world, tmp_path):
+    build(world, tmp_path / "default")
+    build(world, tmp_path / "strict", tau_layer=5.0)
+    _, usual, manifest = load(tmp_path / "default")
+    _, strict, strict_manifest = load(tmp_path / "strict")
+    assert manifest["thresholds"]["tau_layer"] == lw.DEFAULT_TAU_LAYER == 0.7
+    assert strict_manifest["thresholds"]["tau_layer"] == 5.0
+    assert set(usual) == set(strict)
+    lowered = 0
+    for cid, detail in usual.items():
+        a, b = detail["tests"]["layer_nec"], strict[cid]["tests"]["layer_nec"]
+        # the same prompts and values; only what passes follows the threshold
+        assert (a["n"], a["median"], b["tau"]) == (b["n"], b["median"], 5.0)
+        assert b["n_pass"] <= a["n_pass"] and (b["pass"] or 0) <= (a["pass"] or 0)
+        lowered += b["n_pass"] < a["n_pass"]
+        # the other tests keep the thresholds the span-local world records
+        assert detail["tests"]["nec"] == strict[cid]["tests"]["nec"]
+        assert detail["tests"]["suff"] == strict[cid]["tests"]["suff"]
+    assert lowered  # the fixture has layer-necessity KLs between 0.7 and 5
+    for bad in (0, -1.0, float("nan"), float("inf"), True, "0.7"):
+        with pytest.raises(lw.BuildError, match="--tau-layer must be a positive number"):
+            build(world, tmp_path / f"bad-{len(str(bad))}", tau_layer=bad)
+
+
+def test_tau_layer_on_the_command_line(world, tmp_path):
+    out = tmp_path / "rel"
+    args = ["local", "build", "--world", str(world), "--out", str(out), "--geometry", GEOMETRY]
+    result = runner.invoke(
+        app, [*args, "--gammas", "all", "--min-prompts", "1", "--tau-layer", "1.5"], catch_exceptions=False
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads((out / "local-release.json").read_text("utf-8"))["thresholds"]["tau_layer"] == 1.5
+    result = runner.invoke(app, [*args, "--out", str(tmp_path / "o2"), "--tau-layer", "-1"])
+    error = " ".join(result.stderr.split())
+    assert result.exit_code == 1 and "--tau-layer must be a positive number" in error
+
+
 def test_command_line_errors_are_one_readable_line(world, tmp_path):
     result = runner.invoke(
         app, ["local", "build", "--world", str(tmp_path / "w"), "--out", str(tmp_path / "o")]

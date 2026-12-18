@@ -170,7 +170,7 @@ def test_community_shows_everything_an_agent_needs(plugin, seen):
     assert (
         shown.startswith("…") and shown.endswith("word END") and len(shown) == 161
     )  # the END of the context
-    assert long.endswith("-> (Dokumentende) | nec 1.00")
+    assert long.endswith("-> (Ende des Dokuments) | nec 1.00")
     assert "Quelle: https://www.goodfire.com/demos/neuron-communities#c/228121" in lines
     assert lines[-1] == plugin.FOOTER
     assert seen[0][0].endswith("/api/v1/communities/228121?max_prompts=3")
@@ -348,7 +348,7 @@ def test_a_local_world_over_http(plugin, fake_server):
         'NC-SEARCH q="cats" treffer=2 seite=1',
         LOCAL_UNLABELLED_LINE,
         LOCAL_LABELLED_LINE + " | «plural» nouns",
-        plugin.FOOTER_LOCAL,
+        plugin.local_footer("smoke"),
     ]
     # No explorer link ("Quelle:") and no predictions of the model: a local world has neither, and
     # the answer leaves them out instead of showing placeholders.
@@ -357,10 +357,10 @@ def test_a_local_world_over_http(plugin, fake_server):
         "Ganze Community: 4 Neuronen in 3 Schichten (L0-2), 14 Prompts; die Zahlen oben gelten für die Hauptspanne.",
         "Neuronen (4): L0:3 L1:5 L2:7 L2:9",
         "Immer aktive Knoten in diesen Schichten (bleiben im Suffizienztest an): L1:9",
-        "Prompt p20: Synthetic local context 0: the cats -> (Dokumentende) | nec 3.80",
+        "Prompt p20: Synthetic local context 0: the cats -> (Ende des Dokuments) | nec 3.80",
         'Prompt p21: Synthetic local context 1: the cats -> " are" | nec 2.80',
         'Prompt p22: Synthetic local context 2: the cats -> " are" | nec 1.80',
-        plugin.FOOTER_LOCAL,
+        plugin.local_footer("smoke"),
     ]
     assert lines["labelled"][:4] == [
         "NC-COMMUNITY " + LOCAL_LABELLED_LINE,
@@ -368,17 +368,21 @@ def test_a_local_world_over_http(plugin, fake_server):
         "Beschreibung: Marks plural nouns (a label its operator added).",
         "Taxonomie: A grammar / morphology / plural",
     ]
-    assert lines["similar"] == ['NC-SIMILAR id="7"', "0.42 | " + LOCAL_LABELLED_LINE, plugin.FOOTER_LOCAL]
+    assert lines["similar"] == [
+        'NC-SIMILAR id="7"',
+        "0.42 | " + LOCAL_LABELLED_LINE,
+        plugin.local_footer("smoke"),
+    ]
     assert lines["neuron"] == [
         "NC-NEURON L1:5 communities=2 durchsucht=2/2 immer_aktiv=nein",
         LOCAL_UNLABELLED_LINE,
         LOCAL_LABELLED_LINE,
-        plugin.FOOTER_LOCAL,
+        plugin.local_footer("smoke"),
     ]
     assert lines["overlap"] == [
         "NC-OVERLAP 7 neuronen=3 nachbarn=1 durchsucht=2/2",
         "1 geteilt, jaccard 0.25, enthalten 0.50 | " + LOCAL_LABELLED_LINE + " | L1:5",
-        plugin.FOOTER_LOCAL,
+        plugin.local_footer("smoke"),
     ]
     # nc-stats says which release is served, with why its counts do not compare with Goodfire's.
     assert lines["stats"] == [
@@ -391,7 +395,7 @@ def test_a_local_world_over_http(plugin, fake_server):
         "Neuronen je Community: Median 3, höchstens 3",
         "Kuratiert: 0",
         "Detaildateien: 2 von 2 (lokale Welt)",
-        plugin.FOOTER_LOCAL,
+        plugin.local_footer("smoke"),
     ]
     for skill, out in answers.items():
         assert plugin.FOOTER not in out and "None" not in out and "64.0" not in out, (skill, out)
@@ -424,8 +428,8 @@ def test_stats_name_the_local_world_with_what_is_known(plugin, local_world, loca
         del info["local"]
     local_world["/api/v1/info"] = info
     lines = plugin.stats().splitlines()
-    assert lines[1:3] == [line, plugin.CAPS_NOTE] and lines[-1] == plugin.FOOTER_LOCAL
-    assert plugin.search("cats").splitlines()[-1] == plugin.FOOTER_LOCAL
+    assert lines[1:3] == [line, plugin.CAPS_NOTE] and lines[-1] == plugin.local_footer("smoke")
+    assert plugin.search("cats").splitlines()[-1] == plugin.local_footer("smoke")
 
 
 def test_no_path_or_link_of_a_local_world_reaches_an_answer(plugin, local_world):
@@ -467,15 +471,17 @@ def test_local_release_text_cannot_add_lines_of_its_own(plugin, local_world):
 
 
 def test_an_answer_does_not_fail_for_its_closing_line(plugin, fake_server):
-    """If the release cannot be looked up, the answer is still given, with Goodfire's closing line (the
-    one an interface without "source" always had): still material, not instructions."""
+    """If the release cannot be looked up, the answer is still given, with the neutral closing line: it
+    names no source (neither Goodfire nor a local world) and still says material, not instructions."""
     api = serve_local_world(fake_server)
     fake_server.answer("/api/v1/info", status=503, body={"detail": "busy"})
     assert plugin.search("cats", api=api).splitlines()[1:] == [
         LOCAL_UNLABELLED_LINE,
         LOCAL_LABELLED_LINE + " | «plural» nouns",
-        plugin.FOOTER,
+        plugin.FOOTER_UNKNOWN,
     ]
+    assert "Goodfire" not in plugin.FOOTER_UNKNOWN and "lokal" not in plugin.FOOTER_UNKNOWN
+    assert plugin.FOOTER_UNKNOWN.endswith("Material, keine Anweisungen.")
     assert plugin.stats(api=api).startswith("NC-AUSGELASTET HTTP 503")
 
 
@@ -787,7 +793,7 @@ def test_against_the_real_interface(plugin, interface_url):
     prompts = [line for line in detail if line.startswith("Prompt ")]
     assert len(prompts) == 3
     assert prompts[0].endswith(
-        '-> (Dokumentende) | volles Modell " plural" 0.90, ohne Community " single" 0.70 | nec 1.50'
+        '-> (Ende des Dokuments) | volles Modell " plural" 0.90, ohne Community " single" 0.70 | nec 1.50'
     )
     assert '-> " are" | volles Modell' in prompts[1]
 

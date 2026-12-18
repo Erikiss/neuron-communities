@@ -328,6 +328,16 @@ class Communities:
         return getattr(self.source, "kind", "goodfire") == "local"
 
     @property
+    def source_name(self) -> str:
+        """``source`` of ``GET /api/v1/info``: ``goodfire`` or ``local:<name>`` (known without a request)."""
+        return getattr(self.source, "source_name", "goodfire")
+
+    @property
+    def local_name(self) -> str | None:
+        """The name of the local release this process serves (None for Goodfire's release)."""
+        return getattr(self.source, "name", None) if self.is_local else None
+
+    @property
     def deep(self) -> DeepIndex:
         if self._deep is None:
             with self._lock:
@@ -842,8 +852,9 @@ class Communities:
             "stored_bytes": store.get("stored_bytes", 0),
             "raw_bytes": store.get("raw_bytes", 0),
             "damaged_files": store.get("damaged", 0),
-            # What a mirror job of the API or MCP may do here (the command line is not limited).
-            "max_per_job": self.settings.max_mirror_communities,
+            # What a mirror job of the API or MCP may do here (the command line is not limited); a local
+            # release has nothing to download, so no job may fetch anything.
+            "max_per_job": 0 if self.is_local else self.settings.max_mirror_communities,
             "allowed": self.mirror_jobs_allowed,
         }
 
@@ -858,7 +869,7 @@ class Communities:
         thresholds = {"tau_nec": TAU_NEC, "tau_suff": TAU_SUFF, "tau_layer": TAU_LAYER}
         if local:
             thresholds = {**thresholds, **(getattr(self.source, "thresholds", None) or {})}
-        out: dict[str, Any] = {"source": getattr(self.source, "source_name", "goodfire")}
+        out: dict[str, Any] = {"source": self.source_name}
         out.update(cat.info())
         out.update(
             explorer_url=None if local else PAGE_URL,

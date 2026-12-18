@@ -1,6 +1,6 @@
 // One neuron (#n/L2:1857): the communities that contain it, whether it is one of the always-on
 // hubs (L2:4786 is one: it belongs to no community), and how much of the release the answer
-// covers (only mirrored detail files list neurons).
+// covers (only mirrored detail files list neurons; a local release has all of them in its directory).
 
 import { api, isAbort } from './api.js';
 import { h, icon, replace, skeleton, showControls } from './dom.js';
@@ -8,6 +8,7 @@ import { t } from './i18n.js';
 import { notice, errorBox, copyButton } from './ui.js';
 import { card } from './search.js';
 import { defaultState, searchHash } from './state.js';
+import { isLocal, localName } from './release.js';
 
 export function neuronPage(ref, ctx) {
   const el = h('article', { class: 'view view-neuron', 'aria-busy': 'true' });
@@ -59,6 +60,8 @@ export function neuronPage(ref, ctx) {
     const list = res.communities || [];
     const partial = res.indexed != null && res.total != null && res.indexed < res.total;
     const search = searchHash({ ...defaultState(), q: n.id || ref }) || '#';
+    const local = isLocal();
+    const where = { layer: String(n.layer ?? '?'), index: String(n.index ?? '?') };
 
     replace(el,
       backNav(),
@@ -66,17 +69,17 @@ export function neuronPage(ref, ctx) {
         h('div', { class: 'c-kicker' }, h('span', { class: 'n-kicker' }, icon('neuron', 15), t('n.kicker')),
           res.always_on ? h('span', { class: 'mark-tag mark-hub' }, t('n.hub')) : null),
         h('h1', { class: 'c-title mono', tabindex: '-1' }, n.id || ref),
-        h('p', { class: 'c-desc' }, t('n.where', { layer: String(n.layer ?? '?'), index: String(n.index ?? '?') })),
+        h('p', { class: 'c-desc' }, local ? t('n.whereLocal', { ...where, name: localName() }) : t('n.where', where)),
         h('div', { class: 'c-actions' },
           copyButton(t('act.copyRef'), () => String(n.id || ref)),
           h('a', { class: 'btn btn-small', href: search }, icon('search', 15), h('span', null, t('n.search'))))),
       res.always_on ? notice('info', t('n.hubTitle'), h('p', null, t('n.hubText'))) : null,
-      partial ? notice('info', null, h('p', null, t('note.partial', { what: t('note.neurons'), n: Number(res.indexed), total: Number(res.total) }))) : null,
+      partial ? notice('info', null, h('p', null, t(local ? 'note.partialLocal' : 'note.partial', { what: t('note.neurons'), n: Number(res.indexed), total: Number(res.total) }))) : null,
       h('section', { class: 'c-sec', 'aria-labelledby': 'n-list-h' },
         h('h2', { class: 'sec-title', id: 'n-list-h' }, t('n.communities', { n: list.length })),
         list.length
           ? h('ol', { class: 'cards cards-compact' }, list.map((c) => card({ community: c, matched: [], snippet: null, prompts: [] }, nLayers)))
-          : h('p', { class: 'muted' }, res.always_on ? t('n.noneHub') : partial ? t('n.nonePartial') : t('n.none'))));
+          : h('p', { class: 'muted' }, res.always_on ? t('n.noneHub') : partial ? t(local ? 'n.nonePartialLocal' : 'n.nonePartial') : t('n.none'))));
   }
 
   load();

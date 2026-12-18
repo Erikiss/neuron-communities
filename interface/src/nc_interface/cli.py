@@ -35,7 +35,7 @@ from rich.text import Text
 from .catalog import NotFound
 from .config import Settings
 from .local import LOCAL_MIRROR_REFUSAL
-from .models import CommunitySummary, display_name, fmt_gamma
+from .models import TAU_LAYER, CommunitySummary, display_name, fmt_gamma
 from .search import SearchQuery
 from .service import NO_DETAIL_FILE, Communities, MirrorRequest
 from .upstream import CommunitiesError, NotMirrored
@@ -388,6 +388,7 @@ def show(
             _write(json.dumps(raw, ensure_ascii=False, indent=2), output)
             return
         detail = _guard(lambda: nc.community(ref))
+        source = nc.source_name
     chosen = _csv(sections)
     if fmt == "json":
         detail.prompts = detail.prompts[: max(0, prompts)]
@@ -400,7 +401,8 @@ def show(
         _write(_guard(lambda: render.community_text(detail, sections=chosen, max_prompts=prompts)), output)
     elif fmt == "html":
         # A file of its own: no links into a site that is not there (only out to Goodfire's explorer).
-        _write(render.community_html(detail, max_prompts=prompts, lang=lang, links=None), output)
+        page = render.community_html(detail, max_prompts=prompts, lang=lang, links=None, source=source)
+        _write(page, output)
     else:
         raise _fail("format must be one of md, txt, json, html, raw")
 
@@ -903,9 +905,18 @@ def local_build(
     force: Annotated[
         bool, typer.Option("--force", help="Replace the local release already in --out.")
     ] = False,
+    tau_layer: Annotated[
+        float,
+        typer.Option(
+            "--tau-layer",
+            help="Layer-necessity threshold the run used (the pipeline's TAU_LAYER; a world does not record "
+            "it): the pass fraction of that test and thresholds.tau_layer of the release.",
+        ),
+    ] = TAU_LAYER,
 ) -> None:
     """Compile a world of the neuron_communities pipeline into a local release (index.json, communities/,
-    local-release.json) that `communities --local DIR serve` serves without any download."""
+    local-release.json) that `communities --local DIR serve` serves without any download.  A server that
+    serves --out already keeps what it read: restart it after `--force`."""
     lw = _localworld()
     gamma_list = _guard(lambda: lw.parse_gammas(gammas))
     progress = Progress(
@@ -937,6 +948,7 @@ def local_build(
                     labels=labels,
                     force=force,
                     progress=on_progress,
+                    tau_layer=tau_layer,
                 )
             )
         except KeyboardInterrupt:
