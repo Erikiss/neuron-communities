@@ -2,6 +2,12 @@
 
 Everything can be set through environment variables (prefix ``NC_``) or by
 constructing :class:`Settings` directly.  Nothing here talks to the network.
+
+One process serves one release: Goodfire's published release (the default), or a *local release*
+that ``communities local build`` compiled from a pipeline world (``NC_LOCAL_RELEASE=DIR`` or the
+command line's ``--local DIR``).  A local release is served read-only from its directory, so the
+settings that concern downloads do not apply to it: :class:`Settings` switches them off
+(offline, no fetching on demand, no mirror jobs) whatever else was set.
 """
 
 from __future__ import annotations
@@ -138,6 +144,30 @@ class Settings:
     #: The server runs in a container (NC_IN_CONTAINER=1, set by the image): it binds 0.0.0.0 there,
     #: and the published port decides who can reach it (``serve`` says so instead of warning).
     in_container: bool = False
+    #: Serve this local release (a directory built by ``communities local build``) instead of
+    #: Goodfire's release.  When set, nothing is ever downloaded: ``offline`` becomes True and
+    #: ``allow_remote_fetch`` / ``allow_mirror`` become False, whatever they were set to.
+    local_release: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.local_release is None:
+            return
+        if self.release_url:
+            raise ValueError(
+                "a local release (NC_LOCAL_RELEASE / --local) and a release URL (NC_RELEASE_URL / "
+                "--release-url) are both set; one process serves one release, so give only one of them"
+            )
+        # A local release is read from its directory: nothing to fetch, nothing to mirror.
+        object.__setattr__(self, "local_release", _local_path(self.local_release))
+        object.__setattr__(self, "offline", True)
+        object.__setattr__(self, "allow_remote_fetch", False)
+        object.__setattr__(self, "allow_mirror", False)
+        object.__setattr__(self, "discover_release", False)
+
+    @property
+    def is_local(self) -> bool:
+        """This process serves a local release (see :attr:`local_release`)."""
+        return self.local_release is not None
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -165,6 +195,7 @@ class Settings:
             max_mirror_communities=_env_int("MAX_MIRROR_COMMUNITIES", 200),
             allowed_hosts=tuple(h.strip() for h in (_env("ALLOWED_HOSTS") or "").split(",") if h.strip()),
             in_container=_env_bool("IN_CONTAINER", False),
+            local_release=_local_path(_env("LOCAL_RELEASE")),
         )
 
     def with_overrides(self, **changes: object) -> Settings:
@@ -174,7 +205,16 @@ class Settings:
             clean["data_dir"] = Path(str(clean["data_dir"])).expanduser()
         if "release_url" in clean:
             clean["release_url"] = _normalise_release(str(clean["release_url"]))
+        if "local_release" in clean:
+            clean["local_release"] = _local_path(clean["local_release"])  # type: ignore[arg-type]
         return replace(self, **clean)  # type: ignore[arg-type]
+
+
+def _local_path(value: str | os.PathLike[str] | None) -> Path | None:
+    """The directory of a local release as an absolute path (``~`` expanded), or None."""
+    if value is None or str(value).strip() == "":
+        return None
+    return Path(str(value).strip()).expanduser().resolve()
 
 
 def _normalise_release(url: str | None) -> str | None:

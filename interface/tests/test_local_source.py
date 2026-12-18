@@ -1,0 +1,426 @@
+"""A local release served through :class:`~nc_interface.local.LocalSource`: the service, the REST API and
+the command line, without any network.
+
+The release is built once from the synthetic world of tests/localworld_fixture.py (numpy is needed to
+build it; serving it needs no numpy, which :func:`test_serving_needs_no_numpy` checks).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+import respx
+from typer.testing import CliRunner
+
+from nc_interface.catalog import NotFound
+from nc_interface.cli import app
+from nc_interface.config import RESEARCH_URL, Settings
+from nc_interface.local import (
+    LOCAL_MIRROR_REFUSAL,
+    LocalReleaseError,
+    LocalSource,
+    check_release,
+    validate_manifest,
+)
+from nc_interface.models import display_name
+from nc_interface.search import SearchQuery
+from nc_interface.service import Communities, MirrorRequest, open_source
+from nc_interface.upstream import ABSENT, DAMAGED, PRESENT, DamagedFile
+
+from .conftest import serve
+
+np = pytest.importorskip("numpy")  # to build the release only
+
+from nc_interface import localworld as lw  # noqa: E402
+
+from .localworld_fixture import GEOMETRY, make_world  # noqa: E402
+
+runner = CliRunner()
+#: Communities of the fixture's release: id -> gamma (``--gammas all``).
+GAMMAS = {"0": 64, "1": 64, "2": 64, "3": 256, "4": 0.5, "5": 1024, "6": 256}
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("localsource")
+    make_world(root)
+    out = root / "release"
+    lw.build(root / "world", out, name="fx", geometry=GEOMETRY, min_prompts=1, gammas=None)
+    return out
+
+
+def snapshot(directory: Path) -> dict[str, tuple[int, int, bytes]]:
+    return {
+        str(p.relative_to(directory)): (p.stat().st_size, p.stat().st_mtime_ns, p.read_bytes())
+        for p in sorted(directory.rglob("*"))
+        if p.is_file()
+    }
+
+
+@pytest.fixture
+def no_http() -> Iterator[respx.MockRouter]:
+    """Every request of httpx fails here; the test ends by checking that none was even tried."""
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as mock:
+        yield mock
+        assert mock.calls.call_count == 0
+
+
+@pytest.fixture
+def lnc(built: Path, tmp_path: Path, no_http: respx.MockRouter) -> Iterator[Communities]:
+    service = Communities(Settings(data_dir=tmp_path / "data", local_release=built))
+    yield service
+    service.close()
+
+
+def copy_of(built: Path, tmp_path: Path) -> Path:
+    target = tmp_path / "copy"
+    shutil.copytree(built, target)
+    return target
+
+
+def service_on(release: Path, tmp_path: Path) -> Communities:
+    return Communities(Settings(data_dir=tmp_path / "data", local_release=release))
+
+
+# --------------------------------------------------------------------------- settings
+
+
+def test_a_local_release_is_offline_and_alone(built, tmp_path, monkeypatch):
+    s = Settings(data_dir=tmp_path, local_release=built)
+    assert s.is_local and s.local_release == built.resolve()
+    assert s.offline and not s.allow_remote_fetch and not s.allow_mirror and not s.discover_release
+    with pytest.raises(ValueError, match="one process serves one release"):
+        Settings(release_url="https://example.org/release/", local_release=built)
+    monkeypatch.setenv("NC_LOCAL_RELEASE", str(built))
+    assert Settings.from_env().local_release == built.resolve()
+    assert isinstance(open_source(Settings.from_env()), LocalSource)
+    monkeypatch.setenv("NC_RELEASE_URL", "https://example.org/release/")
+    with pytest.raises(ValueError, match="NC_LOCAL_RELEASE"):
+        Settings.from_env()
+    monkeypatch.delenv("NC_LOCAL_RELEASE")
+    assert not Settings.from_env().is_local
+
+
+def test_what_is_no_local_release_is_refused(tmp_path, built):
+    with pytest.raises(LocalReleaseError, match="no local-release.json"):
+        LocalSource(root=tmp_path)
+    with pytest.raises(LocalReleaseError, match="is no directory"):
+        LocalSource(root=tmp_path / "missing")
+    with pytest.raises(LocalReleaseError, match="no local-release.json"):
+        Communities(Settings(data_dir=tmp_path / "data", local_release=tmp_path))
+    release = copy_of(built, tmp_path)
+    manifest = json.loads((release / "local-release.json").read_text())
+    (release / "local-release.json").write_text(json.dumps({**manifest, "format": "nc-local-release/9"}))
+    with pytest.raises(LocalReleaseError, match="format"):
+        LocalSource(root=release)
+    assert validate_manifest(manifest) == []
+    assert any("release_id" in p for p in validate_manifest({**manifest, "release_id": "local-other"}))
+    assert any("geometry" in p for p in validate_manifest({**manifest, "geometry": {"n_layers": 0}}))
+
+
+# --------------------------------------------------------------------------- the service
+
+
+def test_info_of_a_local_release(lnc, built):
+    info = lnc.info()
+    manifest = json.loads((built / "local-release.json").read_text())
+    assert list(info)[0] == "source"
+    assert info["source"] == "local:fx" and info["release_id"] == "local-fx"
+    assert info["release_url"] is None and info["explorer_url"] is None
+    assert info["research_url"] == RESEARCH_URL
+    assert info["model"] == "4 layers x 32 MLP neurons"
+    assert info["local"] == {
+        "name": "fx",
+        "built_at": manifest["built_at"],
+        "decoded": False,
+        "caps": manifest["caps"],
+    }
+    assert info["thresholds"] == manifest["thresholds"]
+    assert (info["offline"], info["remote_fetch"], info["network_requests"]) == (True, False, 0)
+    assert info["mirror"]["allowed"] is False
+    assert info["mirror"]["complete"] is True and info["mirror"]["mirrored"] == 7
+    assert info["communities"] == 7 and info["gammas"] == [0.5, 64, 256, 1024] and info["layers"] == [0, 3]
+    assert [c["id"] for c in info["classes"]] == ["unlabelled"]
+    assert info["classes"][0]["name"] == "no label yet" and info["classes"][0]["count"] == 7
+    assert info["neurons"]["always_on_hubs"] == 2 and info["neurons"]["communities_indexed"] == 7
+    text = json.dumps(info)
+    assert str(built.parent) not in text and "pytest-" not in text  # no path of the server's filesystem
+
+
+def test_unlabelled_communities_are_named_by_their_id(lnc):
+    c = lnc.community("4")
+    assert (c.id, c.name, c.class_id, c.class_name, c.description) == (
+        "4",
+        "",
+        "unlabelled",
+        "no label yet",
+        "",
+    )
+    assert c.gamma == 0.5 and isinstance(lnc.community("0").gamma, int)
+    assert c.url is None and lnc.catalog.get("4").url is None
+    assert display_name(c) == "unlabelled community 4"
+    assert display_name(c, "de") == "Community 4 ohne Label"
+    assert c.prompts and all(p.text for p in c.prompts)
+    raw = lnc.raw("4")
+    assert len(raw["member_key"]) == 40 and raw["format"] == "compact-v2"
+
+
+def test_search_filters_of_a_local_release(lnc):
+    def ids(q: str, **kw: object) -> list[str]:
+        return [h.community.id for h in lnc.search(SearchQuery(q=q, limit=100, **kw)).hits]
+
+    assert ids("gamma:0.5") == ["4"]
+    assert sorted(ids("gamma:64")) == ["0", "1", "2"]
+    assert sorted(ids("class:unlabelled"), key=int) == list(GAMMAS)
+    assert ids("class:ohne-label") == ids("class:unlabelled")
+    in_layer_3 = sorted(
+        (c.id for c in lnc.catalog if c.main_span.layers[0] <= 3 <= c.main_span.layers[-1]), key=int
+    )
+    assert sorted(ids("layer:3"), key=int) == in_layer_3 and in_layer_3
+    by_gamma = ids("", sort="gamma")
+    assert [GAMMAS[i] for i in by_gamma] == sorted(GAMMAS[i] for i in by_gamma)
+    facets = lnc.search(SearchQuery(q="", facets=True)).facets
+    assert facets["classes"] == {"unlabelled": 7}
+    assert list(facets["gammas"].items()) == [("0.5", 1), ("64", 3), ("256", 2), ("1024", 1)]
+
+
+def test_neurons_within_the_geometry(lnc, built):
+    report = lnc.neuron("L0:7")
+    assert [c.id for c in report.communities] == ["4"] and not report.always_on
+    assert lnc.neuron("L1:5").always_on  # one of the fixture's two hubs
+    for ref in ("L4:0", "L0:32"):  # the model has 4 layers of 32 neurons
+        with pytest.raises(ValueError, match="out of range"):
+            lnc.neuron(ref)
+    overlap = lnc.overlap("4")
+    assert overlap.community.id == "4"
+
+
+def test_mirror_jobs_and_plans_are_refused(lnc):
+    assert not lnc.mirror_jobs_allowed
+    for call in (lnc.plan_mirror, lnc.mirror_job_plan, lnc.mirror_in_background, lnc.mirror):
+        with pytest.raises(PermissionError) as err:
+            call(MirrorRequest(all=True))
+        assert str(err.value) == LOCAL_MIRROR_REFUSAL
+    assert lnc.jobs.list() == []
+
+
+def test_the_deep_index_is_cached_in_the_data_directory(built, tmp_path, no_http):
+    before = snapshot(built)
+    nc = service_on(built, tmp_path)
+    try:
+        assert nc.neuron("L0:7").communities
+        nc.deep.save()
+    finally:
+        nc.close()
+    caches = list((tmp_path / "data" / "local").iterdir())
+    assert len(caches) == 1 and caches[0].name.startswith("local-fx-")
+    assert (caches[0] / "deep-index.json.gz").is_file()
+    assert snapshot(built) == before  # the release itself is never written to
+    again = service_on(built, tmp_path)
+    try:
+        assert [c.id for c in again.neuron("L0:7").communities] == ["4"]
+    finally:
+        again.close()
+
+
+# --------------------------------------------------------------------------- files of the release
+
+
+def test_only_files_of_the_release_are_read(lnc):
+    source = lnc.source
+    for bad in ("local-release.json", "communities/../local-release.json", "../index.json",
+                "communities/x/../4.json", "/etc/passwd", "communities/4.txt", "deep-index.json.gz"):  # fmt: skip
+        with pytest.raises(ValueError):
+            source.get_bytes(bad)
+    for bad in ("../4", "4/../5", "..", "4.json", "", "a b"):
+        with pytest.raises(ValueError):
+            source.get_community_file(bad)
+    assert source.status("communities/4.json") == PRESENT
+    assert source.status("communities/77.json") == ABSENT
+    assert source.get_community_file("77") is None
+    assert source.can_fetch() is False and "nothing is downloaded" in source.no_fetch_reason()
+    with pytest.raises(ValueError, match="not a community id"):
+        lnc.community("../local-release")
+    with pytest.raises(NotFound):
+        lnc.community("77")
+
+
+def test_a_link_out_of_the_release_is_not_read(built, tmp_path, no_http):
+    release = copy_of(built, tmp_path)
+    secret = tmp_path / "outside.json"
+    secret.write_text(json.dumps({"id": "3", "secret": True}))
+    (release / "communities" / "3.json").unlink()
+    (release / "communities" / "3.json").symlink_to(secret)
+    nc = service_on(release, tmp_path)
+    try:
+        assert nc.source.status("communities/3.json") == DAMAGED
+        with pytest.raises(DamagedFile, match="leads outside the release"):
+            nc.community("3")
+        with serve(nc) as client:
+            r = client.get("/api/v1/communities/3")
+            assert r.status_code == 503 and r.json()["error"] == "damaged"
+            assert str(tmp_path) not in r.text and "secret" not in r.text
+        assert any("leads outside" in p for p in check_release(release)["problems"])
+    finally:
+        nc.close()
+    # the directory communities/ itself linked elsewhere
+    other = tmp_path / "other"
+    shutil.move(str(release / "communities"), str(other))
+    (release / "communities").symlink_to(other, target_is_directory=True)
+    assert LocalSource(root=release).status("communities/4.json") == DAMAGED
+
+
+def test_missing_damaged_and_absent_files(built, tmp_path, no_http):
+    release = copy_of(built, tmp_path)
+    (release / "communities" / "2.json").unlink()
+    (release / "communities" / "5.json").write_text("{not json")
+    nc = service_on(release, tmp_path)
+    try:
+        with serve(nc) as client:
+            r = client.get("/api/v1/communities/2")
+            assert r.status_code == 404 and "no detail file" in r.json()["detail"]
+            r = client.get("/api/v1/communities/5")
+            assert r.status_code == 503 and r.json()["error"] == "damaged"
+            assert "communities/5.json" in r.json()["detail"] and "'fx'" in r.json()["detail"]
+            assert str(release) not in r.text
+            assert client.get("/api/v1/communities/4").status_code == 200
+    finally:
+        nc.close()
+    report = check_release(release)
+    assert not report["ok"]
+    assert any("2.json is missing" in p for p in report["problems"])
+    assert any("5.json" in p and "not valid JSON" in p for p in report["problems"])
+    (release / "index.json").unlink()
+    nc = service_on(release, tmp_path)
+    try:
+        with pytest.raises(DamagedFile, match="has no index.json; build it again"):
+            nc.info()
+    finally:
+        nc.close()
+
+
+def test_a_changed_file_is_read_again(built, tmp_path, no_http):
+    release = copy_of(built, tmp_path)
+    nc = service_on(release, tmp_path)
+    try:
+        assert nc.raw("4")["name"] == ""
+        path = release / "communities" / "4.json"
+        raw = json.loads(path.read_text())
+        raw["description"] = "changed on disk"
+        path.write_text(json.dumps(raw))
+        os.utime(path, ns=(1, 1))
+        assert nc.source.get_community_file("4")["description"] == "changed on disk"
+    finally:
+        nc.close()
+
+
+# --------------------------------------------------------------------------- the REST API
+
+
+def test_rest_api_on_a_local_release(lnc, built):
+    with serve(lnc) as client:
+        info = client.get("/api/v1/info").json()
+        assert info["source"] == "local:fx" and info["release_id"] == "local-fx"
+        assert info["release_url"] is None and info["explorer_url"] is None
+        assert info["local"]["name"] == "fx" and info["research_url"] == RESEARCH_URL
+        assert str(built.parent) not in json.dumps(info)
+
+        def hits(**params: str) -> list[str]:
+            r = client.get("/api/v1/search", params={"limit": "100", **params})
+            assert r.status_code == 200, r.text
+            return [h["community"]["id"] for h in r.json()["hits"]]
+
+        assert hits(q="gamma:0.5") == ["4"]
+        assert sorted(hits(q="class:unlabelled"), key=int) == list(GAMMAS)
+        assert hits(q="layer:0..3") and set(hits(q="layer:3")) <= set(GAMMAS)
+        assert [GAMMAS[i] for i in hits(sort="gamma")] == sorted(GAMMAS.values())
+
+        c = client.get("/api/v1/communities/4").json()
+        assert (c["name"], c["class_id"], c["url"], c["gamma"]) == ("", "unlabelled", None, 0.5)
+        assert client.get("/api/v1/communities/0").json()["gamma"] == 64
+        assert client.get("/api/v1/communities/4/summary").json()["url"] is None
+        assert len(client.get("/api/v1/communities/4/raw").json()["member_key"]) == 40
+
+        r = client.get("/api/v1/neurons/L0:7")
+        assert [x["id"] for x in r.json()["communities"]] == ["4"]
+        assert client.get("/api/v1/neurons/L4:0").status_code == 400
+        assert client.get("/api/v1/communities/..%2F..%2Fetc%2Fpasswd").status_code == 404
+
+        lines = client.get("/api/v1/export", params={"q": "class:unlabelled", "format": "ndjson"}).text
+        rows = [json.loads(line) for line in lines.splitlines()]
+        assert len(rows) == 7 and all(row["url"] is None for row in rows)
+        csv_text = client.get("/api/v1/export", params={"format": "csv"}).text
+        assert "None" not in csv_text and str(built) not in csv_text
+
+        assert client.get("/api/v1/mirror").json()["allowed"] is False
+        for path in ("/api/v1/mirror", "/api/v1/mirror/plan"):
+            r = client.post(path, json={"all": True})
+            assert r.status_code == 403, r.text
+            assert r.json() == {"error": "forbidden", "detail": LOCAL_MIRROR_REFUSAL}
+        assert client.get("/api/v1/mirror/jobs").json() == {"jobs": []}
+
+
+# --------------------------------------------------------------------------- the command line
+
+
+def cli(*args: str, data_dir: Path, **env: str | None):
+    base = {"NC_DATA_DIR": str(data_dir), "NC_RELEASE_URL": None, "NC_LOCAL_RELEASE": None}
+    return runner.invoke(app, list(args), env={**base, **env}, catch_exceptions=False)
+
+
+def test_command_line_on_a_local_release(built, tmp_path, no_http):
+    data = tmp_path / "data"
+    result = cli("--local", str(built), "info", data_dir=data)
+    assert result.exit_code == 0, result.output
+    text = " ".join(result.stdout.split())
+    assert "4 layers x 32 MLP neurons · release local-fx" in text
+    assert "local release fx" in text and "token ids (built without a tokenizer)" in text
+    assert f"served read-only from {built} · nothing is downloaded" in text
+    assert "coverage any" in text and "≥4 layers n/a" in text and "ASSIGN_CAP" in text
+    as_json = json.loads(cli("--local", str(built), "info", "--json", data_dir=data).stdout)
+    assert as_json["source"] == "local:fx" and as_json["release_url"] is None
+
+    result = cli("search", "gamma:0.5", data_dir=data, NC_LOCAL_RELEASE=str(built))
+    assert result.exit_code == 0 and "unlabelled community 4" in result.stdout
+
+    result = cli("--local", str(built), "mirror", "--all", data_dir=data)
+    assert result.exit_code == 1 and LOCAL_MIRROR_REFUSAL in " ".join(result.stderr.split())
+
+    result = cli("--local", str(built), "status", data_dir=data)
+    text = " ".join(result.stdout.split())
+    assert result.exit_code == 0 and "release_id: local-fx" in text
+    assert "none (a local release has nothing to download)" in text
+
+    result = cli("--local", str(built), "--release-url", "https://example.org/r/", "info", data_dir=data)
+    assert result.exit_code == 1 and "give --local or --release-url, not both" in result.stderr
+
+    result = cli("--local", str(tmp_path), "info", data_dir=data)
+    assert result.exit_code == 1 and "no local-release.json" in " ".join(result.stderr.split())
+    assert "Traceback" not in result.output
+
+
+def test_serving_needs_no_numpy(built, tmp_path):
+    """A built local release is served by the interface alone: numpy is only the builder's."""
+    code = (
+        "import sys\n"
+        "sys.modules['numpy'] = None\n"  # importing numpy now fails
+        "from nc_interface.config import Settings\n"
+        "from nc_interface.service import Communities\n"
+        "from nc_interface.search import SearchQuery\n"
+        "from pathlib import Path\n"
+        f"nc = Communities(Settings(data_dir=Path({str(tmp_path / 'd')!r}), local_release={str(built)!r}))\n"
+        "assert nc.info()['source'] == 'local:fx'\n"
+        "assert [h.community.id for h in nc.search(SearchQuery(q='gamma:0.5')).hits] == ['4']\n"
+        "assert nc.neuron('L0:7').communities\n"
+        "print('ok')\n"
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NC_")}
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+    assert done.returncode == 0 and done.stdout.strip() == "ok", done.stderr

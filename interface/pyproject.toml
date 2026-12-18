@@ -30,15 +30,24 @@ dependencies = [
 [project.optional-dependencies]
 # MCP is part of the base install; the extra stays so that older install lines keep working.
 mcp = ["mcp>=1.10"]
+# `communities local build`: compile a world of the neuron_communities pipeline into a local release
+# (tokenizers only for --tokenizer).  Serving a built local release needs neither.
+local = [
+  "numpy>=1.24",
+  "tokenizers>=0.15",
+]
 dev = [
   "pytest>=8",
   "respx>=0.21",
   "ruff>=0.6",
+  "numpy>=1.24",
 ]
 all = [
   "pytest>=8",
   "respx>=0.21",
   "ruff>=0.6",
+  "numpy>=1.24",
+  "tokenizers>=0.15",
 ]
 
 [project.scripts]
@@ -57,9 +66,10 @@ include = ["src", "tests", "README.md", "LICENSE", "hive", "omega"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "hive/tests", "omega/tests"]
-addopts = "-q -m 'not live'"
+addopts = "-q -m 'not live and not slow'"
 markers = [
   "live: talks to the real upstream release on static.goodfire.ai (deselected by default; run with -m live)",
+  "slow: runs the neuron_communities pipeline's smoke test (needs torch; deselected by default; run with -m slow)",
 ]
 
 [tool.ruff]

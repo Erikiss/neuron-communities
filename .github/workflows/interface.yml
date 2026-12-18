@@ -61,6 +61,8 @@ jobs:
       # resolves, which is a later release.
       - name: Install
         run: python -m pip install -e ".[dev]" "opentelemetry-api!=1.46.0"
-      # pyproject's addopts deselect the tests marked live (they would talk to static.goodfire.ai).
+      # The dev extra brings numpy for the tests of `communities local build` (a synthetic world written
+      # by the tests); pyproject's addopts deselect the tests marked live (they would talk to
+      # static.goodfire.ai) and slow (they run the pipeline's smoke test, which needs torch).
       - name: Test
         run: python -m pytest

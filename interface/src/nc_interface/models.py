@@ -11,10 +11,17 @@ The classes below give every field a readable name and decode the compact encodi
 API, the MCP tools, the command line and the hive bridge all speak the same vocabulary.
 Unknown or missing upstream fields never raise: a release that adds fields still loads, and a
 field that is missing becomes ``None`` / empty.
+
+A *local release* (built from a pipeline world by ``communities local build``) has the same shape,
+with three differences the models carry: a gamma can be fractional (CPM gamma 0.25, 0.5; whole
+gammas stay ``int``, so 64 is never 64.0), a community without a label has the class
+``unlabelled`` and an empty name (see :func:`display_name`), and there is no explorer page, so
+``url`` is ``None``.
 """
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -33,7 +40,12 @@ CLASS_COLORS: dict[str, str] = {
     "topic": "#7B7B7B",
     "retrieval": "#8C3A2C",
     "other": "#B4B4B4",
+    "unlabelled": "#A9A9A9",
 }
+
+#: Class of a community of a local release that has no label (yet), and its display name.
+UNLABELLED = "unlabelled"
+UNLABELLED_NAME = "no label yet"
 
 #: Certification thresholds of the paper (KL divergences in nats): a community is *necessary*
 #: when ablating it moves the next-token distribution by at least TAU_NEC, *sufficient* when
@@ -72,6 +84,42 @@ def _i(value: Any, default: int | None = None) -> int | None:
 
 def _s(value: Any) -> str | None:
     return None if value is None else str(value)
+
+
+def as_gamma(value: Any) -> int | float | None:
+    """A gamma from upstream data: whole numbers as ``int`` (64, also from 64.0 or "64"), fractions as
+    ``float`` (0.5); anything that is no finite number (``"x"``, ``None``, ``True``, ``nan``) is None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return int(number) if number.is_integer() else number
+
+
+def fmt_gamma(value: int | float | None) -> str:
+    """A gamma as people read it: ``64``, ``0.5`` (``:g``); empty for no gamma."""
+    return "" if value is None else f"{value:g}"
+
+
+def display_name(c: Any, lang: str = "en") -> str:
+    """The name to show for a community: its label, or for one without a label (a local release)
+    ``unlabelled community <id>`` / German ``Community <id> ohne Label``."""
+    name = str(getattr(c, "name", "") or "").strip()
+    if name:
+        return name
+    cid = getattr(c, "id", "?")
+    return (
+        f"Community {cid} ohne Label" if str(lang).lower().startswith("de") else f"unlabelled community {cid}"
+    )
+
+
+def is_unlabelled(c: Any) -> bool:
+    """The community has no label: class ``unlabelled`` or an empty name."""
+    return getattr(c, "class_id", None) == UNLABELLED or not str(getattr(c, "name", "") or "").strip()
 
 
 # --------------------------------------------------------------------------- small parts
@@ -180,8 +228,8 @@ class CommunitySummary(BaseModel):
     name: str = ""
     class_id: str = "other"
     class_name: str = ""
-    gamma: int | None = None
-    gammas: list[int] = Field(default_factory=list)
+    gamma: int | float | None = None
+    gammas: list[int | float] = Field(default_factory=list)
     curated: str | None = None
     #: Neurons / layers / prompts of the main span (the explorer's card numbers).
     n_neurons: int = 0
@@ -197,19 +245,23 @@ class CommunitySummary(BaseModel):
     suff_med: float | None = None
     total: Totals = Field(default_factory=Totals)
     example: Example | None = None
-    url: str = ""
+    #: The community's page in Goodfire's explorer; None for a local release (it has no explorer).
+    url: str | None = ""
     #: The detail file is in the local mirror.
     mirrored: bool = False
 
     @classmethod
-    def from_index(cls, raw: dict[str, Any], class_names: dict[str, str] | None = None) -> CommunitySummary:
+    def from_index(
+        cls, raw: dict[str, Any], class_names: dict[str, str] | None = None, *, explorer: bool = True
+    ) -> CommunitySummary:
+        """One entry of ``index.json``; ``explorer=False`` (a local release) leaves ``url`` None."""
         cid = str(raw.get("id"))
         class_id = str(raw.get("class") or "other")
         span = raw.get("main_span") or {}
         total = raw.get("total") or {}
         ex = raw.get("example") or None
-        gammas = [int(g) for g in (raw.get("gammas") or []) if _i(g) is not None]
-        gamma = _i(raw.get("gamma"))
+        gammas = [g for g in map(as_gamma, raw.get("gammas") or []) if g is not None]
+        gamma = as_gamma(raw.get("gamma"))
         if gamma is None and gammas:
             gamma = gammas[0]
         return cls(
@@ -233,7 +285,7 @@ class CommunitySummary(BaseModel):
             suff_med=_f(raw.get("suff_med")),
             total=Totals(**{k: _i(total.get(k)) for k in Totals.model_fields}),
             example=_example(ex),
-            url=EXPLORER_URL.format(cid=cid),
+            url=EXPLORER_URL.format(cid=cid) if explorer else None,
         )
 
     @computed_field  # type: ignore[prop-decorator]
@@ -279,7 +331,7 @@ class Taxonomy(BaseModel):
 class FamilyMember(BaseModel):
     """The same community found at another Leiden resolution (gamma)."""
 
-    gamma: int | None = None
+    gamma: int | float | None = None
     id: str
     n_neurons: int | None = None
     n_prompts: int | None = None
@@ -349,7 +401,7 @@ class CoverageCell(BaseModel):
 
 
 class Coverage(BaseModel):
-    gamma: int | None = None
+    gamma: int | float | None = None
     id: str
     layers: list[int] = Field(default_factory=list)
     n_neurons: int | None = None
@@ -386,7 +438,7 @@ class CommunityDetail(CommunitySummary):
 
     description: str | None = None
     taxonomy: Taxonomy | None = None
-    canonical_gamma: int | None = None
+    canonical_gamma: int | float | None = None
     family: list[FamilyMember] = Field(default_factory=list)
     neurons: list[NeuronRef] = Field(default_factory=list)
     always_on: list[NeuronRef] = Field(default_factory=list)
@@ -400,13 +452,21 @@ class CommunityDetail(CommunitySummary):
 
     @classmethod
     def from_files(
-        cls, summary: CommunitySummary | None, raw: dict[str, Any], class_names: dict[str, str] | None = None
+        cls,
+        summary: CommunitySummary | None,
+        raw: dict[str, Any],
+        class_names: dict[str, str] | None = None,
+        *,
+        explorer: bool = True,
     ) -> CommunityDetail:
-        """Combine an index entry (may be ``None``) with the decoded detail file."""
+        """Combine an index entry (may be ``None``) with the decoded detail file.
+
+        ``explorer=False`` (a local release) leaves ``url`` None when there is no index entry.
+        """
         base = (
             summary.model_dump()
             if summary is not None
-            else CommunitySummary.from_index(raw, class_names).model_dump()
+            else CommunitySummary.from_index(raw, class_names, explorer=explorer).model_dump()
         )
         base["mirrored"] = True
         cid = str(raw.get("id") or base["id"])
@@ -446,12 +506,12 @@ class CommunityDetail(CommunitySummary):
             ).model_dump()
         tax = raw.get("taxonomy")
         fam = raw.get("family") or {}
-        canonical = _i(fam.get("canonical_gamma")) if isinstance(fam, dict) else None
+        canonical = as_gamma(fam.get("canonical_gamma")) if isinstance(fam, dict) else None
         members = []
         for m in (fam.get("members") or []) if isinstance(fam, dict) else []:
             if not isinstance(m, dict) or m.get("id") is None:
                 continue
-            g = _i(m.get("gamma"))
+            g = as_gamma(m.get("gamma"))
             members.append(
                 FamilyMember(
                     gamma=g,
@@ -565,7 +625,7 @@ def _coverage(c: dict[str, Any], cid: str) -> Coverage:
             )
         )
     return Coverage(
-        gamma=_i(c.get("gamma")),
+        gamma=as_gamma(c.get("gamma")),
         id=str(c.get("id") or cid),
         layers=layers,
         n_neurons=_i(c.get("n_neurons")),

@@ -646,6 +646,14 @@ class _Lru:
 class CommunitySource:
     """Read-through access to one release of the published communities."""
 
+    #: What a process serves: Goodfire's published release (this class) or ``"local"``
+    #: (:class:`nc_interface.local.LocalSource`, a release built from a pipeline world).
+    kind = "goodfire"
+    #: ``source`` of ``GET /api/v1/info``.
+    source_name = "goodfire"
+    #: The communities have pages in Goodfire's explorer (summaries and details carry their ``url``).
+    explorer_links = True
+
     def __init__(
         self,
         settings: Settings | None = None,

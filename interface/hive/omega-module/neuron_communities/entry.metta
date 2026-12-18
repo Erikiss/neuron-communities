@@ -1,5 +1,6 @@
-; omegaclaw.interp.neuron-communities: read-only access to Goodfire's neuron communities of Llama-3.1-8B,
-; through the hive app neuron-communities. Install as modules/neuron_communities/ (the import paths say so).
+; omegaclaw.interp.neuron-communities: read-only access to neuron communities (Goodfire's release of
+; Llama-3.1-8B, or a local world built from a pipeline run), through the hive app neuron-communities.
+; Install as modules/neuron_communities/ (the import paths say so).
 
 (Module omegaclaw.interp.neuron-communities)
 (ModuleKind omegaclaw.interp.neuron-communities skill)

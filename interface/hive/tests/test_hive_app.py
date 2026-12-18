@@ -1,13 +1,15 @@
 """The OmegaHive app ``neuron-communities`` (hive/app/neuron-communities/program.py).
 
-Runs against the real interface on a synthetic release (see nc_hive_support.py).  With ``OMEGAHIVE_SRC`` pointing at
-an OmegaHive checkout, the hive's own contract checker and validators run too.
+Runs against the real interface on a synthetic release (see nc_hive_support.py), and against a stand-in for an
+interface that serves a local world.  With ``OMEGAHIVE_SRC`` pointing at an OmegaHive checkout, the hive's own
+contract checker and validators run too.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import sys
 import time
@@ -16,7 +18,23 @@ from types import SimpleNamespace
 
 import pytest
 
-from nc_hive_support import APP_DIR, RELEASE_ID, RELEASE_URL, closed_url, load_membrane, load_program
+from nc_hive_support import (
+    APP_DIR,
+    LOCAL_BUILT_AT,
+    LOCAL_MODEL,
+    LOCAL_NAME,
+    LOCAL_ORIGIN,
+    LOCAL_PATH,
+    LOCAL_RELEASE_ID,
+    RELEASE_ID,
+    RELEASE_URL,
+    closed_url,
+    load_membrane,
+    load_program,
+    local_answers,
+    local_info,
+    serve_local_world,
+)
 
 MIND = SimpleNamespace(actor={"kind": "mind", "id": "a_test"}, read_only=True, swarm_id="s_test")
 PERSON = SimpleNamespace(actor={"kind": "person", "id": "u_test"}, read_only=True, swarm_id="s_test")
@@ -425,10 +443,19 @@ def test_stats_tells_what_the_release_holds(program):
     assert d["kind"] == "stats" and d["release"] == RELEASE_ID and d["source"] == RELEASE_URL + "index.json"
     assert d["communities"] == 4 and d["mirrored"] == 3
     assert {k: v for k, v in d["classes"].items() if v} == {"grammar": 2, "calibration": 1, "topic": 1}
+    # Goodfire's release: named as such, with its explorer, and without a local world's caveat.
+    assert d["origin"] == "goodfire" and "local" not in d and "caveat" not in d
+    assert d["model"] == "Llama-3.1-8B" and d["gammas"] == [64, 256, 1024]
+    assert d["explorer"] == "https://www.goodfire.com/demos/neuron-communities"
+    assert out["message"] == f"Llama-3.1-8B: 4 communities in release {RELEASE_ID}"
     person = act(program, PERSON, "stats")
     assert [i["id"] for i in person["graph"]["items"]] == ["s0"] and person["message"] in person["graph"][
         "notes"
     ]
+    assert person["graph"]["notes"][0] == (
+        "Goodfire's published neuron communities of Llama-3.1-8B (read-only). Labels are Goodfire's."
+    )
+    assert person["graph"]["items"][0]["label"] == "Search Goodfire's neuron communities of Llama-3.1-8B"
 
 
 def test_home_swarms_are_advertised_not_enforced(monkeypatch, interface_url):
@@ -485,6 +512,157 @@ def test_the_whole_community_size_is_named_where_it_differs(monkeypatch, fake_se
     assert "neurons_whole" not in hits[1] and "neurons_whole" not in hits[2]
 
 
+# --------------------------------------------------------------------------- a local world
+
+
+@pytest.fixture
+def local(monkeypatch, fake_server):
+    """The app on an interface that serves the local world of nc_hive_support.py."""
+    return load_program(monkeypatch, serve_local_world(fake_server))
+
+
+LOCAL_CALLS = [
+    ("search", {"q": "plural"}),
+    ("community", {"id": "7"}),
+    ("community", {"id": "12"}),
+    ("overlap", {"id": "7"}),
+    ("neuron", {"neuron": "L1:5"}),
+    ("similar", {"id": "7"}),
+    ("stats", {}),
+]
+
+
+def test_a_local_world_names_itself_in_every_answer(local):
+    for ctx in (MIND, PERSON):
+        for action, params in LOCAL_CALLS:
+            out = act(local, ctx, action, params)
+            assert out["status"] == "done", (action, out)
+            d = out["detail"]
+            assert d["release"] == LOCAL_RELEASE_ID and d["origin"] == LOCAL_ORIGIN, (action, d)
+            if "source" in d:  # where Goodfire's answers name a file of the release
+                assert d["source"] == LOCAL_ORIGIN, (action, d)
+    graph = act(local, PERSON, "search", {"q": "plural"})["graph"]
+    assert graph["revision"].startswith(LOCAL_RELEASE_ID + ":")
+    assert graph["notes"][0].startswith(f"Neuron communities of the local world {LOCAL_NAME} ({LOCAL_MODEL})")
+    assert "ASSIGN_CAP" in graph["notes"][0] and "Goodfire's are not: not comparable" in graph["notes"][0]
+
+
+def test_a_local_world_lacks_links_and_labels_and_says_so_without_placeholders(local):
+    hits = act(local, MIND, "search", {"q": "plural"})["detail"]["hits"]
+    unlabelled, labelled = hits
+    assert unlabelled["name"] == "unlabelled community 7" and unlabelled["class"] == "unlabelled"
+    assert unlabelled["span"] == "L1-L2" and unlabelled["neurons"] == 3 and unlabelled["neurons_whole"] == 4
+    assert labelled["name"] == "Plural nouns (operator's label)" and labelled["class"] == "grammar"
+    assert unlabelled["url"] is None and labelled["url"] is None  # no explorer link
+    out = act(local, MIND, "community", {"id": "7"})
+    d = out["detail"]
+    assert out["message"] == "community 7: unlabelled community 7"
+    assert d["description"] is None and d["taxonomy"] is None
+    assert d["neurons_shown"] == ["L0:3", "L1:5", "L2:7", "L2:9"] and d["hubs"] == ["L1:9"]
+    # No model distributions in a local world: the prompt lines end with the next token.
+    assert d["prompts_shown"] == [
+        "...Synthetic local context 0: the cats => '(end of document)'",
+        "...Synthetic local context 1: the cats => ' are'",
+        "...Synthetic local context 2: the cats => ' are'",
+    ]
+    labelled = act(local, MIND, "community", {"id": "12"})["detail"]
+    assert labelled["description"].startswith("Marks plural nouns") and labelled["taxonomy"].startswith(
+        "A grammar"
+    )
+
+
+def test_a_local_world_graph_has_no_links_or_paths(local):
+    out = act(local, PERSON, "search", {"q": "plural"})
+    items = {i["id"]: i for i in out["graph"]["items"]}
+    assert items["c-7"]["label"] == "unlabelled community 7"
+    for cid in ("7", "12"):
+        (source,) = items[f"c-{cid}"]["sources"]
+        assert "url" not in source and source["origin"] == LOCAL_ORIGIN
+        assert source["label"] == f"local world {LOCAL_NAME}: community {cid}"
+    graph = act(local, PERSON, "community", {"id": "7"})["graph"]
+    assert graph["title"] == "unlabelled community 7" and "url" not in graph["items"][0]["sources"][0]
+
+
+def test_stats_of_a_local_world_name_it_and_its_caveat(local):
+    out = act(local, MIND, "stats")
+    d = out["detail"]
+    assert d["release"] == LOCAL_RELEASE_ID and d["source"] == LOCAL_ORIGIN and d["origin"] == LOCAL_ORIGIN
+    assert d["model"] == LOCAL_MODEL and d["communities"] == 2 and d["mirrored"] == 2
+    assert d["local"] == {"name": LOCAL_NAME, "built_at": LOCAL_BUILT_AT, "decoded": True}
+    assert d["caveat"] == local.LOCAL_CAVEAT and "ASSIGN_CAP" in d["caveat"]
+    assert d["explorer"] is None and d["classes"] == {"unlabelled": 1, "grammar": 1}
+    assert d["gammas"] == [0.5, 64] and isinstance(d["gammas"][1], int)
+    assert out["message"] == (
+        f"{LOCAL_MODEL}: 2 communities in the local world {LOCAL_NAME} (release {LOCAL_RELEASE_ID})"
+    )
+    view = asyncio.run(local.view(PERSON, None, "unfold"))
+    assert view["revision"].startswith(LOCAL_RELEASE_ID + ":")
+    assert view["items"][0]["label"] == f"Search the neuron communities of the local world {LOCAL_NAME}"
+
+
+def test_no_path_or_link_of_a_local_world_leaves_the_app(monkeypatch, fake_server):
+    """A careless interface that sent its directory or Goodfire's links along for a local world: none passes."""
+    careless = local_info(
+        release_url=f"file://{LOCAL_PATH}/",
+        explorer_url="https://www.goodfire.com/demos/neuron-communities",
+        local={"name": LOCAL_NAME, "built_at": LOCAL_BUILT_AT, "decoded": False, "path": LOCAL_PATH},
+    )
+    program = load_program(monkeypatch, serve_local_world(fake_server, info=careless))
+    links = {
+        "7": f"file://{LOCAL_PATH}/communities/7.json",
+        "12": "https://www.goodfire.com/demos/neuron-communities#c/12",  # Goodfire's page of another community
+    }
+
+    def with_links(value):  # every community the answers hold gets one of those links
+        if isinstance(value, list):
+            return [with_links(v) for v in value]
+        if not isinstance(value, dict):
+            return value
+        out = {k: with_links(v) for k, v in value.items()}
+        return dict(out, url=links[out["id"]]) if out.get("id") in links and "name" in out else out
+
+    answers = with_links(local_answers())
+    assert answers["/api/v1/search"]["hits"][0]["community"]["url"] == links["7"]
+    for path, body in answers.items():
+        fake_server.answer(path, body=body)
+    fake_server.answer("/api/v1/info", body=careless)
+    assert act(program, MIND, "search", {"q": "plural"})["detail"]["hits"][0]["url"] is None
+    for ctx in (MIND, PERSON):
+        for action, params in LOCAL_CALLS:
+            out = json.dumps(act(program, ctx, action, params))
+            assert LOCAL_PATH not in out and "file:" not in out and "goodfire.com" not in out, (action, out)
+    assert act(program, MIND, "stats")["detail"]["local"]["decoded"] is False
+
+
+def test_a_local_world_known_only_by_its_source(monkeypatch, fake_server):
+    """An interface that names the local world only in ``source`` (no ``local`` object) is still one."""
+    bare = {k: v for k, v in local_info().items() if k != "local"}
+    program = load_program(monkeypatch, serve_local_world(fake_server, info=bare))
+    d = act(program, MIND, "stats")["detail"]
+    assert d["origin"] == LOCAL_ORIGIN and d["local"] == {
+        "name": LOCAL_NAME,
+        "built_at": None,
+        "decoded": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(64, 64), (64.0, 64), (0.5, 0.5), (0.25, 0.25), (1024, 1024), (None, None), (True, None),
+     (math.inf, None), (math.nan, None), ("0.5\nx", "0.5 x")],
+)  # fmt: skip
+def test_gammas_keep_their_value_and_an_integer_stays_an_integer(monkeypatch, value, expected):
+    program = load_program(monkeypatch, closed_url())
+    got = program._summary({"id": "1", "gamma": value}, program.Release({}))["gamma"]
+    assert got == expected and type(got) is type(expected)
+
+
+def test_the_interface_down_claims_no_release(monkeypatch):
+    graph = asyncio.run(load_program(monkeypatch, closed_url()).view(PERSON, None, "unfold"))
+    assert graph["notes"][0] == "Neuron communities from the neuron-communities interface (read-only)."
+    assert graph["items"][0]["label"] == "Search neuron communities"
+
+
 # --------------------------------------------------------------------------- the hive's own checks (OMEGAHIVE_SRC)
 
 
@@ -530,3 +708,16 @@ def test_hive_validators_accept_every_result(program):
                 "neuron-communities", desc, act(program, ctx, action, params), AssertionError
             )
             assert out["status"] in {"done", "refused", "needs_input"}, (action, out)
+
+
+def test_hive_validators_accept_every_result_of_a_local_world(local):
+    """Results and work graphs without links (a local world has none) pass the hive's own checks."""
+    _hive_src()
+    from hive.core.programs import Programs, validate_result
+
+    desc = Programs._check_description(local.describe())
+    for ctx in (MIND, PERSON):
+        for action, params in LOCAL_CALLS:
+            out = validate_result("neuron-communities", desc, act(local, ctx, action, params), AssertionError)
+            assert out["status"] == "done" and out["detail"]["origin"] == LOCAL_ORIGIN, (action, out)
+            assert ("graph" in out) is (ctx is PERSON), (action, out)
