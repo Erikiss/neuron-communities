@@ -75,7 +75,8 @@ GEOMETRY_ENV = "NEURON_COMMUNITIES_GEOMETRY"
 PIPELINE_GEOMETRY = (32, 14336)
 PIPELINE_HUBS = {2: 4786, 3: 6390, 5: 7012, 6: 5866, 7: 6673, 9: 4255, 10: 11570, 11: 11321,
                  12: 13860, 13: 4208, 16: 1241, 18: 7417, 20: 3972, 23: 306, 24: 5326, 27: 8140, 29: 12010}  # fmt: skip
-#: Layer-necessity threshold of the pipeline (not recorded in a world).
+#: Layer-necessity threshold of the pipeline (TAU_LAYER; not recorded in a world): ``--tau-layer`` names
+#: another one when the run used it.
 DEFAULT_TAU_LAYER = TAU_LAYER
 
 DEFAULT_MIN_PROMPTS = 10
@@ -1048,8 +1049,11 @@ class _Builder:
         continuation: int,
         labels: dict[str, dict[str, Any]] | None,
         progress: Progress | None,
+        tau_layer: float = DEFAULT_TAU_LAYER,
     ):
         self.world, self.spanlocal = world, spanlocal
+        #: The layer-necessity threshold of the run (a world does not record it).
+        self.tau_layer = float(tau_layer)
         self.name = name
         self.geometry_spec = geometry
         self.dataset_root = dataset_root
@@ -1083,7 +1087,6 @@ class _Builder:
         span_local = span_local if isinstance(span_local, dict) else {}
         self.tau_nec = self._tau(span_local.get("tau_n"), TAU_NEC, "tau_n")
         self.tau_suff = self._tau(span_local.get("tau_s"), TAU_SUFF, "tau_s")
-        self.tau_layer = DEFAULT_TAU_LAYER
         self.whole_table = _table(W / "screen" / "subspan_table.json.gz")
         self.local_table = _table(S / "screen" / "subspan_table.json.gz")
         assign = W / "assignments" / "meta.json"
@@ -1548,11 +1551,15 @@ def build(
     labels: str | os.PathLike[str] | None = None,
     force: bool = False,
     progress: Progress | None = None,
+    tau_layer: float = DEFAULT_TAU_LAYER,
 ) -> BuildResult:
     """Compile the world ``world`` (and its span-local world) into the local release ``out``.
 
     ``gammas`` keeps the communities found at these resolutions (None: all); each community's gamma is the
-    smallest of them it was found at.  ``tokenizer`` (a ``tokenizer.json`` or a directory holding one) or
+    smallest of them it was found at.  ``tau_layer`` is the layer-necessity threshold the run used (the
+    pipeline's TAU_LAYER, 0.7, unless it was changed; a world does not record it): it sets the pass
+    fraction of the layer-necessity test in the detail files and ``thresholds.tau_layer`` of the release.
+    ``tokenizer`` (a ``tokenizer.json`` or a directory holding one) or
     ``decoder`` turns the prompts into text; without either they show token ids.  ``out`` must be empty or
     missing, or (with ``force``) a local release, which is replaced once the new one is complete.
     ``progress(stage, done, total)`` is called while the rows are read.  Raises :class:`BuildError`.
@@ -1572,6 +1579,16 @@ def build(
         raise BuildError("--max-prompts must lie between 1 and 10,000")
     if not isinstance(continuation, int) or not 0 <= continuation <= 64:
         raise BuildError("--continuation must lie between 0 and 64 tokens")
+    if (
+        isinstance(tau_layer, bool)
+        or not isinstance(tau_layer, (int, float))
+        or not math.isfinite(tau_layer)
+        or tau_layer <= 0
+    ):
+        raise BuildError(
+            f"--tau-layer must be a positive number (the run's layer-necessity threshold, default "
+            f"{DEFAULT_TAU_LAYER:g}), not {tau_layer!r}"
+        )
     if tokenizer is not None and decoder is not None:
         raise BuildError("give a tokenizer or a decoder, not both")
     gamma_filter = None if gammas is None else sorted({g for g in map(as_gamma, gammas) if g is not None})
@@ -1594,6 +1611,7 @@ def build(
         continuation=continuation,
         labels=label_map,
         progress=progress,
+        tau_layer=tau_layer,
     )
     b.read_inputs()
     chosen = b.select()

@@ -62,6 +62,21 @@ const S = {
   'foot.attribution': ['Daten: Goodfire AI · Neuron-Communities von Llama-3.1-8B · inoffizielle Oberfläche', 'Data: Goodfire AI · Neuron communities of Llama-3.1-8B · unofficial interface'],
   'foot.release': ['Release', 'Release'],
   'foot.mcpTip': ['MCP-Server für Sprachmodelle unter /mcp', 'MCP server for language models at /mcp'],
+  // while the release is not known (still loading, or the request failed): no source named
+  'sub.textGeometry': ['Inoffizielle Such-Oberfläche für die {n} Neuron-Communities eines Modells mit {layers} Layern × {d} MLP-Neuronen.', 'Unofficial search interface for the {n} neuron communities of a model with {layers} layers × {d} MLP neurons.'],
+  'sub.textNoModel': ['Inoffizielle Such-Oberfläche für {n} Neuron-Communities.', 'Unofficial search interface for {n} neuron communities.'],
+  'sub.neutral': ['Inoffizielle Such-Oberfläche für Neuron-Communities.', 'Unofficial search interface for neuron communities.'],
+  'foot.attributionNeutral': ['Neuron-Communities · inoffizielle Oberfläche', 'Neuron communities · unofficial interface'],
+  // a local release (`communities local build`, served with --local / NC_LOCAL_RELEASE)
+  'model.geometry': ['{layers} Layer × {d} MLP-Neuronen', '{layers} layers × {d} MLP neurons'],
+  'sub.local': ['Lokale Welt {name}', 'Local world {name}'],
+  'sub.built': ['gebaut {date}', 'built {date}'],
+  'sub.caps': ['Zahlen gedeckelt (ASSIGN_CAP)', 'counts capped (ASSIGN_CAP)'],
+  'sub.tokenIds': ['Prompts als Token-IDs', 'prompts as token ids'],
+  'local.tokenIds': ['Diese lokale Welt wurde ohne Tokenizer gebaut: Prompt-Texte zeigen Token-IDs ⟨id⟩, das Anfangs-Token (begin of text) eingeschlossen. Mit --tokenizer gebaut, zeigt sie Text.', 'This local world was built without a tokenizer: prompt texts show token ids ⟨id⟩, the begin-of-text token included. Built with --tokenizer, it shows text.'],
+  'caps.run': ['Dieser Lauf testete höchstens {cap} Prompts je Community mit bis zu 64 Neuronen; {k} der {n} Kandidaten-Communities erreichten ihre Grenze.', 'This run tested at most {cap} prompts per community of up to 64 neurons; {k} of the {n} communities of the dictionary reached their cap.'],
+  'foot.attributionLocal': ['Daten: Lokale Welt {name} · aus einem Pipeline-Lauf gebaut · inoffizielle Oberfläche', 'Data: Local world {name} · built from a pipeline run · unofficial interface'],
+  'doc.titleLocal': ['Neuron Communities · lokale Welt {name}', 'Neuron Communities · local world {name}'],
   'glossary.title': ['Begriffe', 'Glossary'],
   'glossary.intro': ['Nach der Methode des Forschungsbeitrags und den Beschriftungen des Explorers.', "Written from the research post's method and the explorer's captions."],
 
@@ -114,10 +129,13 @@ const S = {
   'class.calibration': ['Token-Unterdrückung', 'Token suppression'],
   'class.subword': ['Wortteile', 'Subword'],
   'class.other': ['Sonstige', 'Other'],
+  'class.unlabelled': ['Ohne Label', 'Unlabelled'],
 
   // ---------------------------------------------------------------- search
   'search.title': ['Communities durchsuchen', 'Search the communities'],
   'search.kpiPrompts': ['zurückgehaltene Prompts erklärt', 'held-out prompts explained'],
+  'search.kpiPromptsLocal': ['Prompts der Welt erklärt', 'prompts of the world explained'],
+  'search.placeholderEx': ['Suchen, z. B. {ex} …', 'Search, e.g. {ex}…'],
   'search.kpiGammas': ['Auflösungen', 'resolutions'],
   'search.kpiModel': ['Modell', 'model'],
   'search.label': ['Suchtext oder Filter', 'Search text or filters'],
@@ -144,6 +162,12 @@ const S = {
   'ex.phrase': ['genaue Phrase aus ganzen Wörtern', 'exact phrase of whole words'],
   'ex.class': ['nur eine Klasse (ID oder Name)', 'one class only (id or name)'],
   'ex.gamma': ['Leiden-Auflösung γ', 'Leiden resolution γ'],
+  'ex.gammaLocal': ['Auflösung γ, bei der die Community gefunden wurde', 'resolution γ at which the community was found'],
+  'ex.unlabelled': ['nur Communities ohne Label', 'only communities without a label'],
+  'ex.sortGamma': ['nach Auflösung γ sortiert, kleinste zuerst', 'sorted by resolution γ, smallest first'],
+  'ex.layerLocal': ['Hauptbereich überlappt Layer {from} bis {to}', 'main span overlaps layers {from} to {to}'],
+  'ex.neuronLocal': ['Communities mit diesem Neuron', 'communities that contain this neuron'],
+  'ex.inPromptsLocal': ['zusätzlich zu den Labels auch die Prompt-Texte durchsuchen', 'search the prompt texts as well as the labels'],
   'ex.neurons': ['höchstens 16 Neuronen im Hauptbereich', 'at most 16 neurons in the main span'],
   'ex.layer': ['Hauptbereich überlappt Layer 10 bis 14', 'main span overlaps layers 10 to 14'],
   'ex.neuron': ['Communities mit diesem Neuron (gespiegelte Details)', 'communities that contain this neuron (mirrored details)'],
@@ -190,6 +214,7 @@ const S = {
   'sort.nec': ['Notwendigkeit (Median-KL)', 'Necessity (median KL)'],
   'sort.suff': ['Hinreichend (Median-KL)', 'Sufficiency (median KL)'],
   'sort.name': ['Name', 'Name'],
+  'sort.gamma': ['Auflösung γ', 'Resolution γ'],
   'sort.direction': ['Richtung', 'Direction'],
   'sort.desc': ['absteigend, größte zuerst', 'descending, largest first'],
   'sort.asc': ['aufsteigend, kleinste zuerst', 'ascending, smallest first'],
@@ -207,7 +232,7 @@ const S = {
   'card.klTip': ['Median-KL: Notwendigkeit (hoch = die Community wird gebraucht) und Hinreichend (niedrig = die Community genügt allein)', 'Median KL: necessity (high = the community is needed) and sufficiency (low = the community alone suffices)'],
   'card.ablated': ['ohne Community:', 'community ablated:'],
   'card.clean': ['normal:', 'clean:'],
-  'prompt.eod': ['Dokumentende', 'end of document'],
+  'prompt.eod': ['Ende des Dokuments', 'end of document'],
   'strip.aria': ['Layer mit Neuronen: {layers}; Bereich {span}', 'Layers with neurons: {layers}; span {span}'],
 
   // ---------------------------------------------------------------- charts
@@ -278,6 +303,11 @@ const S = {
   ],
   'c.noHubs': ['Keine Always-on-Hubs in diesen Layern.', 'No always-on hubs in these layers.'],
   'c.unknown': ['Unbekannte Community', 'Unknown community'],
+  'c.unlabelledName': ['Community {id} ohne Label', 'unlabelled community {id}'],
+  'c.similarNoLabel': ['Diese Community hat kein Label: Es gibt keinen Text, mit dem sich andere vergleichen ließen.', 'This community has no label: there is no text to compare others with.'],
+  'c.overlapNoneLocal': ['Keine andere Community teilt Neuronen mit dieser.', 'No other community shares neurons with this one.'],
+  'c.noDetailLocal': ['Keine lesbare Detaildatei in der lokalen Welt', 'No readable detail file in the local world'],
+  'c.noDetailLocalText': ['Der Index der lokalen Welt führt diese Community, ihr Verzeichnis enthält aber keine lesbare Detaildatei für sie. Gezeigt wird der Indexeintrag. Abhilfe: die Welt neu bauen (communities local build … --force) und danach den Server neu starten.', "The local world's index lists this community, but its directory holds no readable detail file for it. Shown is the index entry. To fix it, build the world again (communities local build … --force), then restart the server."],
   'c.noDetail': ['Detaildatei nicht verfügbar', 'Detail file not available'],
   'c.noDetailText': ['Gezeigt wird der Indexeintrag. Tests, Neuronen, Teilbereiche und Prompts stehen in der Detaildatei, die dieser Server gerade nicht lesen kann:', 'Showing the index entry. Tests, neurons, sub-spans and prompts live in the detail file, which this server cannot read now:'],
   'c.noDetailRelease': ['Keine Detaildatei im Release', 'No detail file in the release'],
@@ -296,6 +326,7 @@ const S = {
   'tile.layers': ['Layer', 'Layers'],
   'tile.prompts': ['Erklärte Prompts', 'Prompts explained'],
   'tile.promptsTip': ['Zurückgehaltene Prompts, auf denen die Community im Hauptbereich alle drei Tests besteht', 'Held-out prompts on which the community passes all three tests on its main span'],
+  'tile.promptsTipLocal': ['Prompts der Welt, auf denen die Community im Hauptbereich alle drei Tests besteht. Zahlen einer lokalen Welt sind durch ASSIGN_CAP gedeckelt, Goodfires nicht: nicht vergleichbar.', "Prompts of the world on which the community passes all three tests on its main span. Counts of a local world are capped by ASSIGN_CAP, Goodfire's are not: not comparable."],
   'tile.ofTested': ['von {n} getesteten ({pct})', 'of {n} tested ({pct})'],
   'tile.nec': ['Median-KL notwendig', 'Median KL necessity'],
   'tile.necSub': ['besteht ab KL ≥ {tau}', 'passes at KL ≥ {tau}'],
@@ -336,6 +367,7 @@ const S = {
   'fam.neurons': ['Neuronen', 'Neurons'],
   'fam.prompts': ['Prompts', 'Prompts'],
   'pr.intro': ['Beispiele aus den {n} zurückgehaltenen Prompts, auf denen die Community im Hauptbereich notwendig und hinreichend ist (die Detaildatei enthält {file}).', 'Examples from the {n} held-out prompts on which the community is necessary and sufficient on its main span (the detail file holds {file}).'],
+  'pr.introLocal': ['Beispiele aus den {n} Prompts der Welt, auf denen die Community im Hauptbereich notwendig und hinreichend ist (die Detaildatei enthält {file}).', 'Examples from the {n} prompts of the world on which the community is necessary and sufficient on its main span (the detail file holds {file}).'],
   'pr.sort': ['Sortieren nach', 'Sort by'],
   'pr.sortNec': ['KL notwendig, höchste zuerst', 'KL necessity, highest first'],
   'pr.sortSuff': ['KL hinreichend, niedrigste zuerst', 'KL sufficiency, lowest first'],
@@ -346,6 +378,10 @@ const S = {
   'pr.all': ['Alle {n} zeigen', 'Show all {n}'],
   'pr.fewer': ['Weniger zeigen', 'Show fewer'],
   'pr.legend': ['Kontext: etwa die letzten 200 Zeichen bis zum markierten Wort. Danach folgt im Dokument das genannte Token (das Ziel); die drei Spalten zeigen die drei wahrscheinlichsten Tokens des Modells. ␣ Leerzeichen, ↵ Zeilenumbruch, ⇥ Tab, ⟨U+…⟩ Steuerzeichen.', "Context: about the last 200 characters, up to the highlighted word. The token shown next (the target) is the one that actually follows in the document; the three columns list the model's own top 3. ␣ space, ↵ newline, ⇥ tab, ⟨U+…⟩ control character."],
+  'pr.legendNoDist': ['Kontext: etwa die letzten 200 Zeichen bis zum markierten Wort. Danach folgt im Dokument das genannte Token (das Ziel); die wahrscheinlichsten Tokens des Modells enthält diese Detaildatei nicht. ␣ Leerzeichen, ↵ Zeilenumbruch, ⇥ Tab, ⟨U+…⟩ Steuerzeichen.', "Context: about the last 200 characters, up to the highlighted word. The token shown next (the target) is the one that actually follows in the document; this detail file does not hold the model's own top tokens. ␣ space, ↵ newline, ⇥ tab, ⟨U+…⟩ control character."],
+  'pr.legendIds': ['Kontext: die letzten Token-IDs ⟨id⟩ bis zur markierten; diese lokale Welt wurde ohne Tokenizer gebaut, das Anfangs-Token (begin of text) gehört dazu. Danach folgt im Dokument das genannte Token (das Ziel).', 'Context: the last token ids ⟨id⟩, up to the highlighted one; this local world was built without a tokenizer, and the begin-of-text token is included. The token shown next (the target) is the one that actually follows in the document.'],
+  'pr.legendTop3': ['Die drei Spalten zeigen die drei wahrscheinlichsten Tokens des Modells.', "The three columns list the model's own top 3."],
+  'pr.legendNoTop3': ['Die wahrscheinlichsten Tokens des Modells enthält diese Detaildatei nicht.', "This detail file does not hold the model's own top tokens."],
   'pr.next': ['im Dokument folgt:', 'next in the document:'],
   'pr.base': ['Volles Modell', 'Full model'],
   'pr.ablated': ['Community abgeschaltet', 'Community ablated'],
@@ -375,6 +411,7 @@ const S = {
   // ---------------------------------------------------------------- neuron page
   'n.kicker': ['Neuron', 'Neuron'],
   'n.where': ['Layer {layer} · Index {index} · ein MLP-Neuron von Llama-3.1-8B', 'Layer {layer} · index {index} · an MLP neuron of Llama-3.1-8B'],
+  'n.whereLocal': ['Layer {layer} · Index {index} · ein MLP-Neuron der lokalen Welt {name}', 'Layer {layer} · index {index} · an MLP neuron of the local world {name}'],
   'n.hub': ['Always-on-Hub', 'always-on hub'],
   'n.hubTitle': ['Always-on-Hub', 'Always-on hub'],
   'n.hubText': ['Dieses Neuron ist für fast jeden Prompt wichtig. Es wurde aus jeder Community entfernt und bleibt in jedem Hinreichend-Test erhalten.', 'This neuron matters for almost every prompt. It was removed from every community and is kept alive in every sufficiency test.'],
@@ -382,8 +419,10 @@ const S = {
   'n.communities': [['{n} Community enthält dieses Neuron', '{n} Communities enthalten dieses Neuron'], ['{n} community contains this neuron', '{n} communities contain this neuron']],
   'n.none': ['Keine Community enthält dieses Neuron.', 'No community contains this neuron.'],
   'n.nonePartial': ['Keine der gespiegelten Communities enthält dieses Neuron.', 'None of the mirrored communities contains this neuron.'],
+  'n.nonePartialLocal': ['Keine der Communities, deren Detaildatei im Verzeichnis der lokalen Welt liegt, enthält dieses Neuron.', "None of the communities whose detail file is in the local world's directory contains this neuron."],
   'n.noneHub': ['Als Always-on-Hub gehört es zu keiner Community.', 'As an always-on hub it belongs to no community.'],
   'note.partial': ['Berücksichtigt sind nur die {n} von {total} Communities mit gespiegelter Detaildatei ({what}).', 'Only the {n} of {total} communities with a mirrored detail file are covered ({what}).'],
+  'note.partialLocal': ['Berücksichtigt sind nur die {n} von {total} Communities, deren Detaildatei im Verzeichnis der lokalen Welt liegt ({what}).', "Only the {n} of {total} communities whose detail file is in the local world's directory are covered ({what})."],
   'note.overlaps': ['Überlappungen', 'overlaps'],
   'note.neurons': ['Neuron-Abfrage', 'neuron look-up'],
   'note.neuronFilters': ['Neuron-Filter', 'neuron filters'],
@@ -427,6 +466,8 @@ const S = {
   'mirror.forbidden': ['Spiegeln nicht erlaubt', 'Mirroring not allowed'],
   'mirror.conflict': ['Spiegeln nicht möglich', 'Mirroring not possible'],
   'mirror.busy': ['Zu viele Aufträge, bitte später erneut versuchen', 'Too many jobs, please try again later'],
+  'mirror.localComplete': [['Lokale Welt: Ihre {n} Detaildatei liegt in ihrem Verzeichnis; nichts wird heruntergeladen.', 'Lokale Welt: Alle {n} Detaildateien liegen in ihrem Verzeichnis; nichts wird heruntergeladen.'], ['Local world: its {n} detail file is in its directory; nothing is downloaded.', 'Local world: all {n} detail files are in its directory; nothing is downloaded.']],
+  'mirror.localPartial': ['Lokale Welt: {n} von {total} Detaildateien liegen in ihrem Verzeichnis; nichts wird heruntergeladen.', 'Local world: {n} of {total} detail files are in its directory; nothing is downloaded.'],
 };
 
 const locales = { de: 'de-DE', en: 'en-US' };
@@ -478,14 +519,15 @@ const NOTE_WHAT = {
 
 /**
  * A note of the server (English) in the interface language, where its form is known; the
- * server's own words otherwise (never a sentence half in German, half in English).
+ * server's own words otherwise (never a sentence half in German, half in English).  `local`: the
+ * server serves a local release, whose detail files are in its directory rather than mirrored.
  */
-export function serverNote(text) {
+export function serverNote(text, { local = false } = {}) {
   const seed = SEED_RE.exec(String(text || ''));
   if (seed) return t('note.seed', { seed: seed[1] }); // a string: a seed is not written as 650,704
   const m = NOTE_RE.exec(String(text || ''));
   const what = m && NOTE_WHAT[m[1].trim().toLowerCase()];
   if (!what) return String(text || '');
   const num = (s) => Number(String(s).replace(/[^\d]/g, ''));
-  return t('note.partial', { what: t(what), n: num(m[2]), total: num(m[3]) });
+  return t(local ? 'note.partialLocal' : 'note.partial', { what: t(what), n: num(m[2]), total: num(m[3]) });
 }

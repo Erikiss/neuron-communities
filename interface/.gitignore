@@ -10,3 +10,6 @@ htmlcov/
 /data/
 manifest.sqlite*
 deep-index.json*
+
+# A local release built from a pipeline run (docker-compose.yml serves ./local-release by default)
+/local-release/

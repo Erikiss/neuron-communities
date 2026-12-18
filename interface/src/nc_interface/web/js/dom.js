@@ -185,6 +185,24 @@ export function fmtBytes(n) {
   return fmtNum(x / 1e9, 2) + ' GB';
 }
 
+/**
+ * A gamma (the resolution a community was found at) as Python's format(x, 'g') writes it, as every
+ * other surface of this interface prints it: 64 -> "64", 0.5 -> "0.5", 1e-05 -> "1e-05"; '' for none.
+ * Not localised (no "0,5"): it is also how a search filter names it (gamma:0.5).
+ */
+export function fmtGamma(g) {
+  if (g == null || g === '' || typeof g === 'boolean') return '';
+  const x = Number(g);
+  if (!Number.isFinite(x)) return '';
+  if (x === 0) return '0';
+  // six significant digits; exponent notation below 1e-4 and from 1e6 on, trailing zeros dropped
+  const [mantissa, expText] = x.toExponential(5).split('e');
+  const exp = Number(expText);
+  const trim = (s) => (s.includes('.') ? s.replace(/0+$/, '').replace(/\.$/, '') : s);
+  if (exp < -4 || exp >= 6) return `${trim(mantissa)}e${exp < 0 ? '-' : '+'}${String(Math.abs(exp)).padStart(2, '0')}`;
+  return trim(x.toFixed(5 - exp));
+}
+
 /** "L0–L3" (a single layer: "L5"). */
 export function spanText(lo, hi) {
   if (lo == null) return '?';
@@ -226,10 +244,16 @@ export function isTyping(el) {
 
 /**
  * Split a prompt context into [head, last word, trailing whitespace]: the page highlights the
- * last word; the prompt's target is the token that follows it in the document.
+ * last word; the prompt's target is the token that follows it in the document.  With `ids` (a
+ * local release built without a tokenizer, whose texts are token ids "⟨1⟩⟨25⟩⟨173⟩") the last
+ * token id is the last word.
  */
-export function splitContext(text) {
+export function splitContext(text, { ids = false } = {}) {
   const s = String(text ?? '');
+  if (ids) {
+    const id = /^([\s\S]*?)(⟨\d{1,12}⟩)(\s*)$/.exec(s);
+    if (id) return [id[1], id[2], id[3]];
+  }
   const m = /^([\s\S]*?)(\S+)(\s*)$/.exec(s);
   return m ? [m[1], m[2], m[3]] : [s, '', ''];
 }
@@ -307,8 +331,11 @@ export function debounce(fn, ms) {
 
 // --------------------------------------------------------------------------- classes
 
-/** Classes with a colour in Goodfire's explorer; anything else is drawn as "other". */
-const KNOWN_CLASSES = new Set(['lexical', 'calibration', 'formatting', 'grammar', 'subword', 'topic', 'retrieval', 'other']);
+/**
+ * Classes with a colour in Goodfire's explorer, and "unlabelled" (a community of a local release
+ * without a label: drawn as a hollow dot); anything else is drawn as "other".
+ */
+const KNOWN_CLASSES = new Set(['lexical', 'calibration', 'formatting', 'grammar', 'subword', 'topic', 'retrieval', 'other', 'unlabelled']);
 
 /** CSS value of a class colour (custom properties in styles.css, with dark-mode steps). */
 export function classColor(classId) {
@@ -318,7 +345,7 @@ export function classColor(classId) {
 
 /** A small badge: colour dot + class name (colour never carries the class alone). */
 export function classBadge(classId, name, { tag = 'span', extra } = {}) {
-  return h(tag, { class: ['cls', extra].filter(Boolean).join(' '), style: { '--cls': classColor(classId) } },
+  return h(tag, { class: ['cls', classId === 'unlabelled' ? 'cls-unlabelled' : null, extra].filter(Boolean).join(' '), style: { '--cls': classColor(classId) } },
     h('span', { class: 'cls-dot', 'aria-hidden': 'true' }),
     h('span', { class: 'cls-name' }, name || classId || '?'));
 }

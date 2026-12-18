@@ -65,6 +65,8 @@
   --c-topic: #7b7b7b;
   --c-retrieval: #8c3a2c;
   --c-other: #b4b4b4;
+  /* a community without a label (a local release): grey, drawn as a ring instead of a dot */
+  --c-unlabelled: #a9a9a9;
 
   --strip-on: #4a4945;
   --strip-in: #cbc8be;
@@ -133,6 +135,7 @@
     --c-topic: #8e8e8e;
     --c-retrieval: #bb6454;
     --c-other: #9a9a9a;
+    --c-unlabelled: #9a9a9a;
     --strip-on: #e0ded7;
     --strip-in: #55534d;
     --strip-off: #2e2d2a;
@@ -196,6 +199,7 @@
     --c-topic: #8e8e8e;
     --c-retrieval: #bb6454;
     --c-other: #9a9a9a;
+    --c-unlabelled: #9a9a9a;
     --strip-on: #e0ded7;
     --strip-in: #55534d;
     --strip-off: #2e2d2a;
@@ -366,6 +370,11 @@ mark {
   color: var(--ink-3);
 }
 
+/* until GET api/v1/info says which model the release is about: kept in place, not shown */
+.brand-model.is-pending {
+  visibility: hidden;
+}
+
 .brand-tag {
   font-size: 0.68rem;
   font-weight: 650;
@@ -439,6 +448,18 @@ mark {
   padding: 0 20px 10px;
   font-size: 0.84rem;
   color: var(--ink-2);
+}
+
+/* a local world's short notes (caps, token ids): the full text is their tooltip and the footer note */
+.sub-note {
+  border-bottom: 1px dotted var(--ink-3);
+  cursor: help;
+}
+
+.sub-note:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
 }
 
 .subtitle a .icon,
@@ -755,6 +776,20 @@ kbd {
   border-radius: 50%;
   background: var(--cls, var(--c-other));
   flex: none;
+}
+
+/* unlabelled (a local release): a ring, so it never reads as one of the classes */
+.cls-unlabelled .cls-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--cls, var(--c-unlabelled));
+}
+
+/* "unlabelled community 7": a stand-in for a name, set apart from real labels */
+.card-title.is-unlabelled,
+.c-title.is-unlabelled,
+.mini-link.is-unlabelled {
+  font-style: italic;
+  font-weight: 560;
 }
 
 .mark-tag {
@@ -2501,6 +2536,12 @@ kbd {
 .attribution {
   font-weight: 650;
   color: var(--ink);
+}
+
+.local-note {
+  max-width: 100ch;
+  font-size: 0.8rem;
+  color: var(--ink-3);
 }
 
 .key-box {

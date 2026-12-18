@@ -6,6 +6,14 @@
 #
 # The mirror of the release lives in the volume /data.  Unofficial: the data belongs to Goodfire AI;
 # a server that other people can reach re-distributes it - ask Goodfire first (see README).
+#
+# A local release (built with `communities local build` from a run of the pipeline) instead:
+#
+#   docker run -d -p 127.0.0.1:8001:8000 -v /path/to/release:/release:ro -v nc-local-data:/data \
+#       -e NC_LOCAL_RELEASE=/release neuron-communities-interface
+#
+# (or `docker compose --profile local up -d local`).  The release stays read-only; /data then keeps
+# only the search index.  Restart the container after `communities local build --force`.
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

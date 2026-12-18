@@ -232,7 +232,12 @@ def test_the_glossary_says_what_the_data_means(cli):
     assert "cover the prompts on which it is necessary on its main span" in english
     assert "auf denen sie in ihrem Haupt-Layer-Bereich (main span) notwendig ist" in german
     assert "e.g. L2:1857 (layer 2, neuron 1857" in english and "z. B. L2:1857" in german
-    assert "hubs: 17 neurons that are important for almost every prompt, e.g. L2:4786" in english
+    assert "important for almost every prompt (17 in Goodfire's release, e.g. L2:4786; a local" in english
+    # Facts of Goodfire's release are said to be Goodfire's: a server may serve a local release instead.
+    assert "Llama-3.1-8B has 32 layers" not in english and "Llama-3.1-8B hat 32 Layer" not in german
+    assert "about 10% of the held-out prompts in Goodfire's release" in english
+    assert "local release:" in english and "unlabelled:" in english and "source:" in english
+    assert "sort=gamma" in english and "gamma:0.5" in english
     guide = llms_txt("http://127.0.0.1:8000")
     assert "GET http://127.0.0.1:8000/api/v1/neurons/L2:1857 " in guide and "a neuron (L2:1857)" in guide
     assert (
@@ -434,6 +439,58 @@ def test_serve_in_a_container_notes_what_decides_who_reaches_it(cli, monkeypatch
     failed(cli("serve", NC_IN_CONTAINER="perhaps"), "NC_IN_CONTAINER='perhaps' is not a yes/no value")
     dockerfile = (Path(__file__).parents[1] / "Dockerfile").read_text("utf-8")
     assert "\nENV NC_IN_CONTAINER=1\n" in dockerfile and '"serve", "--host", "0.0.0.0"' in dockerfile
+
+
+def test_compose_serves_a_local_release_on_a_port_of_its_own():
+    root = Path(__file__).parents[1]
+    text = (root / "docker-compose.yml").read_text("utf-8")
+    # No variable is required: Goodfire's service starts as before, without anything set for the local one.
+    assert (
+        ":?" not in text
+        and "NC_LOCAL_DIR=/path/to/release docker compose --profile local up -d local" in text
+    )
+    dockerfile = (root / "Dockerfile").read_text("utf-8")
+    assert "-v /path/to/release:/release:ro" in dockerfile and "-e NC_LOCAL_RELEASE=/release" in dockerfile
+    assert "/local-release/" in (root / ".gitignore").read_text("utf-8").splitlines()
+    yaml = pytest.importorskip("yaml")
+    compose = yaml.safe_load(text)
+    goodfire, local = compose["services"]["communities"], compose["services"]["local"]
+    assert "profiles" not in goodfire and local["profiles"] == ["local"]
+    assert goodfire["ports"] == ["${NC_BIND:-127.0.0.1}:${NC_PORT:-8000}:8000"]
+    assert local["ports"] == ["${NC_LOCAL_BIND:-127.0.0.1}:${NC_LOCAL_PORT:-8001}:8000"]
+    assert (
+        local["environment"]["NC_LOCAL_RELEASE"] == "/release"
+        and "NC_LOCAL_RELEASE" not in goodfire["environment"]
+    )
+    release, data = local["volumes"]
+    assert (release["type"], release["source"], release["target"]) == (
+        "bind",
+        "${NC_LOCAL_DIR:-./local-release}",
+        "/release",
+    )
+    assert release["read_only"] is True and release["bind"] == {"create_host_path": False}
+    assert data == "nc-local-data:/data" and goodfire["volumes"] == ["nc-data:/data"]
+    assert set(compose["volumes"]) == {"nc-data", "nc-local-data"}
+    for key in ("read_only", "tmpfs", "cap_drop", "security_opt", "image", "build"):
+        assert local[key] == goodfire[key], key
+
+
+def test_the_readme_explains_every_option_of_local_build():
+    import typer
+
+    root = Path(__file__).parents[1]
+    readme = (root / "README.md").read_text("utf-8")
+    assert "\n## Eigene Welten (lokale Pipeline-Ergebnisse)\n" in readme
+    assert "(#eigene-welten-lokale-pipeline-ergebnisse)" in readme and "| `NC_LOCAL_RELEASE` |" in readme
+    build = typer.main.get_command(app).commands["local"].commands["build"]
+    options = {opt for param in build.params for opt in param.opts if opt.startswith("--")}
+    assert options and not {opt for opt in options if f"`{opt}" not in readme}
+    # The pages of the swarms the section links to.
+    assert "](hive/README.md#7-eine-lokale-welt-lesen)" in readme
+    assert "\n## 7. Eine lokale Welt lesen\n" in (root / "hive" / "README.md").read_text("utf-8")
+    assert "](omega/plugins/neuron_communities/README.md#lokale-welt)" in readme
+    plugin = root / "omega" / "plugins" / "neuron_communities" / "README.md"
+    assert "\n## Lokale Welt\n" in plugin.read_text("utf-8")
 
 
 def test_mcp_runs_on_stdio(cli, monkeypatch):

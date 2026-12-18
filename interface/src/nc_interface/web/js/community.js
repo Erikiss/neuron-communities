@@ -4,10 +4,14 @@
 // When the detail file cannot be read (none in the release, not mirrored while the server does
 // not download, upstream down) the page shows the index entry with a notice that says why, and
 // offers to mirror the community where that can help.
+//
+// A local release (communities local build) has no explorer page, unlabelled communities (named
+// "unlabelled community <id>"), fractional gammas (0.5) and prompts without the model's top tokens;
+// the page leaves out what is not there and says so where the reader would look for it.
 
 import { api, isAbort } from './api.js';
 import {
-  h, icon, clear, replace, fmtInt, fmtKL, fmtFixed, fmtNum, fmtPct, spanText, classBadge, classColor, contextFrag, tokenEl,
+  h, icon, clear, replace, fmtInt, fmtKL, fmtFixed, fmtGamma, fmtNum, fmtPct, spanText, classBadge, classColor, contextFrag, tokenEl,
   splitContext, skeleton, promptText, showControls,
 } from './dom.js';
 import { t, className } from './i18n.js';
@@ -15,6 +19,7 @@ import { notice, errorBox, errorTitle, copyButton, keyedLink, segmented, toast }
 import { testHistogram, histDomain, coverageMap, probMeter, meter } from './charts.js';
 import { communityHash, neuronHash } from './state.js';
 import { mirrorIds, mirrorError, isOffline, mirrorAllowed } from './mirror.js';
+import { isLocal, displayName, hasName, tokenIds, UNLABELLED } from './release.js';
 
 const PROMPTS_FIRST = 10;
 const PROMPTS_STEP = 20;
@@ -24,8 +29,10 @@ const enc = (s) => encodeURIComponent(String(s));
 const plainId = (v) => /^\d{1,12}$/.test(String(v));
 
 function safeUrl(u) {
+  // no address (a local release has no explorer page): no link, not this page's own address
+  if (u == null || !String(u).trim()) return null;
   try {
-    const url = new URL(String(u || ''), location.href);
+    const url = new URL(String(u), location.href);
     return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null;
   } catch {
     return null;
@@ -56,23 +63,34 @@ function neuronChip(n, cls = '') {
   return h('a', { class: `nchip ${cls}`.trim(), href: neuronHash(ref) }, ref);
 }
 
+/** "γ 0.5 · " for a gamma, '' without one. */
+function gammaPart(g) {
+  const text = fmtGamma(g);
+  return text ? `γ ${text} · ` : '';
+}
+
 /** A compact row for similar and overlapping communities. */
 function miniRow(c, ...extra) {
-  return h('li', { class: 'mini', style: { '--cls': classColor(c.class_id) } },
+  return h('li', { class: c.class_id === UNLABELLED ? 'mini cls-unlabelled' : 'mini', style: { '--cls': classColor(c.class_id) } },
     h('span', { class: 'cls-dot', 'aria-hidden': 'true' }),
     h('div', { class: 'mini-main' },
-      h('a', { href: communityHash(c.id), class: 'mini-link' }, c.name || `#${c.id}`),
+      h('a', { href: communityHash(c.id), class: hasName(c) ? 'mini-link' : 'mini-link is-unlabelled' }, displayName(c)),
       h('div', { class: 'mini-meta' },
-        `${className(c.class_id, c.class_name)} · γ ${c.gamma} · #${c.id} · ${fmtInt(c.n_neurons)} ${t('unit.neurons', { n: c.n_neurons })} · `,
+        `${className(c.class_id, c.class_name)} · ${gammaPart(c.gamma)}#${c.id} · ${fmtInt(c.n_neurons)} ${t('unit.neurons', { n: c.n_neurons })} · `,
         h('span', { class: 'mono' }, spanText(c.layer_min, c.layer_max)),
         ` · ${fmtInt(c.n_prompts)} ${t('unit.prompts', { n: c.n_prompts })}`)),
     ...extra);
 }
 
+/** True when a prompt carries the model's top tokens (base, ablated or only); a local release may have none. */
+function hasDistributions(p) {
+  return [p.base, p.ablated, p.only].some((x) => Array.isArray(x) && x.length);
+}
+
 /** The partial-coverage note of answers that need mirrored detail files. */
 function coverageNote(res, whatKey) {
   if (!res || res.indexed == null || res.total == null || res.indexed >= res.total) return null;
-  return notice('info', null, h('p', null, t('note.partial', { what: t(whatKey), n: Number(res.indexed), total: Number(res.total) })));
+  return notice('info', null, h('p', null, t(isLocal() ? 'note.partialLocal' : 'note.partial', { what: t(whatKey), n: Number(res.indexed), total: Number(res.total) })));
 }
 
 export function communityPage(id, ctx) {
@@ -149,7 +167,8 @@ export function communityPage(id, ctx) {
 
   function title() {
     const c = data.detail || data.summary;
-    return showControls(c ? `${c.name} · #${c.id}` : `#${id}`);
+    // "unlabelled community 7" names its id already
+    return showControls(c ? (hasName(c) ? `${c.name} · #${c.id}` : displayName(c)) : `#${id}`);
   }
 
   // ------------------------------------------------------------------ rendering
@@ -207,16 +226,18 @@ export function communityPage(id, ctx) {
   function header(c) {
     const marks = [];
     if (c.curated) marks.push(h('span', { class: 'mark-tag', 'data-tip': `${t('card.curatedTip')}: ${c.curated}`, tabindex: '0' }, icon('star', 13), t('card.curated')));
-    if (c.mirrored) marks.push(h('span', { class: 'mark-tag', 'data-tip': t('card.mirroredTip'), tabindex: '0' }, icon('disk', 13), t('card.mirrored')));
+    // every detail file of a local release is in its directory: "mirrored" would say nothing there
+    if (c.mirrored && !isLocal()) marks.push(h('span', { class: 'mark-tag', 'data-tip': t('card.mirroredTip'), tabindex: '0' }, icon('disk', 13), t('card.mirrored')));
     const d = data.detail;
     const tax = d && d.taxonomy ? taxonomy(d.taxonomy) : null;
+    const gamma = fmtGamma(c.gamma);
     return h('header', { class: 'c-head', style: { '--cls': classColor(c.class_id) } },
       h('div', { class: 'c-kicker' },
         classBadge(c.class_id, className(c.class_id, c.class_name)),
-        h('span', { class: 'card-gamma', 'data-tip': t('card.gammaTip'), tabindex: '0' }, `γ ${c.gamma}`),
+        gamma ? h('span', { class: 'card-gamma', 'data-tip': t('card.gammaTip'), tabindex: '0' }, `γ ${gamma}`) : null,
         h('span', { class: 'mono muted' }, `#${c.id}`),
         ...marks),
-      h('h1', { class: 'c-title', tabindex: '-1' }, c.name || `#${c.id}`),
+      h('h1', { class: hasName(c) ? 'c-title' : 'c-title is-unlabelled', tabindex: '-1' }, displayName(c)),
       d && d.description ? h('p', { class: 'c-desc' }, d.description) : null,
       tax,
       actions(c));
@@ -281,7 +302,7 @@ export function communityPage(id, ctx) {
     return h('div', { class: 'tiles' },
       tile(t('tile.neurons'), fmtInt(c.n_neurons), tot.n_neurons != null && tot.n_neurons !== c.n_neurons ? t('tile.ofTotal', { n: fmtInt(tot.n_neurons) }) : t('tile.mainSpan'), t('tile.neuronsTip')),
       tile(t('tile.layers'), fmtInt(c.n_layers), h('span', { class: 'mono' }, spanText(c.layer_min, c.layer_max))),
-      tile(t('tile.prompts'), fmtInt(c.n_prompts), ms.n_tested ? t('tile.ofTested', { n: fmtInt(ms.n_tested), pct: fmtPct(c.n_prompts / ms.n_tested, 1) }) : null, t('tile.promptsTip')),
+      tile(t('tile.prompts'), fmtInt(c.n_prompts), ms.n_tested ? t('tile.ofTested', { n: fmtInt(ms.n_tested), pct: fmtPct(c.n_prompts / ms.n_tested, 1) }) : null, t(isLocal() ? 'tile.promptsTipLocal' : 'tile.promptsTip')),
       tile(t('tile.nec'), fmtKL(c.nec_med), t('tile.necSub', { tau: fmtNum(th.nec, 3) }), t('tile.necTip')),
       tile(t('tile.suff'), fmtKL(c.suff_med), t('tile.suffSub', { tau: fmtNum(th.suff, 3) }), t('tile.suffTip')));
   }
@@ -378,7 +399,7 @@ export function communityPage(id, ctx) {
     const rows = fam.map((f) => {
       const self = String(f.id) === String(d.id);
       return h('tr', { class: self ? 'row-main' : null },
-        h('th', { scope: 'row', class: 'nowrap' }, `γ ${f.gamma}`),
+        h('th', { scope: 'row', class: 'nowrap' }, fmtGamma(f.gamma) ? `γ ${fmtGamma(f.gamma)}` : '–'),
         h('td', null, self
           ? h('span', null, `#${f.id} `, h('span', { class: 'muted' }, `(${t('fam.self')})`))
           : plainId(f.id) ? h('a', { href: communityHash(f.id) }, `#${f.id}`) : h('span', null, `#${f.id}`)),
@@ -413,7 +434,7 @@ export function communityPage(id, ctx) {
     const picker = covs.length > 1
       ? segmented({
           label: t('cov.pick'),
-          options: covs.map((cv, i) => ({ value: i, label: `γ ${cv.gamma}` })),
+          options: covs.map((cv, i) => ({ value: i, label: fmtGamma(cv.gamma) ? `γ ${fmtGamma(cv.gamma)}` : `#${cv.id}` })),
           value: covIndex,
           onChange: (v) => {
             covIndex = Number(v);
@@ -482,12 +503,19 @@ export function communityPage(id, ctx) {
     };
     draw(false);
     const sec = section('prompts', t('c.prompts'),
-      h('p', { class: 'sec-intro' }, t('pr.intro', { n: fmtInt(d.n_prompts), file: fmtInt(d.n_prompts_in_file ?? all.length) })),
+      h('p', { class: 'sec-intro' }, t(isLocal() ? 'pr.introLocal' : 'pr.intro', { n: fmtInt(d.n_prompts), file: fmtInt(d.n_prompts_in_file ?? all.length) })),
       h('div', { class: 'ptools' }, h('label', { for: 'prompt-sort', class: 'sort-label' }, t('pr.sort')), sortSel, status),
-      h('p', { class: 'pr-legend small muted' }, t('pr.legend')),
+      h('p', { class: 'pr-legend small muted' }, promptLegend(all)),
       list, moreBox);
     sec._redraw = () => draw(false);
     return sec;
+  }
+
+  /** The legend of the prompt cards: how the context is shown, and whether the model's top tokens are there. */
+  function promptLegend(all) {
+    const dist = all.some(hasDistributions);
+    if (tokenIds()) return `${t('pr.legendIds')} ${t(dist ? 'pr.legendTop3' : 'pr.legendNoTop3')}`;
+    return t(dist ? 'pr.legend' : 'pr.legendNoDist');
   }
 
   function topList(items, target, label) {
@@ -512,11 +540,16 @@ export function communityPage(id, ctx) {
   }
 
   function promptCard(p, th) {
-    const [head, last, trail] = splitContext(p.text || '');
+    const ids = tokenIds();
+    const [head, last, trail] = splitContext(p.text || '', { ids });
     const target = p.target ?? '';
     const after = String(p.after || '');
     let rest = target && after.startsWith(target) ? after.slice(target.length) : after;
-    if (rest.length > 40) rest = `${rest.slice(0, 40)}…`;
+    if (rest.length > 40) {
+      // token ids are cut after a whole id (⟨…⟩), never inside one
+      const cut = ids ? rest.lastIndexOf('⟩', 40) + 1 : 40;
+      rest = `${rest.slice(0, cut > 0 ? cut : 40)}…`;
+    }
     return h('li', { class: 'pcard' },
       h('div', { class: 'pcard-head' },
         h('span', { class: 'pcard-id mono', tabindex: '-1' }, p.id),
@@ -530,16 +563,33 @@ export function communityPage(id, ctx) {
       h('p', { class: 'pcard-next' },
         h('span', { class: 'muted' }, t('pr.next')), ' ', tokenEl(target, { cls: 'tok-target', eod: t('prompt.eod') }),
         rest ? promptText('span', { class: 'pcard-after' }, ' ', contextFrag(rest)) : null),
-      h('div', { class: 'pcard-cols' },
-        h('div', { class: 'tcol' }, h('h4', { class: 'tcol-title' }, t('pr.base')), topList(p.base, target, t('pr.base'))),
-        h('div', { class: 'tcol' }, h('h4', { class: 'tcol-title' }, t('pr.ablated'), ' ', h('span', { class: 'muted' }, t('pr.ablatedSub'))), topList(p.ablated, target, t('pr.ablated'))),
-        h('div', { class: 'tcol' }, h('h4', { class: 'tcol-title' }, t('pr.only'), ' ', h('span', { class: 'muted' }, t('pr.onlySub'))), topList(p.only, target, t('pr.only')))));
+      // the model's top 3 with and without the community; a local release built without them has none
+      hasDistributions(p)
+        ? h('div', { class: 'pcard-cols' },
+            h('div', { class: 'tcol' }, h('h4', { class: 'tcol-title' }, t('pr.base')), topList(p.base, target, t('pr.base'))),
+            h('div', { class: 'tcol' }, h('h4', { class: 'tcol-title' }, t('pr.ablated'), ' ', h('span', { class: 'muted' }, t('pr.ablatedSub'))), topList(p.ablated, target, t('pr.ablated'))),
+            h('div', { class: 'tcol' }, h('h4', { class: 'tcol-title' }, t('pr.only'), ' ', h('span', { class: 'muted' }, t('pr.onlySub'))), topList(p.only, target, t('pr.only'))))
+        : null);
   }
 
   // ------------------------------------------------------------------ fallback without the detail file
 
   function fallbackSection(c) {
     const err = data.error || {};
+    if (isLocal()) {
+      // A local release reads its own directory: nothing to mirror or download.  A detail file
+      // missing (404) or damaged there needs the release built again, and the server restarted;
+      // anything else (a key, too many requests) is said as it is, with "try again" where it helps.
+      const broken = err.status === 404 || err.code === 'damaged';
+      const again = !broken && [0, 429, 502, 503, 504].includes(err.status)
+        ? h('p', { class: 'notice-actions' }, h('button', { type: 'button', class: 'btn btn-small', onclick: () => load() }, t('retry')))
+        : null;
+      const why = err.detail || err.message;
+      // the server says which file is missing or damaged; the title above says what that means here
+      return notice('warn', t(broken ? 'c.noDetailLocal' : 'c.noDetail'), h('p', null, t(broken ? 'c.noDetailLocalText' : 'c.noDetailText')),
+        why ? h('p', { class: 'notice-detail' }, broken ? why : `${errorTitle(err)}: ${why}`) : null,
+        again);
+    }
     if (err.status === 404) {
       // The index lists the community, but Goodfire publishes no detail file for it: mirroring
       // cannot help (an unknown id never gets here: its index entry would be missing too).
@@ -606,7 +656,7 @@ export function communityPage(id, ctx) {
   function exampleSection(c) {
     const ex = c.example;
     if (!ex || !ex.prompt) return null;
-    const [head, last, trail] = splitContext(ex.prompt);
+    const [head, last, trail] = splitContext(ex.prompt, { ids: tokenIds() });
     return section('example', t('c.example'),
       h('div', { class: 'pcard pcard-solo' },
         promptText('p', { class: 'pcard-context' }, ex.cut ? h('span', { class: 'muted' }, '…') : null, contextFrag(head), h('mark', { class: 'ctx-last' }, contextFrag(last)), contextFrag(trail)),
@@ -626,7 +676,9 @@ export function communityPage(id, ctx) {
     if (extra.similarErr) return replace(box, errorBox(extra.similarErr, () => loadSimilar()));
     if (extra.similar === undefined) return replace(box, skeleton(3));
     const list = extra.similar || [];
-    if (!list.length) return replace(box, h('p', { class: 'muted' }, t('c.similarNone')));
+    const c = data.detail || data.summary;
+    // similarity compares labels and descriptions: a community without a label has nothing to compare
+    if (!list.length) return replace(box, h('p', { class: 'muted' }, t(c && !hasName(c) ? 'c.similarNoLabel' : 'c.similarNone')));
     replace(box, h('ol', { class: 'minis' }, list.map((s) => miniRow(s.community,
       h('span', { class: 'mini-score', 'data-tip': t('c.similarTip'), tabindex: '0' },
         h('span', { class: 'mini-score-val' }, fmtFixed(s.score, 2)), meter(s.score, { label: t('c.similarity') }))))));
@@ -643,7 +695,7 @@ export function communityPage(id, ctx) {
     const res = extra.overlap || {};
     const list = res.neighbours || [];
     const note = coverageNote(res, 'note.overlaps');
-    if (!list.length) return replace(box, note, h('p', { class: 'muted' }, t('c.overlapNone')));
+    if (!list.length) return replace(box, note, h('p', { class: 'muted' }, t(isLocal() ? 'c.overlapNoneLocal' : 'c.overlapNone')));
     replace(box, note, h('ol', { class: 'minis' }, list.map((nb) => miniRow(nb.community,
       h('div', { class: 'mini-overlap' },
         h('span', { class: 'mini-score-val' }, t('c.shared', { n: Number(nb.shared) })),

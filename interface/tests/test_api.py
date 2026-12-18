@@ -178,7 +178,11 @@ def test_search_mistakes_are_400_with_a_reason(client):
     assert detail(q="class:purple") == "class: unknown class 'purple'"
     assert detail(**{"class": "purple"}) == "class: unknown class 'purple'"
     assert detail(q="nec:>=high").startswith("nec: cannot read '>=high'")
-    assert detail(gamma="64,abc") == "gamma: expected a comma list of whole numbers, got '64,abc'"
+    for bad in ("64,abc", "64,nan", "-1", "0"):
+        assert (
+            detail(gamma=bad)
+            == f"gamma: expected a comma list of positive numbers (64,256 or 0.5), got {bad!r}"
+        )
     assert detail(sort="weird").startswith("sort: unknown sort 'weird'; use one of relevance")
     assert detail(match="fuzzy").startswith("match: unknown match mode 'fuzzy'")
     assert detail(scope="everything").startswith("scopes: unknown search scope 'everything'")

@@ -26,11 +26,15 @@ from urllib.parse import quote, urlsplit
 
 from .models import (
     CLASS_COLORS,
+    UNLABELLED,
+    UNLABELLED_NAME,
     CommunityDetail,
     CommunitySummary,
     Histogram,
     Prompt,
     TokenProb,
+    display_name,
+    fmt_gamma,
 )
 from .search import SearchResponse
 
@@ -78,11 +82,28 @@ def code(text: str) -> str:
     return f"{fence}{pad}{text}{pad}{fence}"
 
 
-def span_text(layer_min: int | None, layer_max: int | None, n_layers: int | None = None) -> str:
+def span_text(
+    layer_min: int | None, layer_max: int | None, n_layers: int | None = None, layers: str = "layers"
+) -> str:
+    """``L0–L3 (2 layers)``; ``layers`` is the word for the count (German pages: ``Layer``)."""
     if layer_min is None:
         return "?"
     base = f"L{layer_min}" if layer_min == layer_max else f"L{layer_min}–L{layer_max}"
-    return f"{base} ({n_layers} layers)" if n_layers and n_layers > 1 else base
+    return f"{base} ({n_layers} {layers})" if n_layers and n_layers > 1 else base
+
+
+#: A context given as token ids (a local release built without a tokenizer): ``⟨1⟩⟨57⟩⟨71⟩``.
+_TOKEN_IDS = re.compile(r"(?:⟨\d+⟩)+")
+
+
+def split_last(text: str) -> tuple[str, str, str] | None:
+    """A context as ``(head, last, tail)``: its last word (the last token id for a context of token ids),
+    marked where the next token is predicted; None for a context without one."""
+    if _TOKEN_IDS.fullmatch(text):
+        cut = text.rindex("⟨")
+        return text[:cut], text[cut:], ""
+    m = re.match(r"^([\s\S]*?)(\S+)(\s*)\Z", text)
+    return (m.group(1), m.group(2), m.group(3)) if m else None
 
 
 def topk(items: list[TokenProb], k: int = 3) -> str:
@@ -141,11 +162,13 @@ def summary_line(c: CommunitySummary) -> str:
     """One line of Markdown (the data in it escaped):
 
     ``228121 · Grammar · γ64 · 10 neurons · L0–L3 · 19,755 prompts · nec 1.68 · suff 0.121 — name``
+
+    A community without a label (a local release) ends ``— unlabelled community <id>``.
     """
     parts = [
         _md_line(c.id),
         _md_line(c.class_name or c.class_id),
-        f"γ{c.gamma}" if c.gamma is not None else None,
+        f"γ{fmt_gamma(c.gamma)}" if c.gamma is not None else None,
         f"{c.n_neurons} neurons",
         span_text(c.layer_min, c.layer_max),
         f"{num(c.n_prompts)} prompts",
@@ -154,7 +177,7 @@ def summary_line(c: CommunitySummary) -> str:
         "curated" if c.curated else None,
         "mirrored" if c.mirrored else None,
     ]
-    return " · ".join(p for p in parts if p) + f" — {_md_line(c.name)}"
+    return " · ".join(p for p in parts if p) + f" — {_md_line(display_name(c))}"
 
 
 def example_line(c: CommunitySummary, width: int = 120) -> str | None:
@@ -165,9 +188,11 @@ def example_line(c: CommunitySummary, width: int = 120) -> str | None:
     context = _LINE_BREAK.sub("↵", ex.prompt)
     if len(context) > width:
         context = "…" + context[-width:]
+    nxt = f"next {code(visible(ex.next))}" if ex.next else "end of the document"
+    if ex.base is None and ex.ablated is None:  # a release without the model's predictions (a local one)
+        return f"{_md_line(context)} → {nxt}"
     base = f"{code(visible(ex.base.token))} {ex.base.p:.2f}" if ex.base else "—"
     abl = f"{code(visible(ex.ablated.token))} {ex.ablated.p:.2f}" if ex.ablated else "—"
-    nxt = f"next {code(visible(ex.next))}" if ex.next else "end of the document"
     return f"{_md_line(context)} → {nxt}; full model {base}, community ablated {abl}"
 
 
@@ -190,9 +215,9 @@ def _hist_line(name: str, h: Histogram | None, op: str) -> str:
 
 def prompt_markdown(p: Prompt, n: int | None = None, k: int = 3) -> str:
     context = p.text.replace("\r", "")
-    m = re.match(r"^([\s\S]*?)(\S+)(\s*)\Z", context)
-    if m:
-        head, last, tail = m.groups()
+    parts = split_last(context)
+    if parts:
+        head, last, tail = parts
         shown = f"{'…' if p.cut else ''}{head}«{last}»{tail}"
     else:
         shown = ("…" if p.cut else "") + context
@@ -203,12 +228,22 @@ def prompt_markdown(p: Prompt, n: int | None = None, k: int = 3) -> str:
         f"{lead}{_md_line(shown)}",
         (f"   - next token {code(visible(p.target))}" if p.target else "   - next: end of the document")
         + (f" (text goes on: {code(after[:60])})" if after else ""),
-        f"   - full model: {topk(p.base, k)}",
-        f"   - community ablated: {topk(p.ablated, k)}",
-        f"   - only the community: {topk(p.only, k)}",
-        f"   - KL: necessity {kl(p.nec)} · sufficiency {kl(p.suff)} · layer necessity {kl(p.layer_nec)} · id {code(p.id)}",
     ]
+    if has_predictions(p):  # a release without the model's predictions (a local one) leaves them out
+        lines += [
+            f"   - full model: {topk(p.base, k)}",
+            f"   - community ablated: {topk(p.ablated, k)}",
+            f"   - only the community: {topk(p.only, k)}",
+        ]
+    lines.append(
+        f"   - KL: necessity {kl(p.nec)} · sufficiency {kl(p.suff)} · layer necessity {kl(p.layer_nec)} · id {code(p.id)}"
+    )
     return "\n".join(lines)
+
+
+def has_predictions(p: Prompt) -> bool:
+    """The prompt carries the model's top predictions (Goodfire's release does; a local one may not)."""
+    return bool(p.base or p.ablated or p.only)
 
 
 def community_markdown(
@@ -225,10 +260,10 @@ def community_markdown(
         raise ValueError(
             f"unknown section(s) {', '.join(sorted(unknown))}; choose from {', '.join(SECTIONS)}"
         )
-    out: list[str] = [f"# {_md_line(d.name)}", ""]
+    out: list[str] = [f"# {_md_line(display_name(d))}", ""]
     head = [code(d.id), _md_line(d.class_name or d.class_id)]
     if d.gamma is not None:
-        head.append(f"γ {d.gamma}")
+        head.append(f"γ {fmt_gamma(d.gamma)}")
     if d.curated:
         head.append(f"curated ({_md_line(d.curated)})")
     explorer = _web_url(d.url)
@@ -314,7 +349,7 @@ def community_markdown(
         for m in detail.family:
             star = " (canonical)" if m.canonical else ""
             out.append(
-                f"- γ{m.gamma}: {code(m.id)} · {num(m.n_neurons)} neurons · {num(m.n_prompts)} prompts{star}"
+                f"- γ{fmt_gamma(m.gamma)}: {code(m.id)} · {num(m.n_neurons)} neurons · {num(m.n_prompts)} prompts{star}"
             )
         out.append("")
     if "coverage" in want and detail.coverage:
@@ -526,7 +561,12 @@ PAGE_LINKS: dict[str, str] = {
 
 
 def community_html(
-    d: CommunityDetail, *, max_prompts: int | None = 25, lang: str = "en", links: str | None = None
+    d: CommunityDetail,
+    *,
+    max_prompts: int | None = 25,
+    lang: str = "en",
+    links: str | None = None,
+    source: str | None = None,
 ) -> str:
     """A standalone page for one community, good for reading, saving and printing.
 
@@ -535,7 +575,9 @@ def community_html(
     from there: ``"page"`` for ``/c/<id>``, ``"api"`` for
     ``/api/v1/communities/<id>?format=html``, ``None`` (a file of its own) for no
     links inside the site at all.  Only ids that look like community ids and
-    http(s) addresses ever become links.
+    http(s) addresses ever become links.  ``source`` is the ``source`` of the
+    release (``goodfire``, the default, or ``local:<name>``): it names where the
+    data comes from at the foot of the page.
     """
     if links is not None and links not in PAGE_LINKS:
         raise ValueError(f"links must be one of {', '.join(PAGE_LINKS)} or None, not {links!r}")
@@ -566,13 +608,17 @@ def community_html(
         tools.append(f'<a href="{html.escape(explorer)}" rel="noopener">Goodfire</a>')
     tools.append('<button onclick="window.print()">' + L("Print", "Drucken") + "</button>")
     color = CLASS_COLORS.get(d.class_id, CLASS_COLORS["other"])
+    title = d.name if (d.name or "").strip() else display_name(d, lang)
+    badge = (
+        L(UNLABELLED_NAME, "noch ohne Label") if d.class_id == UNLABELLED else (d.class_name or d.class_id)
+    )
     tot = d.total
     rows = [
         (L("neurons", "Neuronen"), num(d.n_neurons), num(tot.n_neurons)),
         (
             L("layers", "Layer"),
-            span_text(d.layer_min, d.layer_max, d.n_layers),
-            span_text(tot.layer_min, tot.layer_max, tot.n_layers),
+            span_text(d.layer_min, d.layer_max, d.n_layers, L("layers", "Layer")),
+            span_text(tot.layer_min, tot.layer_max, tot.n_layers, L("layers", "Layer")),
         ),
         (L("prompts explained", "erklärte Prompts"), num(d.n_prompts), num(tot.n_prompts)),
         (L("median KL ablated (necessity)", "Median-KL ohne Community (notwendig)"), kl(d.nec_med), ""),
@@ -590,12 +636,12 @@ def community_html(
         "<!DOCTYPE html>",
         f'<html lang="{"de" if de else "en"}"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
-        f"<title>{html.escape(d.name)} · {html.escape(d.id)}</title>",
+        f"<title>{html.escape(title)} · {html.escape(d.id)}</title>",
         f"<style>{_PAGE_CSS}</style></head><body><main>",
         '<div class="toolbar">' + "".join(tools) + "</div>",
-        f"<h1>{html.escape(d.name)}</h1>",
-        f'<div class="meta"><span class="badge" style="background:{color}">{html.escape(d.class_name or d.class_id)}</span> '
-        f"<code>{html.escape(d.id)}</code> · γ {d.gamma if d.gamma is not None else '—'}"
+        f"<h1>{html.escape(title)}</h1>",
+        f'<div class="meta"><span class="badge" style="background:{color}">{html.escape(badge)}</span> '
+        f"<code>{html.escape(d.id)}</code> · γ {fmt_gamma(d.gamma) if d.gamma is not None else '—'}"
         + (f" · {L('curated', 'kuratiert')}" if d.curated else "")
         + "</div>",
     ]
@@ -620,7 +666,7 @@ def community_html(
             if h is None:
                 continue
             parts.append(
-                f"<tr><th>{html.escape(name)}</th><td>median {kl(h.median)}</td><td>{pct(h.pass_rate)} {op} τ={kl(h.tau)}</td>"
+                f"<tr><th>{html.escape(name)}</th><td>{L('median', 'Median')} {kl(h.median)}</td><td>{pct(h.pass_rate)} {op} τ={kl(h.tau)}</td>"
                 f"<td>{num(h.n)} {L('prompts', 'Prompts')}</td></tr>"
             )
         parts.append("</table>")
@@ -638,7 +684,7 @@ def community_html(
         parts.append(f"<h2>{L('Family', 'Familie')}</h2><ul>")
         for m in d.family:
             parts.append(
-                f"<li>γ{m.gamma}: {member(m.id)} · {num(m.n_neurons)} "
+                f"<li>γ{fmt_gamma(m.gamma)}: {member(m.id)} · {num(m.n_neurons)} "
                 f"{L('neurons', 'Neuronen')} · {num(m.n_prompts)} {L('prompts', 'Prompts')}{' ★' if m.canonical else ''}</li>"
             )
         parts.append("</ul>")
@@ -648,34 +694,53 @@ def community_html(
             f"<h2>{L('Prompts', 'Prompts')} ({len(prompts)} / {d.n_prompts_in_file or len(d.prompts)})</h2>"
         )
         for p in prompts:
-            m = re.match(r"^([\s\S]*?)(\S+)(\s*)\Z", p.text)
-            if m:
+            parts_of = split_last(p.text)
+            if parts_of:
                 ctx = (
-                    html.escape(m.group(1))
-                    + f'<span class="last">{html.escape(m.group(2))}</span>'
-                    + html.escape(m.group(3))
+                    html.escape(parts_of[0])
+                    + f'<span class="last">{html.escape(parts_of[1])}</span>'
+                    + html.escape(parts_of[2])
                 )
             else:
                 ctx = html.escape(p.text)
-            parts.append(
-                '<div class="prompt">'
-                f'<div class="ctx">{"…" if p.cut else ""}{ctx}</div>'
-                f'<div class="small">{L("next token", "nächstes Token")} {_tok(p.target) if p.target else L("(end of document)", "(Dokumentende)")} · KL nec {kl(p.nec)} · suff {kl(p.suff)} · '
-                f"layer {kl(p.layer_nec)} · <code>{html.escape(p.id)}</code></div>"
+            # A release without the model's predictions (a local one) has no columns to show.
+            preds = (
                 '<div class="preds">'
                 + _preds(L("full model", "volles Modell"), p.base)
                 + _preds(L("community ablated", "Community entfernt"), p.ablated)
                 + _preds(L("only the community", "nur die Community"), p.only)
-                + "</div></div>"
+                + "</div>"
+                if has_predictions(p)
+                else ""
             )
-    source = (
-        f'<a href="{html.escape(explorer)}">Neuron Community Explorer</a>'
-        if explorer
-        else "Neuron Community Explorer"
-    )
-    parts.append(
-        f'<p class="small">{L("Data", "Daten")}: Goodfire AI, {source} · '
-        f"{L('unofficial interface', 'inoffizielles Interface')}</p>"
-    )
+            parts.append(
+                '<div class="prompt">'
+                f'<div class="ctx">{"…" if p.cut else ""}{ctx}</div>'
+                f'<div class="small">{L("next token", "nächstes Token")} {_tok(p.target) if p.target else L("(end of document)", "(Ende des Dokuments)")} · KL nec {kl(p.nec)} · suff {kl(p.suff)} · '
+                f"{L('layer', 'Layer')} {kl(p.layer_nec)} · <code>{html.escape(p.id)}</code></div>"
+                + preds
+                + "</div>"
+            )
+    local = (source or "").startswith("local:")
+    if local:
+        name = source.partition(":")[2]  # type: ignore[union-attr]
+        parts.append(
+            f'<p class="small">{L("Data", "Daten")}: '
+            + L(
+                f"local world {html.escape(name)}, built from a pipeline run (not Goodfire's release)",
+                f"lokale Welt {html.escape(name)}, aus einem eigenen Pipeline-Lauf gebaut (nicht Goodfires Release)",
+            )
+            + "</p>"
+        )
+    else:
+        origin = (
+            f'<a href="{html.escape(explorer)}">Neuron Community Explorer</a>'
+            if explorer
+            else "Neuron Community Explorer"
+        )
+        parts.append(
+            f'<p class="small">{L("Data", "Daten")}: Goodfire AI, {origin} · '
+            f"{L('unofficial interface', 'inoffizielles Interface')}</p>"
+        )
     parts.append("</main></body></html>")
     return "\n".join(parts)

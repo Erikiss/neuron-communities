@@ -5,6 +5,7 @@
     from nc_interface import notebook
 
     nc = notebook.open_communities()           # the notebook's Communities (settings from NC_* variables)
+    notebook.status(nc)                        # which release: Goodfire's, or a local one (local=DIR)
     server = notebook.start(nc)                # web page, REST API and MCP endpoint in the background
     notebook.table(nc.search("plural class:grammar"))
     notebook.show_community("228121")
@@ -37,6 +38,12 @@ every host name is accepted.
 The server always listens on 127.0.0.1 only: agents running in the same runtime
 reach the MCP endpoint at ``http://127.0.0.1:<port>/mcp``; nothing outside does.
 
+A local release (built with ``communities local build`` from a run of the
+pipeline) is served instead of Goodfire's with ``open_communities(local=DIR)`` or
+``start(local=DIR)`` (or ``NC_LOCAL_RELEASE=DIR``); it is read from that directory
+and is complete, so :func:`mirror`, :func:`backup` and :func:`restore` refuse it
+with one line: back it up by copying the directory.
+
 IPython and ``google.colab`` are imported only when needed, so this module also
 imports in plain Python (and in the tests).
 """
@@ -59,6 +66,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from .config import Settings, release_id
+from .local import LOCAL_MIRROR_REFUSAL
 from .mirror import MirrorReport
 from .models import CommunitySummary
 from .search import SearchHit, SearchQuery, SearchResponse
@@ -95,6 +103,7 @@ __all__ = [
     "show_community",
     "show_search",
     "start",
+    "status",
     "stop",
     "table",
 ]
@@ -120,6 +129,11 @@ _COLUMNS = ("id", "name", "class", "gamma", "neurons", "span", "prompts", "nec",
 #: Largest file :func:`restore` takes from an archive (compressed, and once unpacked).  The biggest
 #: file of a release, index.json, is about 0.4 MB packed and 2 MB unpacked.
 _MAX_MEMBER_BYTES = 64 * 1024 * 1024
+#: What :func:`backup` and :func:`restore` say for a local release (its directory is the whole release).
+LOCAL_BACKUP_REFUSAL = (
+    "a local release is the directory you built: copy that directory instead (backup and restore keep "
+    "a mirror of Goodfire's release)"
+)
 
 
 # --------------------------------------------------------------------------- environment
@@ -141,8 +155,11 @@ def settings_for_notebook(**overrides: Any) -> Settings:
     """Settings from the environment, with a data directory that suits the notebook host.
 
     In Colab the mirror lives on the session's own disk (:data:`COLAB_DATA_DIR`)
-    unless ``NC_DATA_DIR`` names another place.
+    unless ``NC_DATA_DIR`` names another place.  ``local=DIR`` (or
+    ``local_release=DIR``) serves the local release in that directory.
     """
+    if "local" in overrides:
+        overrides["local_release"] = overrides.pop("local")
     settings = Settings.from_env()
     if in_colab() and not os.environ.get("NC_DATA_DIR", "").strip():
         settings = settings.with_overrides(data_dir=COLAB_DATA_DIR)
@@ -191,7 +208,17 @@ class NotebookServer:
     def _repr_html_(self) -> str:  # pragma: no cover - notebook display
         state = "läuft · running" if self.running else "gestoppt · stopped"
         url = html.escape(self.url)
-        return f'Neuron Communities Interface ({state}): <a href="{url}" target="_blank" rel="noopener">{url}</a>'
+        return (
+            f"Neuron Communities Interface ({state}; {html.escape(_source_text(self.nc))}): "
+            f'<a href="{url}" target="_blank" rel="noopener">{url}</a>'
+        )
+
+
+def _source_text(nc: Communities) -> str:
+    """Which release ``nc`` serves, in German and English (known without loading the release)."""
+    if nc.is_local:
+        return f"lokale Welt · local world {nc.local_name}"
+    return "Goodfires Release · Goodfire's release"
 
 
 _current: NotebookServer | None = None
@@ -205,6 +232,8 @@ def open_communities(**settings: Any) -> Communities:
     create a fresh service; a running server keeps the one it was started with
     until :func:`start` is called again.  :func:`start` serves this same object,
     so the page and the Python cells see one mirror and one search index.
+    ``open_communities(local=DIR)`` serves the local release in ``DIR`` instead
+    of Goodfire's (read-only; nothing is downloaded).
 
     In Colab, ``NC_DATA_DIR`` is set for this process when it is unset, so that
     shell commands in the notebook (``!communities search ...``) use the same mirror.
@@ -219,6 +248,44 @@ def open_communities(**settings: Any) -> Communities:
 
 def _service(nc: Communities | None) -> Communities:
     return nc or (_current.nc if _current is not None else None) or open_communities()
+
+
+def status(nc: Communities | None = None, *, show: bool = True) -> dict[str, Any]:
+    """Which release the notebook serves and how much of it is here; printed in German and English.
+
+    Returns ``source`` (``goodfire`` or ``local:<name>``), ``release_id``, ``model``,
+    ``communities`` and ``mirrored``, and for a local release ``local`` (name,
+    built_at, decoded, caps: its counts are capped and not comparable with
+    Goodfire's release).  No file path is part of it.
+    """
+    nc = _service(nc)
+    info = nc.info()
+    out: dict[str, Any] = {key: info.get(key) for key in ("source", "release_id", "model", "communities")}
+    out["mirrored"] = (info.get("mirror") or {}).get("mirrored", 0)
+    if info.get("local"):
+        out["local"] = info["local"]
+    if show:
+        print(_status_text(out))
+    return out
+
+
+def _status_text(facts: dict[str, Any]) -> str:
+    count = f"{facts.get('communities') or 0:,} Communities"
+    local = facts.get("local")
+    if not local:
+        return (
+            f"Quelle · source: Goodfire · Release {facts.get('release_id')} · {count} · "
+            f"{facts.get('mirrored') or 0:,} gespiegelt · mirrored"
+        )
+    if local.get("decoded"):
+        prompts = "Prompts als Text · prompts as text"
+    else:
+        prompts = "Prompts als Token-Nummern · prompts as token ids"
+    return (
+        f"Quelle · source: lokale Welt · local world {local.get('name')} · Release {facts.get('release_id')} · "
+        f"{count} · {prompts}\n"
+        f"Gekappte Zahlen, nicht mit Goodfire vergleichbar · capped counts, not comparable: {local.get('caps')}"
+    )
 
 
 # --------------------------------------------------------------------------- the server
@@ -260,7 +327,8 @@ def start(
     ``port`` is the first port tried (the next free one is taken; 0 = any).
     ``public_url`` is the address your browser reaches the server under, when it is
     neither Colab's proxy nor this machine.  Calling ``start()`` again stops the
-    previous server first.
+    previous server first.  ``start(local=DIR)`` serves the local release in ``DIR``
+    (a new service; not together with ``nc``).
     """
     global _current
     import logging
@@ -273,6 +341,10 @@ def start(
         _current.stop()
         _current = None
     colab = in_colab()
+    if nc is not None and ({"local", "local_release"} & set(settings)):
+        raise ValueError(
+            "start(local=DIR) opens a service of its own: leave out nc, or open it with local=DIR"
+        )
     if nc is None:
         nc = open_communities(**settings)
     elif settings:
@@ -396,6 +468,8 @@ def backup(target: str | Path, nc: Communities | None = None) -> Path:
     import tarfile
 
     nc = _service(nc)
+    if nc.is_local:
+        raise PermissionError(LOCAL_BACKUP_REFUSAL)
     store = nc.source.store
     release = store.root.name
     data_dir = nc.settings.data_dir
@@ -430,12 +504,17 @@ def restore(archive: str | Path, data_dir: str | Path | None = None) -> int:
     ``<release>/files/*.json.gz`` and ``release.json`` are skipped; a
     ``release.json`` is taken only when the data directory has none and it names
     a release on Goodfire's host.  The notebook's open service is brought up to
-    date afterwards.
+    date afterwards.  Without ``data_dir``, a notebook that serves a local release
+    refuses (:data:`LOCAL_BACKUP_REFUSAL`): there is no mirror to fill.
     """
     import tarfile
 
     from .upstream import PRESENT, Store
 
+    if data_dir is None:
+        nc = _current.nc if _current is not None else _nc
+        if nc is not None and nc.is_local:
+            raise PermissionError(LOCAL_BACKUP_REFUSAL)
     base = Path(data_dir).expanduser() if data_dir is not None else _default_data_dir()
     base.mkdir(parents=True, exist_ok=True)
     stores: dict[str, Store] = {}
@@ -693,9 +772,12 @@ def mirror(request: MirrorRequest, *, nc: Communities | None = None, progress: b
     release (``MirrorRequest(all=True)``) needs Goodfire's consent.
 
     Colab's stop button (or Ctrl-C) ends the run at once; what arrived stays and
-    is indexed, and the same call later continues where it stopped.
+    is indexed, and the same call later continues where it stopped.  A local
+    release has nothing to download: PermissionError (:data:`~nc_interface.local.LOCAL_MIRROR_REFUSAL`).
     """
     nc = _service(nc)
+    if nc.is_local:
+        raise PermissionError(LOCAL_MIRROR_REFUSAL)
     plan = nc.plan_mirror(request)
     est = plan.estimate()
     print(

@@ -2,12 +2,16 @@
 // where one job may cover every community, with Goodfire's terms beside it) with the progress
 // of the background job (polled every 2 s), cancelling, and the "mirror this community" action of
 // a detail page.
+//
+// A local release (communities local build) is served from its own directory: nothing is
+// downloaded, so the footer only says whether every detail file is there.
 
 import { api, isAbort } from './api.js';
 import { h, icon, clear, fmtInt, fmtBytes } from './dom.js';
 import { t } from './i18n.js';
 import { toast, errorTitle, confirmDialog } from './ui.js';
 import { meter } from './charts.js';
+import { isLocal } from './release.js';
 
 const POLL_MS = 2000;
 const ACTIVE = new Set(['queued', 'running']);
@@ -23,6 +27,7 @@ let status = null;
 /** What this server allows API mirror jobs: { max_per_job, allowed } (older servers say nothing). */
 const policy = { max_per_job: null, allowed: null };
 let offline = false;
+let local = false; // a local release: no mirror, its detail files are in its directory
 let job = null; // the job the footer shows and polls
 let pollTimer = 0;
 let lastError = null;
@@ -42,11 +47,12 @@ function takePolicy(mirror) {
 export function createMirrorStatus(info) {
   host = h('div', { class: 'mirror', 'aria-live': 'polite' });
   offline = !!(info && info.offline);
+  local = isLocal(info);
   status = info && info.mirror ? info.mirror : null;
   takePolicy(status);
   render();
   refreshStatus();
-  resumeJob();
+  if (!local) resumeJob(); // a local release has no mirror jobs
   return host;
 }
 
@@ -98,6 +104,10 @@ function render() {
     host.appendChild(h('p', { class: 'mirror-line muted' }, lastError ? `${t('mirror.unknown')}: ${lastError.detail || lastError.message}` : t('mirror.loading')));
     return;
   }
+  if (local) {
+    renderLocal();
+    return;
+  }
   const share = status.communities ? status.mirrored / status.communities : 0;
   host.appendChild(h('div', { class: 'mirror-line' },
     icon('disk', 15),
@@ -138,6 +148,17 @@ function render() {
   host.appendChild(h('p', { class: 'mirror-note' },
     h('button', { type: 'button', class: 'btn btn-small', onclick: startAll }, icon('download', 14), h('span', null, t('mirror.all'))),
     ' ', h('span', { class: 'muted small' }, t('mirror.allHint'), ' ', t('mirror.consent'))));
+}
+
+/** A local release: how many of its detail files are in its directory; no meter, no buttons, no fault. */
+function renderLocal() {
+  const total = Number(status.communities) || 0;
+  const have = Number(status.mirrored) || 0;
+  const complete = status.complete === true || (total > 0 && have >= total);
+  host.appendChild(h('p', { class: 'mirror-line mirror-local' },
+    icon('disk', 15),
+    h('span', null, complete ? t('mirror.localComplete', { n: total }) : t('mirror.localPartial', { n: have, total })),
+    status.damaged_files ? h('span', { class: 'warn-text small' }, icon('warn', 13), t('mirror.damaged', { n: Number(status.damaged_files) })) : null));
 }
 
 function explain(err) {

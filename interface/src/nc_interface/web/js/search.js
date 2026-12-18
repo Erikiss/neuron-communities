@@ -6,19 +6,20 @@
 
 import { api, isAbort } from './api.js';
 import {
-  h, icon, clear, replace, fmtInt, fmtKL, fmtFixed, spanText, markedText, unmarked, debounce, classBadge,
+  h, icon, clear, replace, fmtInt, fmtKL, fmtFixed, fmtGamma, spanText, markedText, unmarked, debounce, classBadge,
   classColor, contextFrag, tokenEl, splitContext, promptText,
 } from './dom.js';
 import { t, className, serverNote } from './i18n.js';
 import { popover, notice, errorBox, segmented } from './ui.js';
 import { layerStrip } from './charts.js';
+import { isLocal, displayName, modelText, tokenIds, UNLABELLED } from './release.js';
 import {
   SORTS, MAX_NEURONS, MIN_LAYERS, defaultState, stateFromParams, isExplorerHash, apiParams, hasFilters, stateKey,
   searchHash, communityHash, neuronHash, navigate,
 } from './state.js';
 
 const PAGE = 24;
-const DESC_DEFAULT = { relevance: true, prompts: true, neurons: true, layers: true, nec: true, suff: false, name: false };
+const DESC_DEFAULT = { relevance: true, prompts: true, neurons: true, layers: true, nec: true, suff: false, gamma: false, name: false };
 const NEURON_RE = /^L(\d{1,2})\s*[:/]\s*N?(\d{1,6})$/i;
 const ID_RE = /^(?:#?c\/|#)?(\d{1,9})$/;
 
@@ -45,18 +46,81 @@ const OPERATORS = [
   ['prompts:>=1000 sort:nec', 'ex.sort'],
 ];
 
-/** The syntax help: examples that run when clicked. */
-export function syntaxHelp(panel, close, run) {
+// --------------------------------------------------------------------------- examples of a local release
+
+/** The first gamma of the release (as a filter writes it), or ''. */
+function firstGamma(info) {
+  const gammas = (info && Array.isArray(info.gammas) ? info.gammas : []).map(fmtGamma).filter(Boolean);
+  return gammas[0] || '';
+}
+
+/** A class filter that finds something in the release: unlabelled communities first, else the first class. */
+function classExample(info) {
+  const classes = info && Array.isArray(info.classes) ? info.classes : [];
+  if (classes.some((c) => c && c.id === UNLABELLED)) return [`class:${UNLABELLED}`, 'ex.unlabelled'];
+  const first = classes.find((c) => c && /^[\w-]{1,40}$/.test(String(c.id)));
+  return first ? [`class:${first.id}`, 'ex.class'] : null;
+}
+
+/**
+ * The syntax help's examples for the release served.  Goodfire's release: EXAMPLES and OPERATORS as
+ * they are.  A local release has its own gammas and geometry, unlabelled communities and no curated
+ * ones, so the examples that would find nothing there are replaced or left out; `someId` is the id of
+ * a community on screen (for the "open by id" example).
+ */
+function examplesFor(info, someId) {
+  if (!isLocal(info)) return { examples: EXAMPLES, operators: OPERATORS };
+  const gamma = firstGamma(info);
+  const cls = classExample(info);
+  const layer = Array.isArray(info.layers) && Number.isInteger(info.layers[0]) ? info.layers[0] : 0;
+  const examples = [];
+  for (const [q, key] of EXAMPLES) {
+    if (q === 'class:grammar') {
+      if (cls) examples.push(cls);
+    } else if (q === 'gamma:64') {
+      if (gamma) examples.push([`gamma:${gamma}`, 'ex.gammaLocal']);
+    } else if (q === 'layer:10..14') {
+      // a span inside the release's layers (Goodfire's 10..14 would find nothing in a small world)
+      const last = Array.isArray(info.layers) && Number.isInteger(info.layers[1]) ? info.layers[1] : layer;
+      const to = Math.min(last, layer + Math.max(1, Math.floor((last - layer) / 2)));
+      examples.push([`layer:${layer}..${to}`, ['ex.layerLocal', { from: String(layer), to: String(to) }]]);
+    } else if (q === 'L2:1857') {
+      examples.push([`L${layer}:0`, 'ex.neuronLocal']);
+    } else if (q === '228121') {
+      if (someId != null && /^\d{1,12}$/.test(String(someId))) examples.push([String(someId), key]);
+    } else if (q === 'in:prompts water') {
+      examples.push([q, 'ex.inPromptsLocal']);
+    } else if (q !== 'curated:yes' && q !== 'has:detail') {
+      examples.push([q, key]);
+    }
+  }
+  if ((info.gammas || []).length > 1) examples.push(['sort:gamma', 'ex.sortGamma']);
+  const operators = OPERATORS.map(([q, key]) => (q === '-class:calibration' && cls ? [`-${cls[0]}`, key] : [q, key]));
+  return { examples, operators };
+}
+
+/** The clickable examples under the search box (and in the placeholder) of a local release. */
+function localHints(info) {
+  const cls = classExample(info);
+  const gamma = firstGamma(info);
+  return [cls ? cls[0] : null, gamma ? `gamma:${gamma}` : null, 'neurons:<=16', (info.gammas || []).length > 1 ? 'sort:gamma' : null]
+    .filter(Boolean);
+}
+
+/** The syntax help: examples that run when clicked (`info`: GET api/v1/info, for a local release's own examples). */
+export function syntaxHelp(panel, close, run, { info = null, someId = null } = {}) {
+  // key: an i18n key, or [key, vars] for an explanation with numbers (a local release's layers)
   const row = ([q, key]) =>
     h('tr', null,
       h('td', null, h('button', { type: 'button', class: 'code-btn', onclick: () => { close(); run(q); } }, q)),
-      h('td', null, t(key)));
+      h('td', null, Array.isArray(key) ? t(key[0], key[1]) : t(key)));
+  const { examples, operators } = examplesFor(info, someId);
   panel.append(
     h('h2', { class: 'pop-title' }, t('help.title')),
     h('p', { class: 'pop-text' }, t('help.intro')),
-    h('table', { class: 'syntax' }, h('tbody', null, EXAMPLES.map(row))),
+    h('table', { class: 'syntax' }, h('tbody', null, examples.map(row))),
     h('p', { class: 'pop-sub' }, t('help.operators')),
-    h('table', { class: 'syntax' }, h('tbody', null, OPERATORS.map(row))),
+    h('table', { class: 'syntax' }, h('tbody', null, operators.map(row))),
     h('p', { class: 'pop-text muted' }, t('help.more'), ' ',
       h('a', { href: 'llms.txt', target: '_blank', rel: 'noopener' }, 'llms.txt'), ' · ',
       h('a', { href: 'docs', target: '_blank', rel: 'noopener' }, t('nav.api')), ' · ',
@@ -101,7 +165,9 @@ export function createSearchView({ getInfo }) {
     helpBtn,
     submitBtn);
   const hint = h('p', { id: 'q-hint', class: 'search-hint' });
-  popover(helpBtn, (panel, close) => syntaxHelp(panel, close, (q) => runQuery(q)), { cls: 'pop-help', align: 'end' });
+  popover(helpBtn, (panel, close) => syntaxHelp(panel, close, (q) => runQuery(q), {
+    info: getInfo(), someId: hitsShown.length ? hitsShown[0].community.id : null,
+  }), { cls: 'pop-help', align: 'end' });
 
   // ------------------------------------------------------------------ filters
   const filterPanel = h('aside', { class: 'filters', id: 'filter-panel' });
@@ -202,7 +268,8 @@ export function createSearchView({ getInfo }) {
     const key = stateKey(state);
     // later pages (and a refresh) of the list on screen keep its order
     const keep = (more || sameOrder) && key === loadedKey && seed != null;
-    const params = keep ? { ...apiParams(state), seed } : apiParams(state);
+    const withSeed = (p) => (keep ? { ...p, seed } : p);
+    const params = withSeed(apiParams(state));
     setBusy(true, more);
     try {
       if (more) {
@@ -217,7 +284,7 @@ export function createSearchView({ getInfo }) {
       const [res, resC, resG] = await Promise.all([
         api('api/v1/search', { params: { ...params, limit: PAGE, offset: 0 }, signal }),
         state.classes.length ? api('api/v1/search', { params: { ...params, class: null, limit: 0 }, signal }) : null,
-        state.gammas.length ? api('api/v1/search', { params: { ...params, gamma: null, limit: 0 }, signal }) : null,
+        state.gammas.length ? api('api/v1/search', { params: { ...withSeed(apiParams({ ...state, gammas: [] })), limit: 0 }, signal }) : null,
       ]);
       if (my !== token) return;
       loadedKey = key;
@@ -308,7 +375,7 @@ export function createSearchView({ getInfo }) {
         h('a', { href: neuronHash(ref) }, t('search.openNeuron', { ref }))));
     }
     for (const note of notes) {
-      notesBox.appendChild(notice('info', null, h('p', null, serverNote(note))));
+      notesBox.appendChild(notice('info', null, h('p', null, serverNote(note, { local: isLocal() }))));
     }
   }
 
@@ -321,8 +388,9 @@ export function createSearchView({ getInfo }) {
     if ((state.q || '').trim()) {
       tips.appendChild(h('li', null, t('search.emptyWords')));
     }
+    const info = getInfo();
     tips.appendChild(h('li', null, t('search.emptyTry'), ' ',
-      ...['plural', 'class:topic', 'neurons:<=16'].flatMap((q, i) => [i ? ', ' : '',
+      ...(isLocal(info) ? localHints(info).slice(0, 3) : ['plural', 'class:topic', 'neurons:<=16']).flatMap((q, i) => [i ? ', ' : '',
         h('button', { type: 'button', class: 'code-btn', onclick: () => runQuery(q) }, q)])));
     replace(status, notice('empty', t('search.emptyTitle'), tips));
   }
@@ -366,7 +434,7 @@ export function createSearchView({ getInfo }) {
     const classList = h('div', { class: 'chip-list', role: 'group', 'aria-label': t('filters.class') }, allBtn);
     for (const c of classes) {
       const count = h('span', { class: 'chip-count' });
-      const b = h('button', { type: 'button', class: 'chip chip-class', style: { '--cls': classColor(c.id) }, 'aria-pressed': 'false' },
+      const b = h('button', { type: 'button', class: c.id === UNLABELLED ? 'chip chip-class cls-unlabelled' : 'chip chip-class', style: { '--cls': classColor(c.id) }, 'aria-pressed': 'false' },
         h('span', { class: 'cls-dot', 'aria-hidden': 'true' }),
         h('span', { class: 'chip-label' }, className(c.id, c.name)),
         count);
@@ -377,9 +445,11 @@ export function createSearchView({ getInfo }) {
 
     const gammaBtns = new Map();
     const gammaList = h('div', { class: 'chip-list chip-row', role: 'group', 'aria-label': t('filters.gamma') });
-    for (const g of gammas) {
+    for (const raw of gammas) {
+      const g = Number(raw); // a local release can have fractional gammas (0.5)
+      if (!Number.isFinite(g) || gammaBtns.has(g)) continue;
       const count = h('span', { class: 'chip-count' });
-      const b = h('button', { type: 'button', class: 'chip chip-gamma', 'aria-pressed': 'false' }, h('span', { class: 'chip-label' }, `γ ${g}`), count);
+      const b = h('button', { type: 'button', class: 'chip chip-gamma', 'aria-pressed': 'false' }, h('span', { class: 'chip-label' }, `γ ${fmtGamma(g)}`), count);
       b.addEventListener('click', () => toggleIn('gammas', g));
       gammaBtns.set(g, { b, count });
       gammaList.appendChild(b);
@@ -418,18 +488,18 @@ export function createSearchView({ getInfo }) {
     const group = (labelText, help, ...body) =>
       h('div', { class: 'fgroup' }, h('h2', { class: 'fgroup-title' }, labelText), help ? h('p', { class: 'fgroup-help' }, help) : null, ...body);
 
+    const curatedLabel = h('label', { class: 'check', for: 'f-curated' }, curated, h('span', null, t('filters.curated')));
+    const mirroredLabel = h('label', { class: 'check', for: 'f-mirrored' }, mirrored, h('span', null, t('filters.mirrored')));
+    const moreGroup = group(t('filters.more'), null, curatedLabel, mirroredLabel);
     filterPanel.append(
       h('div', { class: 'filters-head' }, h('h2', { class: 'filters-title' }, icon('filter', 16), h('span', null, t('filters.title'))), reset),
       group(t('filters.class'), null, classList),
       group(t('filters.gamma'), t('filters.gammaHelp'), gammaList),
       group(t('filters.size'), t('filters.sizeHelp'), sizeSeg),
       group(t('filters.layers'), t('filters.layersHelp'), layerSeg),
-      group(t('filters.more'), null,
-        h('label', { class: 'check', for: 'f-curated' }, curated, h('span', null, t('filters.curated'))),
-        h('label', { class: 'check', for: 'f-mirrored' }, mirrored, h('span', null, t('filters.mirrored'))),
-      ),
+      moreGroup,
     );
-    filterRefs = { classBtns, allBtn, gammaBtns, sizeSeg, layerSeg, curated, mirrored, reset };
+    filterRefs = { classBtns, allBtn, gammaBtns, sizeSeg, layerSeg, curated, mirrored, reset, curatedLabel, mirroredLabel, moreGroup };
     syncFilters();
   }
 
@@ -447,7 +517,7 @@ export function createSearchView({ getInfo }) {
     for (const [g, { b, count }] of r.gammaBtns) {
       const on = state.gammas.includes(g);
       b.setAttribute('aria-pressed', String(on));
-      const n = facets.gammas?.[String(g)] ?? (hasResults ? 0 : null);
+      const n = facets.gammas?.[fmtGamma(g)] ?? (hasResults ? 0 : null);
       count.textContent = n == null ? '' : fmtInt(n);
       b.classList.toggle('is-empty', n === 0 && !on);
     }
@@ -455,6 +525,13 @@ export function createSearchView({ getInfo }) {
     r.layerSeg._set(state.min_layers || 0);
     r.curated.checked = !!state.curated;
     r.mirrored.checked = !!state.mirrored;
+    // A local release has every detail file in its directory and (as built) no curated communities:
+    // those filters are left out there, unless an address has set them (they can be unset again).
+    const info = getInfo() || {};
+    const local = isLocal(info);
+    r.curatedLabel.hidden = local && !state.curated && !(Number(info.curated) > 0);
+    r.mirroredLabel.hidden = local && !state.mirrored;
+    r.moreGroup.hidden = r.curatedLabel.hidden && r.mirroredLabel.hidden;
     r.reset.disabled = !hasFilters(state);
     const n = activeFilterCount();
     replace(filterToggle, icon('filter', 15), h('span', null, n ? t('filters.toggleN', { n }) : t('filters.toggle')));
@@ -486,8 +563,18 @@ export function createSearchView({ getInfo }) {
     commit();
   }
 
+  /** The sort orders offered: Goodfire's as before; "gamma" too for a local release or when the address names it. */
+  function fillSorts(force = false) {
+    const local = isLocal(getInfo());
+    const want = SORTS.filter((s) => s !== 'gamma' || local || state.sort === 'gamma');
+    const have = [...sortSel.options].map((o) => o.value);
+    if (!force && want.length === have.length && want.every((s, i) => s === have[i])) return;
+    replace(sortSel, want.map((s) => h('option', { value: s }, t(`sort.${s}`))));
+  }
+
   function syncControls() {
     if (document.activeElement !== input && input.value !== state.q) input.value = state.q;
+    fillSorts();
     sortSel.value = state.sort;
     const desc = effectiveDesc();
     const dirText = state.sort === 'name' ? (desc ? t('sort.za') : t('sort.az')) : desc ? t('sort.desc') : t('sort.asc');
@@ -501,26 +588,32 @@ export function createSearchView({ getInfo }) {
 
   function texts() {
     const info = getInfo() || {};
+    const local = isLocal(info);
     title.textContent = t('search.title');
     const st = info.stats || {};
     clear(kpis);
     if (info.communities) {
+      const gammas = (info.gammas || []).map(fmtGamma).filter(Boolean);
+      const model = modelText(info);
       kpis.append(
         h('span', { class: 'kpi' }, h('strong', null, fmtInt(info.communities)), ' ', t('unit.communities', { n: info.communities })),
-        h('span', { class: 'kpi' }, h('strong', null, fmtInt(st.prompts_explained)), ' ', t('search.kpiPrompts')),
-        h('span', { class: 'kpi' }, t('search.kpiGammas'), ' ', h('strong', null, (info.gammas || []).map((g) => `γ ${g}`).join(' · '))),
-        h('span', { class: 'kpi kpi-model' }, t('search.kpiModel'), ' ', h('strong', null, info.model || 'Llama-3.1-8B')),
+        st.prompts_explained != null
+          ? h('span', { class: 'kpi' }, h('strong', null, fmtInt(st.prompts_explained)), ' ', t(local ? 'search.kpiPromptsLocal' : 'search.kpiPrompts'))
+          : null,
+        gammas.length ? h('span', { class: 'kpi' }, t('search.kpiGammas'), ' ', h('strong', null, gammas.map((g) => `γ ${g}`).join(' · '))) : null,
+        model ? h('span', { class: 'kpi kpi-model' }, t('search.kpiModel'), ' ', h('strong', null, model)) : null,
       );
     }
+    const hints = local ? localHints(info) : ['plural', 'class:grammar', 'neurons:<=16', 'L2:1857', '228121'];
     qLabel.textContent = t('search.label');
-    input.placeholder = t('search.placeholder');
+    input.placeholder = local ? t('search.placeholderEx', { ex: hints.slice(0, 3).join(', ') }) : t('search.placeholder');
     helpBtn.setAttribute('aria-label', t('help.button'));
     helpBtn.title = t('help.button');
     replace(submitBtn, h('span', null, t('search.submit')));
-    replace(hint, t('search.hint'), ' ', ...['plural', 'class:grammar', 'neurons:<=16', 'L2:1857', '228121']
+    replace(hint, t('search.hint'), ' ', ...hints
       .flatMap((q, i) => [i ? ' ' : '', h('button', { type: 'button', class: 'code-btn', onclick: () => runQuery(q) }, q)]));
     sortLabel.textContent = t('sort.label');
-    replace(sortSel, SORTS.map((s) => h('option', { value: s }, t(`sort.${s}`))));
+    fillSorts(true);
     buildFilters();
     syncControls();
   }
@@ -581,22 +674,26 @@ const FIELD_KEYS = { name: 'field.name', description: 'field.description', taxon
 
 export function card(hit, nLayers = 30) {
   const c = hit.community;
-  const name = c.name || `#${c.id}`;
+  // a community without a label (a local release) is named after its id: "unlabelled community 7"
+  const name = displayName(c);
+  const unlabelled = !String(c.name ?? '').trim();
+  const gamma = fmtGamma(c.gamma);
   const snippet = hit.snippet || '';
-  const nameIsSnippet = snippet && unmarked(snippet).trim() === name.trim();
+  const nameIsSnippet = !unlabelled && snippet && unmarked(snippet).trim() === name.trim();
   const li = h('li', { class: 'card', style: { '--cls': classColor(c.class_id) } });
 
   const marks = h('div', { class: 'card-marks' });
   if (c.curated) marks.appendChild(h('span', { class: 'mark-tag', 'data-tip': `${t('card.curatedTip')}: ${c.curated}` }, icon('star', 13), t('card.curated')));
-  if (c.mirrored) marks.appendChild(h('span', { class: 'mark-tag', 'data-tip': t('card.mirroredTip') }, icon('disk', 13), t('card.mirrored')));
+  // every detail file of a local release is in its directory: "mirrored" would say nothing there
+  if (c.mirrored && !isLocal()) marks.appendChild(h('span', { class: 'mark-tag', 'data-tip': t('card.mirroredTip') }, icon('disk', 13), t('card.mirrored')));
 
   li.append(
     h('div', { class: 'card-top' },
       classBadge(c.class_id, className(c.class_id, c.class_name)),
-      h('span', { class: 'card-gamma', title: t('card.gammaTip') }, `γ ${c.gamma}`),
+      gamma ? h('span', { class: 'card-gamma', title: t('card.gammaTip') }, `γ ${gamma}`) : null,
       h('span', { class: 'card-id mono' }, `#${c.id}`),
       marks),
-    h('h3', { class: 'card-title' },
+    h('h3', { class: unlabelled ? 'card-title is-unlabelled' : 'card-title' },
       h('a', { class: 'card-link', href: communityHash(c.id), dataset: { id: String(c.id) } }, nameIsSnippet ? markedText(snippet) : name)),
   );
 
@@ -624,8 +721,10 @@ export function card(hit, nLayers = 30) {
 
   const ex = c.example;
   if (ex && ex.prompt) {
-    const [head, last] = splitContext(ex.prompt);
-    const tail = head.length > 80 ? head.slice(-80).replace(/^\S*\s/, '') : head;
+    const ids = tokenIds();
+    const [head, last] = splitContext(ex.prompt, { ids });
+    // the last 80 characters, from the first whole word (token id) on
+    const tail = head.length > 80 ? head.slice(-80).replace(ids ? /^[^⟨]*/ : /^\S*\s/, '') : head;
     const cut = ex.cut || head.length > 80;
     li.appendChild(h('div', { class: 'card-example' },
       promptText('p', { class: 'ex-context' },

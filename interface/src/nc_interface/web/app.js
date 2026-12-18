@@ -11,6 +11,7 @@ import { createSearchView } from './js/search.js';
 import { communityPage } from './js/community.js';
 import { neuronPage } from './js/neuron.js';
 import { createMirrorStatus, rerenderMirror, onMirrorChange } from './js/mirror.js';
+import { setRelease, isLocal, localName, modelText, geometry, builtText, capsText, tokenIds } from './js/release.js';
 
 const THEME_KEY = 'nc.theme';
 
@@ -20,6 +21,7 @@ const searchHost = $('view-search');
 const pageHost = $('view-page');
 
 let info = null;
+let infoFailed = false; // GET api/v1/info failed: the page names no source until it is known
 let searchView = null;
 let page = null;
 let route = null;
@@ -101,6 +103,40 @@ function safeUrl(u) {
   }
 }
 
+/** The title of the list: names the local world when this server serves one. */
+function listTitle() {
+  return isLocal(info) ? t('doc.titleLocal', { name: localName(info) }) : t('doc.title');
+}
+
+/**
+ * The model next to the brand.  Goodfire's release: Llama-3.1-8B, as always.  A local world: its
+ * model or its geometry.  While GET api/v1/info is on its way the place stays empty (no layout
+ * shift), and after it failed it is left out: the page does not name a model it does not know.
+ */
+function renderBrandModel() {
+  const el = $('brand-model');
+  if (!el) return;
+  const text = !info ? '' : isLocal(info) ? modelText(info) : 'Llama-3.1-8B';
+  el.classList.toggle('is-pending', !info && !infoFailed);
+  el.hidden = !text && (!!info || infoFailed);
+  if (text) el.textContent = text;
+}
+
+/** The subtitle of a local world: what it is, when it was built, its caps and how prompts are shown. */
+function localSubtitle(n, research) {
+  const model = modelText(info);
+  const geo = geometry(info);
+  const built = builtText(info);
+  return [
+    geo ? t('sub.textGeometry', { n, ...geo }) : model ? t('sub.text', { n, model }) : t('sub.textNoModel', { n }), ' ',
+    h('span', { class: 'sub-data' }, t('sub.data'), ' ', h('strong', null, t('sub.local', { name: localName(info) }))),
+    built ? [' · ', h('span', { class: 'sub-built' }, t('sub.built', { date: built }))] : null,
+    ' · ', h('span', { class: 'sub-note', tabindex: '0', 'data-tip': capsText(info), 'aria-describedby': 'local-note' }, t('sub.caps')),
+    tokenIds(info) ? [' · ', h('span', { class: 'sub-note', tabindex: '0', 'data-tip': t('local.tokenIds'), 'aria-describedby': 'local-note' }, t('sub.tokenIds'))] : null,
+    research ? [' · ', h('a', { href: research, target: '_blank', rel: 'noopener noreferrer' }, t('sub.research'), icon('external', 13))] : null,
+  ];
+}
+
 function renderChrome() {
   const lang = getLang();
   document.documentElement.lang = lang;
@@ -109,6 +145,7 @@ function renderChrome() {
 
   $('brand-tag').textContent = t('brand.tag');
   $('brand').setAttribute('aria-label', `${t('brand.name')} – ${t('brand.home')}`);
+  renderBrandModel();
 
   // links and toggles of the top bar
   const theme = storedTheme();
@@ -130,30 +167,42 @@ function renderChrome() {
       'aria-label': `${t('theme.label')}: ${t(`theme.${theme}`)}`, title: `${t('theme.label')}: ${t(`theme.${theme}`)}`,
     }, icon(theme === 'dark' ? 'moon' : theme === 'light' ? 'sun' : 'contrast', 17)));
 
-  // subtitle with the links from GET api/v1/info
-  const explorer = safeUrl(info && info.explorer_url) || 'https://www.goodfire.com/demos/neuron-communities';
+  // subtitle with the links from GET api/v1/info.  Goodfire's release as always; a local world by its
+  // name, without an explorer (it has none); a release not known yet (or not at all) names no source.
+  const local = isLocal(info);
+  const explorer = local || !info ? safeUrl(info && info.explorer_url) : safeUrl(info.explorer_url) || 'https://www.goodfire.com/demos/neuron-communities';
   const research = safeUrl(info && info.research_url);
-  const n = info && info.communities ? new Intl.NumberFormat(lang === 'de' ? 'de-DE' : 'en-US').format(info.communities) : '1,941';
-  replace($('subtitle'),
-    t('sub.text', { n, model: (info && info.model) || 'Llama-3.1-8B' }), ' ',
-    h('span', { class: 'sub-data' }, t('sub.data'), ' ', h('strong', null, 'Goodfire AI')), ' · ',
-    h('a', { href: explorer, target: '_blank', rel: 'noopener noreferrer' }, t('sub.explorer'), icon('external', 13)),
-    research ? [' · ', h('a', { href: research, target: '_blank', rel: 'noopener noreferrer' }, t('sub.research'), icon('external', 13))] : null);
+  const n = info && Number.isFinite(info.communities) ? new Intl.NumberFormat(lang === 'de' ? 'de-DE' : 'en-US').format(info.communities) : '1,941';
+  if (!info) replace($('subtitle'), t('sub.neutral'));
+  else if (local) replace($('subtitle'), localSubtitle(n, research));
+  else {
+    replace($('subtitle'),
+      t('sub.text', { n, model: info.model || 'Llama-3.1-8B' }), ' ',
+      h('span', { class: 'sub-data' }, t('sub.data'), ' ', h('strong', null, 'Goodfire AI')), ' · ',
+      h('a', { href: explorer, target: '_blank', rel: 'noopener noreferrer' }, t('sub.explorer'), icon('external', 13)),
+      research ? [' · ', h('a', { href: research, target: '_blank', rel: 'noopener noreferrer' }, t('sub.research'), icon('external', 13))] : null);
+  }
 
   // footer
-  replace($('attribution'), t('foot.attribution'));
+  replace($('attribution'), !info ? t('foot.attributionNeutral') : local ? t('foot.attributionLocal', { name: localName(info) }) : t('foot.attribution'));
+  const localNote = $('local-note');
+  if (localNote) {
+    localNote.hidden = !local;
+    replace(localNote, local ? [capsText(info), tokenIds(info) ? ` ${t('local.tokenIds')}` : ''].join('') : null);
+  }
   const release = info && info.release_id ? info.release_id : null;
-  replace($('footer-links'),
+  const links = [
     release ? h('span', null, t('foot.release'), ' ', h('span', { class: 'mono' }, release)) : null,
-    release ? ' · ' : null,
-    h('a', { href: explorer, target: '_blank', rel: 'noopener noreferrer' }, t('sub.explorer'), icon('external', 12)),
-    research ? [' · ', h('a', { href: research, target: '_blank', rel: 'noopener noreferrer' }, t('sub.research'), icon('external', 12))] : null,
+    explorer ? h('a', { href: explorer, target: '_blank', rel: 'noopener noreferrer' }, t('sub.explorer'), icon('external', 12)) : null,
+    research ? h('a', { href: research, target: '_blank', rel: 'noopener noreferrer' }, t('sub.research'), icon('external', 12)) : null,
     // relative links (they work behind a path prefix); openapi.json is the API's description on its own
-    ' · ', h('a', { href: 'docs', target: '_blank', rel: 'noopener', title: t('nav.apiTip') }, t('nav.api')),
-    ' · ', h('a', { href: 'openapi.json', target: '_blank', rel: 'noopener', title: t('nav.openapiTip') }, 'openapi.json'),
-    ' · ', h('a', { href: 'llms.txt', target: '_blank', rel: 'noopener' }, 'llms.txt'),
-    info && info.mcp ? [' · ', h('span', { title: t('foot.mcpTip') }, 'MCP: ', h('code', null, 'mcp'))] : null,
-    info && info.version ? [' · ', h('span', null, `v${info.version}`)] : null);
+    h('a', { href: 'docs', target: '_blank', rel: 'noopener', title: t('nav.apiTip') }, t('nav.api')),
+    h('a', { href: 'openapi.json', target: '_blank', rel: 'noopener', title: t('nav.openapiTip') }, 'openapi.json'),
+    h('a', { href: 'llms.txt', target: '_blank', rel: 'noopener' }, 'llms.txt'),
+    info && info.mcp ? h('span', { title: t('foot.mcpTip') }, 'MCP: ', h('code', null, 'mcp')) : null,
+    info && info.version ? h('span', null, `v${info.version}`) : null,
+  ].filter(Boolean);
+  replace($('footer-links'), links.flatMap((link, i) => (i ? [' · ', link] : [link])));
   replace($('key-box'),
     icon('key', 14), ' ',
     getApiKey()
@@ -173,7 +222,7 @@ function switchLang(lang) {
   page?.rerender();
   rerenderMirror();
   if (page) document.title = `${page.title()} – ${t('brand.name')}`;
-  else document.title = t('doc.title');
+  else document.title = listTitle();
   window.scrollTo(0, y);
 }
 
@@ -334,7 +383,7 @@ function onRoute() {
     pageHost.hidden = true;
     searchHost.hidden = false;
     searchView.show(next.params);
-    document.title = t('doc.title');
+    document.title = listTitle();
     if (from && from.name !== 'search') {
       // back from a community: the list is still there; restore where the reader was
       requestAnimationFrame(() => {
@@ -405,10 +454,14 @@ async function boot() {
   replace(searchHost, h('div', { class: 'boot' }, h('p', { class: 'muted', role: 'status' }, t('boot.loading')), skeleton(5)));
   try {
     info = await api('api/v1/info');
+    infoFailed = false;
   } catch (err) {
+    infoFailed = true;
+    renderChrome();
     replace(searchHost, errorBox(err, () => boot()));
     return;
   }
+  setRelease(info);
   renderChrome();
   clear(searchHost);
   searchView = createSearchView({ getInfo: () => info });

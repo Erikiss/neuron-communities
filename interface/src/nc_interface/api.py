@@ -47,7 +47,7 @@ from .config import Settings
 from .gate import Gate, redact_access_log
 from .glossary import llms_txt
 from .mirror import QueueFull
-from .models import CommunityDetail, CommunitySummary
+from .models import ClassInfo, CommunityDetail, CommunitySummary, as_gamma
 from .render import SECTIONS
 from .search import MAX_QUERY_CHARS, SearchQuery, SearchResponse
 from .service import (
@@ -163,6 +163,76 @@ class RandomResponse(BaseModel):
     seed: int | None = None
 
 
+class LocalReleaseInfo(BaseModel):
+    """The ``local`` object of ``GET /api/v1/info`` (only when a local release is served)."""
+
+    name: str = Field(
+        description="the release's name (`source` is `local:<name>`, `release_id` `local-<name>`)"
+    )
+    built_at: str = Field(description="when `communities local build` wrote the release (UTC, ISO 8601)")
+    decoded: bool = Field(
+        description="whether prompts are text (a tokenizer was given) or token ids such as ⟨1⟩"
+    )
+    caps: str = Field(
+        description="the note on capped counts: the pipeline tests at most so many prompts per community "
+        "(ASSIGN_CAP), so `n_tested` and `n_prompts` are not comparable with Goodfire's release"
+    )
+
+
+class ServerInfo(BaseModel):
+    """``GET /api/v1/info``: what this process serves.  One process serves one release: Goodfire's
+    (``source`` ``goodfire``) or a local release built from a pipeline world (``local:<name>``)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    source: str = Field(
+        description="`goodfire` (Goodfire's published release) or `local:<name>` (a local release built "
+        "with `communities local build` from a pipeline world)"
+    )
+    model: str = Field(description="the model whose MLP neurons the communities group")
+    release_url: str | None = Field(
+        description="where Goodfire's release is read from; null for a local release (its directory is "
+        "never part of an answer)"
+    )
+    release_id: str = Field(description="Goodfire's release id, or `local-<name>`")
+    communities: int
+    classes: list[ClassInfo] = Field(
+        description="the classes with counts and colours; a local release without labels has the class "
+        "`unlabelled`"
+    )
+    gammas: list[int | float] = Field(
+        description="the Leiden resolutions of the release: whole (64) or fractional (0.5) numbers"
+    )
+    layers: list[int] = Field(description="the lowest and highest layer that communities reach")
+    curated: int
+    neurons_median: int | None = None
+    neurons_max: int | None = None
+    stats: dict[str, Any] = Field(
+        description="the release's own statistics; `coverage_4` and `coverage_12` are null for a local "
+        "release, and coverage is never compared across sources"
+    )
+    explorer_url: str | None = Field(description="Goodfire's explorer; null for a local release (no links)")
+    research_url: str
+    thresholds: dict[str, float] = Field(
+        description="the thresholds of the tests (`tau_nec`, `tau_suff`, `tau_layer`); a local release "
+        "names the ones it was built with"
+    )
+    mirror: dict[str, Any] = Field(
+        description="how much of the release is here and what a mirror job may do (as `GET /api/v1/mirror`); "
+        "a local release is complete and refuses every mirror job"
+    )
+    neurons: dict[str, Any]
+    offline: bool
+    remote_fetch: bool
+    network_requests: int
+    local: LocalReleaseInfo | None = Field(
+        default=None,
+        description="only when a local release is served: its name, build time, decoding and caps",
+    )
+    version: str = Field(description="the version of this interface")
+    mcp: bool = Field(description="whether `/mcp` serves the MCP endpoint")
+
+
 def _csv(value: str | None) -> list[str] | None:
     if value is None:
         return None
@@ -170,14 +240,17 @@ def _csv(value: str | None) -> list[str] | None:
     return items or None
 
 
-def _csv_int(value: str | None, name: str) -> list[int] | None:
+def _csv_gamma(value: str | None) -> list[int | float] | None:
+    """The ``gamma`` parameter: whole (64) and fractional (0.5) resolutions; the search checks the rest."""
     items = _csv(value)
     if items is None:
         return None
-    try:
-        return [int(v) for v in items]
-    except ValueError:
-        raise HTTPException(400, f"{name}: expected a comma list of whole numbers, got {value!r}") from None
+    gammas = [as_gamma(v) for v in items]
+    if any(g is None or g <= 0 for g in gammas):
+        raise HTTPException(
+            400, f"gamma: expected a comma list of positive numbers (64,256 or 0.5), got {value!r}"
+        )
+    return gammas  # type: ignore[return-value]
 
 
 #: Where FastAPI says a request value came from (the first part of an error's location).
@@ -232,6 +305,49 @@ def mcp_available() -> bool:
     return True
 
 
+def _app_summary(nc: Communities) -> str:
+    if nc.is_local:
+        return f"Search, read and export the neuron communities of the local release {nc.local_name}."
+    return "Search, read and export Goodfire's neuron communities of Llama-3.1-8B."
+
+
+def _app_description(nc: Communities, *, mcp: bool) -> str:
+    """The OpenAPI description: what this process serves (known without loading the release)."""
+    errors = (
+        'Every error answers `{"error": …, "detail": …}` (schema ErrorBody): `error` names the kind, '
+        "`detail` says what went wrong in one line.\n\n"
+    )
+    guide = "Language models: see `/llms.txt`" + (" or connect to `/mcp`" if mcp else "") + ".\n\n"
+    if nc.is_local:
+        name = nc.local_name
+        return (
+            f"Interface to the local release `{name}` (`source` `local:{name}`, `release_id` `local-{name}`): "
+            "neuron communities that a run of the neuron-communities pipeline found in a model of its own "
+            "(`GET /api/v1/info` names it), each with necessity/sufficiency tests and the prompts of its world. "
+            "Communities without a label are in the class `unlabelled`; gammas may be fractional (0.5); there "
+            "are no explorer links (`url` is null); counts are capped (`local.caps` of `GET /api/v1/info`) and "
+            "are not comparable with Goodfire's release.\n\n"
+            "Start with `GET /api/v1/search?q=…` (or `sort=gamma`), open a hit with "
+            "`GET /api/v1/communities/{id}`, find the communities of a neuron with "
+            "`GET /api/v1/neurons/L<layer>:<index>`, and read `GET /api/v1/glossary` for the vocabulary. "
+            + guide
+            + errors
+            + "The data comes from the operator's own pipeline run; this service reads the release directory "
+            "read-only and never downloads anything."
+        )
+    return (
+        "Unofficial interface to the [neuron communities](https://www.goodfire.com/research/neuron-communities) "
+        "published by Goodfire: 1,941 labelled groups of MLP neurons of Llama-3.1-8B that together carry one "
+        "next-token behaviour, each with necessity/sufficiency tests and held-out prompts.\n\n"
+        "Start with `GET /api/v1/search?q=…`, open a hit with `GET /api/v1/communities/{id}`, find the "
+        "communities of a neuron with `GET /api/v1/neurons/L2:1857`, and read `GET /api/v1/glossary` for the "
+        "vocabulary. "
+        + guide
+        + errors
+        + "The data belongs to Goodfire AI; this service reads the published files and caches them locally."
+    )
+
+
 def create_app(
     service: Communities | None = None, settings: Settings | None = None, *, mcp: bool = True
 ) -> FastAPI:
@@ -272,20 +388,8 @@ def create_app(
     app = FastAPI(
         title="Neuron Communities Interface",
         version=__version__,
-        summary="Search, read and export Goodfire's neuron communities of Llama-3.1-8B.",
-        description=(
-            "Unofficial interface to the [neuron communities](https://www.goodfire.com/research/neuron-communities) "
-            "published by Goodfire: 1,941 labelled groups of MLP neurons of Llama-3.1-8B that together carry one "
-            "next-token behaviour, each with necessity/sufficiency tests and held-out prompts.\n\n"
-            "Start with `GET /api/v1/search?q=…`, open a hit with `GET /api/v1/communities/{id}`, find the "
-            "communities of a neuron with `GET /api/v1/neurons/L2:1857`, and read `GET /api/v1/glossary` for the "
-            "vocabulary. Language models: see `/llms.txt`"
-            + (" or connect to `/mcp`" if mcp_app is not None else "")
-            + ".\n\n"
-            'Every error answers `{"error": …, "detail": …}` (schema ErrorBody): `error` names the kind, '
-            "`detail` says what went wrong in one line.\n\n"
-            "The data belongs to Goodfire AI; this service reads the published files and caches them locally."
-        ),
+        summary=_app_summary(nc),
+        description=_app_description(nc, mcp=mcp_app is not None),
         openapi_tags=TAGS,
         lifespan=lifespan,
         # /docs is this package's own page (web/docs.html): it loads nothing from other sites and works
@@ -425,8 +529,11 @@ def create_app(
     DATA = _errors(502, 503)
 
     @app.get(
-        "/api/v1/info", tags=["meta"], dependencies=[api, _known()], responses=DATA,
+        "/api/v1/info", tags=["meta"], dependencies=[api, _known()], response_model=None,
+        responses={200: {"model": ServerInfo}, **DATA},
         summary="About this server and the release",
+        description="`source` says which release this process serves: `goodfire` or `local:<name>` (a local "
+        "release, with the object `local`).  No answer of this server names a directory or a file path.",
     )  # fmt: skip
     def info() -> dict[str, Any]:
         out = nc.info()
@@ -439,7 +546,9 @@ def create_app(
         tags=["meta"],
         dependencies=[api, _known()],
         responses=DATA,
-        summary="The six classes with counts and colours",
+        summary="The classes with counts and colours",
+        description="Goodfire's release has six classes; a local release without labels has only "
+        "`unlabelled` (no label yet), and a labels file may add classes of its own.",
     )
     def classes() -> dict[str, Any]:
         return {"classes": [c.model_dump() for c in nc.catalog.classes]}
@@ -455,7 +564,13 @@ def create_app(
         # Behind a proxy that does not pass the public host on (Colab), the request only knows an internal
         # name; whoever starts the server can set the public address (see nc_interface.notebook).
         public = getattr(request.app.state, "public_url", None)
-        return llms_txt(str(public or request.base_url).rstrip("/"), mcp=mcp_app is not None)
+        manifest = (getattr(nc.source, "manifest", None) or {}) if nc.is_local else {}
+        return llms_txt(
+            str(public or request.base_url).rstrip("/"),
+            mcp=mcp_app is not None,
+            local=nc.local_name,
+            model=str(manifest.get("model") or ""),
+        )
 
     # ------------------------------------------------------------------ search
 
@@ -471,7 +586,12 @@ def create_app(
         exclude_class: Annotated[
             str | None, Query(description="Comma list of classes to leave out (id or name).")
         ] = None,
-        gamma: Annotated[str | None, Query(description="Comma list of gammas (64, 256, 1024).")] = None,
+        gamma: Annotated[
+            str | None,
+            Query(
+                description="Comma list of gammas: whole (64, 256, 1024) or, in a local release, fractional (0.5)."
+            ),
+        ] = None,
         min_neurons: Annotated[int | None, Query(ge=0)] = None,
         max_neurons: Annotated[int | None, Query(ge=0)] = None,
         min_layers: Annotated[int | None, Query(ge=0)] = None,
@@ -501,7 +621,7 @@ def create_app(
         sort: Annotated[
             str,
             Query(
-                description="relevance | prompts | neurons | layers | layer | nec | suff | name | id | random"
+                description="relevance | prompts | neurons | layers | layer | nec | suff | gamma | name | id | random"
             ),
         ] = "relevance",
         desc: Annotated[
@@ -514,7 +634,7 @@ def create_app(
     ) -> SearchQuery:
         data: dict[str, Any] = {
             "q": q, "ids": _csv(ids), "classes": _csv(cls), "exclude_classes": _csv(exclude_class),
-            "gammas": _csv_int(gamma, "gamma"),
+            "gammas": _csv_gamma(gamma),
             "min_neurons": min_neurons, "max_neurons": max_neurons, "min_layers": min_layers, "max_layers": max_layers,
             "layer_from": layer_from, "layer_to": layer_to, "span_within": span_within,
             "min_prompts": min_prompts, "max_prompts": max_prompts, "min_nec": min_nec, "max_nec": max_nec,
@@ -645,7 +765,9 @@ def create_app(
         if fmt in ("txt", "text"):
             return PlainTextResponse(render.community_text(detail, sections=chosen, max_prompts=None))
         # links: the page's own links (start page, Markdown, JSON, family) lead from where it is served
-        return HTMLResponse(render.community_html(detail, max_prompts=None, lang=lang, links="api"))
+        return HTMLResponse(
+            render.community_html(detail, max_prompts=None, lang=lang, links="api", source=nc.source_name)
+        )
 
     @app.get(
         "/api/v1/communities/{ref}/summary", tags=["communities"], dependencies=[api, _known()],
@@ -686,8 +808,9 @@ def create_app(
         "/api/v1/neurons/{ref:path}", tags=["neurons"], dependencies=[api, _known()],
         response_model=NeuronReport, responses=DATA,
         summary="Communities that contain a neuron (L2:1857, L2/N1857, …)",
-        description="Always-on hub neurons (e.g. L2:4786) are removed from every community: no community "
-        "contains them, and the answer says `always_on`.",
+        description="Always-on hub neurons ("
+        + ("their number: `neurons.always_on_hubs` of `GET /api/v1/info`" if nc.is_local else "e.g. L2:4786")
+        + ") are removed from every community: no community contains them, and the answer says `always_on`.",
     )  # fmt: skip
     def neuron(ref: str) -> NeuronReport:
         return nc.neuron(ref)
@@ -793,13 +916,19 @@ def create_app(
     # ------------------------------------------------------------------ mirror
 
     limit = settings.max_mirror_communities
-    MIRROR_LIMIT = (
-        "A job may cover at most NC_MAX_MIRROR_COMMUNITIES communities (default 200; this server: "
-        f"{limit:,}); a request for more is refused with 403, and so is every job while mirror jobs are "
-        "switched off (NC_ALLOW_MIRROR=0) or the server is offline (`GET /api/v1/mirror` says `allowed` and "
-        "`max_per_job`). A full mirror of the release is the operator's decision (command line "
-        "`communities mirror --all`, or a higher limit) and needs Goodfire's consent."
-    )
+    if nc.is_local:
+        MIRROR_LIMIT = (
+            "This server serves a local release from its directory: it has nothing to download, so every "
+            "mirror job and plan is refused with 403 (`GET /api/v1/mirror` says `allowed` false)."
+        )
+    else:
+        MIRROR_LIMIT = (
+            "A job may cover at most NC_MAX_MIRROR_COMMUNITIES communities (default 200; this server: "
+            f"{limit:,}); a request for more is refused with 403, and so is every job while mirror jobs are "
+            "switched off (NC_ALLOW_MIRROR=0) or the server is offline (`GET /api/v1/mirror` says `allowed` "
+            "and `max_per_job`). A full mirror of the release is the operator's decision (command line "
+            "`communities mirror --all`, or a higher limit) and needs Goodfire's consent."
+        )
 
     @app.get(
         "/api/v1/mirror", tags=["mirror"], dependencies=[api, _known()], responses=DATA,
@@ -891,7 +1020,9 @@ def create_app(
     ) -> HTMLResponse:
         from . import render
 
-        page = render.community_html(nc.community(ref), max_prompts=max_prompts, lang=lang, links="page")
+        page = render.community_html(
+            nc.community(ref), max_prompts=max_prompts, lang=lang, links="page", source=nc.source_name
+        )
         return HTMLResponse(page)
 
     if WEB_DIR.is_dir():

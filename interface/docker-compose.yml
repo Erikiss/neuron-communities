@@ -3,7 +3,13 @@
 #   cd interface && docker compose up -d        ->  http://localhost:8000
 #   docker compose up -d --build                (after an update; the mirror stays in the volume)
 #
-# Settings can also come from a file .env next to this one (NC_API_KEYS=..., NC_PORT=...).
+# A local release (built with `communities local build` from a run of the pipeline) is served by the
+# service `local` of the profile `local`, on a port of its own (one process serves one release):
+#
+#   NC_LOCAL_DIR=/path/to/release docker compose --profile local up -d local   ->  http://localhost:8001
+#
+# Settings can also come from a file .env next to this one (NC_API_KEYS=..., NC_PORT=...,
+# NC_LOCAL_DIR=...).
 name: neuron-communities
 
 services:
@@ -47,5 +53,41 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  local:
+    # A local release instead of Goodfire's: read-only from NC_LOCAL_DIR (the directory that
+    # `communities local build` wrote; it must exist, and be readable for uid 10001, which the default
+    # permissions of a build are).  Nothing is downloaded and no mirror job runs; /data keeps only the
+    # search index.  After `communities local build --force` into that directory, restart the service:
+    # docker compose --profile local restart local.  Started only with --profile local.
+    profiles: ["local"]
+    build: .
+    image: neuron-communities-interface:latest
+    restart: unless-stopped
+    ports:
+      # 127.0.0.1:8001:8000 unless NC_LOCAL_BIND / NC_LOCAL_PORT say otherwise (see `communities`).
+      - "${NC_LOCAL_BIND:-127.0.0.1}:${NC_LOCAL_PORT:-8001}:8000"
+    environment:
+      NC_LOCAL_RELEASE: /release
+      # host.docker.internal: hive containers on this machine; local: containers in this project's
+      # network (http://local:8000).
+      NC_ALLOWED_HOSTS: "${NC_LOCAL_ALLOWED_HOSTS:-host.docker.internal,local}"
+      # NC_API_KEYS: "${NC_API_KEYS}"
+    volumes:
+      - type: bind
+        source: "${NC_LOCAL_DIR:-./local-release}"
+        target: /release
+        read_only: true
+        bind:
+          create_host_path: false
+      - nc-local-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
 volumes:
   nc-data:
+  nc-local-data:
