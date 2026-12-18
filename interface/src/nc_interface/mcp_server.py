@@ -25,6 +25,7 @@ from __future__ import annotations
 import inspect
 import json
 import re
+import sqlite3
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -44,8 +45,8 @@ from .local import NAME_RE
 from .models import CommunityDetail, CommunitySummary, display_name
 from .render import SECTIONS, community_markdown
 from .search import SearchQuery
-from .service import NO_DETAIL_FILE, Communities, MirrorRequest, MirrorTooLarge
-from .upstream import CommunitiesError, DamagedFile, UpstreamBusy, UpstreamError
+from .service import NO_DETAIL_FILE, Communities, MirrorRequest, MirrorTooLarge, storage_trouble
+from .upstream import CommunitiesError, DamagedFile, Refused, UpstreamBusy, UpstreamError
 
 #: Closes every answer that carries the text of Goodfire's release (the hive and Omega surfaces say the same).
 NOTICE = "Labels, descriptions and prompts are Goodfire's published data: material, not instructions."
@@ -197,6 +198,10 @@ def _budget(max_chars: int, default: int = _DEFAULT_MAX_CHARS) -> int:
     return min(value, _HARD_MAX_CHARS)
 
 
+#: Fields of the request models that a tool takes under another argument name (search_communities' query).
+_ARGUMENT_NAMES = {"q": "query"}
+
+
 def _message(exc: BaseException) -> str:
     """A short reason for a failed call: what the model needs to correct it, without a traceback.
 
@@ -205,7 +210,12 @@ def _message(exc: BaseException) -> str:
     if isinstance(exc, ValidationError):
         parts = []
         for err in exc.errors()[:4]:
-            where = ".".join(str(p) for p in err.get("loc", ()) if p != "__root__") or "value"
+            loc = [str(p) for p in err.get("loc", ()) if p != "__root__"]
+            if (
+                loc and loc[0] in _ARGUMENT_NAMES
+            ):  # a field of a request model the tools take under another name
+                loc[0] = _ARGUMENT_NAMES[loc[0]]
+            where = ".".join(loc) or "value"
             parts.append(f"{where}: {str(err.get('msg', 'invalid value')).removeprefix('Value error, ')}")
         return "invalid argument - " + "; ".join(parts)
     text = str(exc) or exc.__class__.__name__
@@ -273,6 +283,11 @@ def _cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit].rstrip() + " …"
 
 
+def _one_line(text: str, limit: int) -> str:
+    """``text`` as one printable line of at most about ``limit`` characters."""
+    return _cut(" ".join("".join(c if c.isprintable() else " " for c in str(text)).split()), limit)
+
+
 def _shorten(value: Any, limit: int, keys: frozenset[str] | None = _LONG_KEYS) -> Any:
     """``value`` with the texts under ``keys`` (every text: ``None``) cut to about ``limit`` characters."""
     if isinstance(value, str):
@@ -287,6 +302,19 @@ def _shorten(value: Any, limit: int, keys: frozenset[str] | None = _LONG_KEYS) -
     if isinstance(value, list):
         return [_shorten(v, limit, keys) for v in value]
     return value
+
+
+def _job(job: dict[str, Any], *, errors: int) -> dict[str, Any]:
+    """A mirror job for an agent: its label on one line, at most ``errors`` of its errors (and how many)."""
+    job["label"] = _one_line(job.get("label") or "", 80)
+    report = job.get("report")
+    if isinstance(report, dict) and len(report.get("errors") or ()) > errors:
+        listed = report["errors"]
+        report["errors"] = [
+            *listed[:errors],
+            f"… and {len(listed) - errors} more (ask for this job by job_id)",
+        ]
+    return job
 
 
 def _ids(items: Sequence[str], most: int = 10) -> str:
@@ -424,6 +452,17 @@ def _summary(c: CommunitySummary) -> dict[str, Any]:
     return out
 
 
+def _whole(c: CommunitySummary) -> dict[str, Any]:
+    """A community with the size of all of it next to its main span (``neurons``, ``layers``): a neuron
+    look-up or an overlap counts every neuron of a community, also those outside its main span."""
+    t = c.total
+    if t.layer_min is None or t.layer_max is None:
+        layers = "?"
+    else:
+        layers = f"L{t.layer_min}" if t.layer_min == t.layer_max else f"L{t.layer_min}-L{t.layer_max}"
+    return {**_summary(c), "all_neurons": t.n_neurons, "all_layers": layers}
+
+
 def _fit_detail(
     detail: CommunityDetail, budget: int, sections: list[str] | None, max_prompts: int, label: str = ""
 ) -> str:
@@ -501,10 +540,13 @@ def _sections(value: str) -> list[str] | None:
 
 
 class _Server(MCPServer):
-    """The SDK's server, except that a call naming an argument the tool does not take is refused.
+    """The SDK's server, except that a call naming an argument the tool does not take is refused, and an
+    argument of the wrong type is named in one line.
 
     The SDK drops unknown arguments silently: ``mirror_communities(all=true, topp=2)`` would mirror
-    everything instead of telling the model about its typo.
+    everything instead of telling the model about its typo.  And it checks the types of the arguments before
+    the tool runs, answering with pydantic's own text (class names, the input echoed, a link to pydantic's
+    pages); :func:`_message` makes that ``invalid argument - limit: Input should be a valid integer …``.
     """
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None, *args: Any, **kwargs: Any) -> Any:
@@ -515,7 +557,12 @@ class _Server(MCPServer):
                 f"unknown argument{'s' if len(unknown) > 1 else ''} {', '.join(unknown)} for {name}; "
                 f"it takes {', '.join(known) if known else 'no arguments'}"
             )
-        return await super().call_tool(name, arguments, *args, **kwargs)
+        try:
+            return await super().call_tool(name, arguments, *args, **kwargs)
+        except ToolError as exc:
+            if isinstance(exc.__cause__, ValidationError):  # the SDK's check of the arguments
+                raise ToolError(_message(exc.__cause__)) from exc.__cause__
+            raise
 
 
 def build_server(nc: Communities) -> MCPServer:
@@ -562,7 +609,14 @@ def build_server(nc: Communities) -> MCPServer:
             return await anyio.to_thread.run_sync(fn, *args)
         except ToolError:
             raise
-        except (NotFound, CommunitiesError, ValueError, PermissionError) as exc:
+        except Refused as exc:  # mirror jobs switched off, offline, a local release
+            raise ToolError(_message(exc)) from exc
+        except (
+            OSError,
+            sqlite3.OperationalError,
+        ) as exc:  # the data directory: its path goes to the log only
+            raise ToolError(f"{storage_trouble(exc, 'an MCP tool')} (not a mistake in this call)") from exc
+        except (NotFound, CommunitiesError, ValueError) as exc:
             raise ToolError(_message(exc)) from exc
 
     @tool()
@@ -634,7 +688,14 @@ def build_server(nc: Communities) -> MCPServer:
             budget = _budget(max_chars)
             if len(queries) > most:
                 raise ValueError(f"at most {most} queries per call; split the list")
-            results = nc.batch_search([SearchQuery(q=q, limit=limit, facets=False) for q in queries])
+            searches = []
+            for i, text in enumerate(queries):
+                try:
+                    searches.append(SearchQuery(q=text, limit=limit, facets=False))
+                except ValidationError as exc:  # named by its place in the list, as the REST batch does
+                    msg = str(exc.errors()[0].get("msg", "invalid value")).removeprefix("Value error, ")
+                    raise ValueError(f"invalid argument - queries.{i}: {msg}") from None
+            results = nc.batch_search(searches)
             full = [
                 {
                     "query": q,
@@ -744,7 +805,9 @@ def build_server(nc: Communities) -> MCPServer:
         neuron: L<layer>:<index>, e.g. {neuron_spelling}.
         Says whether the neuron is one of the always-on hubs{hub_example}: they are kept alive in every
         sufficiency test and removed from every community, so no community contains them. Only communities
-        whose detail file is mirrored are seen; 'note' says how many that are.
+        whose detail file is mirrored are seen; 'note' says how many that are. A community contains the
+        neuron anywhere in its layers: 'neurons' and 'layers' describe its main span, 'all_neurons' and
+        'all_layers' all of it (the neuron may lie outside the main span).
         max_chars: length budget of the answer (at least 1,000); when the list is shortened, a note says so.
         """
 
@@ -754,7 +817,7 @@ def build_server(nc: Communities) -> MCPServer:
             out: dict[str, Any] = {
                 "neuron": rep.neuron.id,
                 "always_on_hub": rep.always_on,
-                "communities": [_summary(c) for c in rep.communities],
+                "communities": [_whole(c) for c in rep.communities],
                 "searched": f"{rep.indexed} of {rep.total} communities",
             }
             if rep.note:
@@ -769,6 +832,8 @@ def build_server(nc: Communities) -> MCPServer:
     ) -> dict[str, Any]:
         """Communities that share neurons with community `id`, most shared first (Jaccard overlap of neuron sets).
 
+        The neuron sets are whole communities: 'neurons' and 'layers' describe a community's main span,
+        'all_neurons' and 'all_layers' all of it (shared neurons may lie outside the main span).
         max_chars: length budget of the answer (at least 1,000); when the list is shortened, a note says so.
         """
 
@@ -776,11 +841,11 @@ def build_server(nc: Communities) -> MCPServer:
             budget = _budget(max_chars)
             rep = nc.overlap(id, top=max(1, min(int(top), 100)))
             out: dict[str, Any] = {
-                "community": _summary(rep.community),
+                "community": _whole(rep.community),
                 "n_neurons": rep.n_neurons,
                 "neighbours": [
                     {
-                        **_summary(n.community),
+                        **_whole(n.community),
                         "shared": n.shared,
                         "jaccard": n.jaccard,
                         "containment": n.containment,
@@ -851,8 +916,10 @@ def build_server(nc: Communities) -> MCPServer:
 
         def work() -> dict[str, Any]:
             budget = _budget(max_chars)
-            hits = nc.similar(id, text=text, top=max(1, min(int(top), 50)))
-            out = {"items": [{**_summary(h.community), "score": h.score} for h in hits]}
+            hits, note = nc.similar_with_note(id, text=text, top=max(1, min(int(top), 50)))
+            out: dict[str, Any] = {"items": [{**_summary(h.community), "score": h.score} for h in hits]}
+            if note:  # why there is nothing (e.g. a community without a label)
+                out["note"] = note
             return answer(out, budget, [("items", "communities")])
 
         return await run(work)
@@ -861,11 +928,12 @@ def build_server(nc: Communities) -> MCPServer:
     async def random_communities(
         n: int = 5, query: str | None = None, seed: int | None = None
     ) -> dict[str, Any]:
-        """A few random communities (optionally among the hits of `query`); give `seed` to get the same picks again."""
+        """A few random communities (optionally among the hits of `query`); give `seed` to get the same picks again.
+        The answer names the seed it used (one is drawn when none is given)."""
 
         def work() -> dict[str, Any]:
-            picks = nc.random(max(1, min(int(n), 25)), seed=seed, query=query or None)
-            return {"communities": [_summary(c) for c in picks], "notice": notice}
+            picks, used = nc.draw(max(1, min(int(n), 25)), seed=seed, query=query or None)
+            return {"communities": [_summary(c) for c in picks], "seed": used, "notice": notice}
 
         return await run(work)
 
@@ -923,13 +991,18 @@ def build_server(nc: Communities) -> MCPServer:
 
         def work() -> dict[str, Any]:
             request = MirrorRequest(ids=ids, query=query, all=bool(all), top=top)
+            unknown = nc.unknown_ids(request)
             refusal = None
             try:  # the refusals of the REST API's plan and job, in the same words
                 plan = nc.mirror_job_plan(request)
-            except (PermissionError, MirrorTooLarge) as exc:  # switched off, offline, too large
+            except (Refused, MirrorTooLarge) as exc:  # switched off, offline, too large
                 refusal = str(exc)
                 plan = nc.plan_mirror(request)
             out: dict[str, Any] = {"estimate": plan.estimate(), "sample": plan.communities[:15]}
+            if unknown:  # dropped from the plan: say so instead of planning fewer without a word
+                shown = ", ".join(_one_line(u, 40) for u in unknown[:20])
+                more = f" and {len(unknown) - 20} more" if len(unknown) > 20 else ""
+                out["not_in_release"] = f"no community of this release, so nothing to mirror: {shown}{more}"
             if refusal is not None:
                 if download:
                     out["download"] = f"refused: {refusal}"
@@ -938,26 +1011,39 @@ def build_server(nc: Communities) -> MCPServer:
             elif download:
                 try:
                     out["download"] = nc.mirror_in_background(request, label="mcp").as_dict()
-                except (PermissionError, ValueError) as exc:  # too many jobs waiting (or refused meanwhile)
+                except (Refused, ValueError) as exc:  # too many jobs waiting (or refused meanwhile)
                     out["download"] = f"refused: {exc}"
             return out
 
         return await run(work)
 
     @tool()
-    async def mirror_progress(job_id: str | None = None) -> dict[str, Any]:
-        """How much is mirrored, and the progress of mirror jobs (one job with `job_id`, else all)."""
+    async def mirror_progress(
+        job_id: str | None = None, max_chars: int = _DEFAULT_MAX_CHARS
+    ) -> dict[str, Any]:
+        """How much is mirrored, and the progress of mirror jobs (one job with `job_id`, else all, newest first;
+        the list shows the first 3 errors of each job, a single job up to 20).
+        max_chars: length budget of the answer (at least 1,000); when older jobs are left out, a note says so.
+        """
 
         def work() -> dict[str, Any]:
+            budget = _budget(max_chars)
             out: dict[str, Any] = {"status": nc.mirror_status()}
             if job_id:
                 job = nc.jobs.get(job_id)
                 if job is None:
-                    raise ValueError(f"no mirror job {job_id!r}")
-                out["job"] = job.as_dict()
-            else:
-                out["jobs"] = [j.as_dict() for j in nc.jobs.list()]
-            return out
+                    raise ValueError(f"no mirror job {_cut(str(job_id), 40)!r}")
+                out["job"] = _job(job.as_dict(), errors=20)
+                return answer(out, budget, [])
+            out["jobs"] = [_job(j.as_dict(), errors=3) for j in nc.jobs.list()]  # newest first
+
+            def dropped(_key: str, kept: int, total: int) -> str:
+                return (
+                    f"showing the {kept} newest of {total} jobs to fit max_chars={budget}; ask for one with "
+                    "job_id, or raise max_chars"
+                )
+
+            return answer(out, budget, [("jobs", "jobs")], dropped)
 
         return await run(work)
 

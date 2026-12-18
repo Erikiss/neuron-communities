@@ -44,6 +44,11 @@ pipeline) is served instead of Goodfire's with ``open_communities(local=DIR)`` o
 and is complete, so :func:`mirror`, :func:`backup` and :func:`restore` refuse it
 with one line: back it up by copying the directory.
 
+Shell commands in the notebook (``!communities ...``) are processes of their own
+that read the ``NC_*`` variables, so :func:`open_communities` and :func:`start`
+hand them the release they serve: ``NC_LOCAL_RELEASE`` names a local release (and
+is removed for Goodfire's), and in Colab ``NC_DATA_DIR`` names the mirror.
+
 IPython and ``google.colab`` are imported only when needed, so this module also
 imports in plain Python (and in the tests).
 """
@@ -156,11 +161,13 @@ def settings_for_notebook(**overrides: Any) -> Settings:
 
     In Colab the mirror lives on the session's own disk (:data:`COLAB_DATA_DIR`)
     unless ``NC_DATA_DIR`` names another place.  ``local=DIR`` (or
-    ``local_release=DIR``) serves the local release in that directory.
+    ``local_release=DIR``) serves the local release in that directory, and
+    ``local=None`` Goodfire's release even when ``NC_LOCAL_RELEASE`` names one.
     """
     if "local" in overrides:
         overrides["local_release"] = overrides.pop("local")
-    settings = Settings.from_env()
+    goodfire = "local_release" in overrides and not str(overrides["local_release"] or "").strip()
+    settings = Settings.from_env(local_release=not goodfire)
     if in_colab() and not os.environ.get("NC_DATA_DIR", "").strip():
         settings = settings.with_overrides(data_dir=COLAB_DATA_DIR)
     return settings.with_overrides(**overrides) if overrides else settings
@@ -235,15 +242,28 @@ def open_communities(**settings: Any) -> Communities:
     ``open_communities(local=DIR)`` serves the local release in ``DIR`` instead
     of Goodfire's (read-only; nothing is downloaded).
 
-    In Colab, ``NC_DATA_DIR`` is set for this process when it is unset, so that
-    shell commands in the notebook (``!communities search ...``) use the same mirror.
+    Shell commands in the notebook (``!communities search ...``) get the same
+    release: ``NC_LOCAL_RELEASE`` is set for this process to a local release and
+    removed for Goodfire's (so later services, too, keep the release until
+    ``local=`` names another; ``local=None`` is Goodfire's).  In Colab,
+    ``NC_DATA_DIR`` is also set when it is unset, so that they use the same mirror.
     """
     global _nc
     if _nc is None or settings:
         _nc = Communities(settings_for_notebook(**settings))
-        if in_colab() and not os.environ.get("NC_DATA_DIR", "").strip():
-            os.environ["NC_DATA_DIR"] = str(_nc.settings.data_dir)
+        _hand_to_shell(_nc.settings)
     return _nc
+
+
+def _hand_to_shell(settings: Settings) -> None:
+    """Shell commands read the environment: name the release (and in Colab the mirror) this notebook serves."""
+    if in_colab() and not os.environ.get("NC_DATA_DIR", "").strip():
+        os.environ["NC_DATA_DIR"] = str(settings.data_dir)
+    if settings.local_release is not None:
+        os.environ["NC_LOCAL_RELEASE"] = str(settings.local_release)
+        os.environ.pop("NC_RELEASE_URL", None)  # a local release excludes a release URL
+    else:
+        os.environ.pop("NC_LOCAL_RELEASE", None)
 
 
 def _service(nc: Communities | None) -> Communities:
@@ -352,6 +372,7 @@ def start(
     if colab and "*" not in nc.settings.allowed_hosts:
         # Reached only through Colab's authenticated proxy, under internal host names (see the module docstring).
         nc.settings = nc.settings.with_overrides(allowed_hosts=(*nc.settings.allowed_hosts, "*"))
+    _hand_to_shell(nc.settings)  # shell commands in the notebook see the release the page shows
 
     # Library chatter at INFO level (the MCP session manager, every HTTP request) is only noise in a notebook.
     for name in ("mcp", "httpx", "httpcore"):
@@ -925,13 +946,17 @@ def download(path: str | Path) -> None:
 def mcp_info(server: NotebookServer | None = None, *, show: bool = True) -> dict[str, Any]:
     """Where chatbots and agents find the MCP tools: in this runtime, in your browser, on your computer.
 
-    Returns the facts as a dict and, with ``show``, prints them (German and English).
+    Returns the facts as a dict and, with ``show``, prints them (German and English).  For a
+    local release, ``local`` is its name, and the commands for your own computer read it from
+    a copy of its directory (``communities --local DIR ...``, ``DIR`` to be filled in).
     """
     import importlib.util
 
     server = server or _current
     colab = in_colab()
-    stdio = {"command": "communities", "args": ["mcp"]}
+    served = server.nc if server is not None else _nc
+    local = served.local_name if served is not None and served.is_local else None
+    stdio = {"command": "communities", "args": ["--local", "DIR", "mcp"] if local else ["mcp"]}
     info: dict[str, Any] = {
         "mcp_installed": importlib.util.find_spec("mcp") is not None,
         # In this runtime only: the server listens on 127.0.0.1.
@@ -945,6 +970,7 @@ def mcp_info(server: NotebookServer | None = None, *, show: bool = True) -> dict
         "client_config": {"mcpServers": {"neuron-communities": stdio}},
         "local_http": "http://127.0.0.1:8000/mcp",
         "local_rest": "http://127.0.0.1:8000/api/v1/",
+        "local": local,
     }
     if show:
         print(_mcp_text(info, colab))
@@ -975,22 +1001,39 @@ def _mcp_text(info: dict[str, Any], colab: bool) -> str:
             + (" (über Colabs Proxy, nur für dich · through Colab's proxy, only for you):" if colab else ":"),
             f"  {info['browser']}",
         ]
+    local = info.get("local")
     if colab:
+        tunnel = (
+            "Ein Tunnel würde die lokale Welt öffentlich erreichbar machen und braucht NC_API_KEYS. · The server "
+            "listens on 127.0.0.1 only and Colab's proxy lets only you in, in your browser; chatbots and agent "
+            "swarms elsewhere cannot reach it. A tunnel would make the local world publicly reachable and needs "
+            "NC_API_KEYS."
+            if local
+            else "Ein Tunnel würde die Daten öffentlich machen: das ist Weitergabe (vorher Goodfire fragen) und "
+            "braucht NC_API_KEYS. · The server listens on 127.0.0.1 only and Colab's proxy lets only you in, in "
+            "your browser; chatbots and agent swarms elsewhere cannot reach it. A tunnel would make the data "
+            "public: that is redistribution (ask Goodfire first) and needs NC_API_KEYS."
+        )
         lines += [
             "",
             "Von außen nicht erreichbar · not reachable from outside: der Server lauscht nur auf 127.0.0.1, und "
             "Colabs Proxy lässt nur dich im Browser durch - Chatbots und Agenten-Schwärme anderswo erreichen ihn "
-            "nicht. Ein Tunnel würde die Daten öffentlich machen: das ist Weitergabe (vorher Goodfire fragen) und "
-            "braucht NC_API_KEYS. · The server listens on 127.0.0.1 only and Colab's proxy lets only you in, in "
-            "your browser; chatbots and agent swarms elsewhere cannot reach it. A tunnel would make the data "
-            "public: that is redistribution (ask Goodfire first) and needs NC_API_KEYS.",
+            "nicht. " + tunnel,
         ]
+    run = "communities --local DIR" if local else "communities"
     lines += [
         "",
         "Auf deinem Rechner · on your own computer:",
         f"  {info['install']}",
-        "  communities mcp       # stdio, für MCP-Clients auf dem Desktop · for desktop MCP clients",
-        f"  communities serve     # dann · then MCP {info['local_http']}, REST {info['local_rest']} (/docs)",
+    ]
+    if local:
+        lines.append(
+            f"  # DIR: eine Kopie des Release-Verzeichnisses der lokalen Welt {local} · a copy of the release "
+            f"directory of the local world {local}"
+        )
+    lines += [
+        f"  {run} mcp       # stdio, für MCP-Clients auf dem Desktop · for desktop MCP clients",
+        f"  {run} serve     # dann · then MCP {info['local_http']}, REST {info['local_rest']} (/docs)",
         "  " + json.dumps(info["client_config"]),
         "Agenten in Docker-Containern: siehe docker-compose.yml (host.docker.internal oder das Compose-Netz) "
         "· agents in Docker containers: see docker-compose.yml.",

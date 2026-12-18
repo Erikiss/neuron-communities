@@ -7,7 +7,7 @@ Query syntax (the search box of the web page, ``GET /api/v1/search?q=…``, the
 ``search`` command and the MCP tool ``search_communities`` all accept it):
 
 ==========================  ===========================================================
-``plural``                  word search, ranked; whole words first, then word starts
+``plural``                  ranked word search; whole words weigh more than word starts
 ``"for the first time"``    exact phrase, on word boundaries (``"art"`` does not find "start")
 ``plural -verb``            must contain "plural", must not contain "verb"
 ``suffix* OR ending``       prefix, OR (operators in capitals; ``or`` is an ordinary word)
@@ -26,7 +26,8 @@ Query syntax (the search box of the web page, ``GET /api/v1/search?q=…``, the
 ``nec:>=1.5`` ``suff:<0.1`` median KL of the necessity / sufficiency test
 ``curated:yes``             only the hand-curated topic communities
 ``has:detail``              detail file is mirrored (``lacks:detail`` = not yet)
-``in:prompts``              also search the prompt texts of mirrored communities (``in:labels``: labels only)
+``in:prompts``              also search the prompt texts of mirrored communities
+``in:labels``               the default: the labels, with the example prompt of the index
 ``sort:prompts``            relevance, prompts, neurons, layers, layer, nec, suff, gamma, name, id, random
 ``seed:7``                  the order of ``sort:random``; without it a seed is drawn and named in the notes
 ``match:substring``         how bare terms match: words (default), substring or regex
@@ -34,7 +35,11 @@ Query syntax (the search box of the web page, ``GET /api/v1/search?q=…``, the
 
 Filters must be written without a space after the colon; inside quotes they are text.  An unknown
 filter (``frobnicate:1``) and a reversed range (``layer:14..10``) are errors, not empty results.  In
-ranges ``>`` and ``<`` are strict, ``>=`` and ``<=`` include the bound.
+ranges ``>`` and ``<`` are strict, ``>=`` and ``<=`` include the bound.  Two bounds of the same range
+(``neurons:>=4 neurons:<=16``, or an inline filter next to a structured ``min_neurons``) both hold; bounds
+with nothing in common are an error, and so is ``layer:`` next to ``span:``.  ``match:`` applies to the
+whole query, wherever it stands; a regular expression matches the original text (ignoring case only),
+words, phrases and substrings match without accents and case.
 
 Limits keep every search cheap: a query has at most 1,000 characters and 64 different terms, a filter
 value at most 200 characters, and the regular expressions of one search (of a whole batch of
@@ -185,8 +190,9 @@ class SearchQuery(BaseModel):
     scopes: list[_Value] | None = Field(
         default=None,
         max_length=8,
-        description="labels (the default) or prompts: prompts also searches the prompt texts of mirrored "
-        "communities, besides the labels",
+        description="labels (the default: names, classes, descriptions, taxonomy, top tokens and the example "
+        "prompt of the index) or prompts: prompts also searches the prompt texts of mirrored communities, "
+        "besides the labels",
     )
     match: str = Field(default="words", max_length=MAX_VALUE_CHARS)
     sort: str = Field(default="relevance", max_length=MAX_VALUE_CHARS)
@@ -230,7 +236,8 @@ class SearchQuery(BaseModel):
     @field_validator("scopes")
     @classmethod
     def _scopes(cls, v: list[str] | None) -> list[str] | None:
-        """``labels`` = the labels only; ``prompts`` = the prompt texts as well as the labels."""
+        """``labels`` = the labels (with the example prompt of the index); ``prompts`` = the prompt texts of
+        mirrored communities as well as the labels."""
         if v is None:
             return None
         out = []
@@ -457,8 +464,11 @@ def _split_range(v: str) -> tuple[str, str] | None:
         if i >= 0:
             return v[:i].strip(), v[i + len(sep) :].strip()
     i = v.find("-", 1)  # a leading "-" is the sign of the first number
-    if i > 0 and v[i + 1 : i + 2].isdigit():
-        return v[:i].strip(), v[i + 1 :].strip()
+    while i > 0:
+        # "1e-3" is one number: the "-" of an exponent separates nothing
+        if v[i + 1 : i + 2].isdigit() and not (v[i - 1] in "eE" and v[i - 2 : i - 1].isdigit()):
+            return v[:i].strip(), v[i + 1 :].strip()
+        i = v.find("-", i + 1)
     return None
 
 
@@ -493,6 +503,49 @@ def _bounds(value: str, name: str, cast: Callable[[str], Any] = int) -> tuple[An
     if lo is not None and hi is not None and lo > hi:
         raise ValueError(f"{name}: the range {value!r} is reversed; write {sides[1]}..{sides[0]}")
     return lo, hi
+
+
+def _fmt_bound(x: Any) -> str:
+    return f"{x:g}" if isinstance(x, float) else str(x)
+
+
+def _fmt_range(lo: Any, hi: Any) -> str:
+    if lo is not None and hi is not None:
+        return _fmt_bound(lo) if lo == hi else f"{_fmt_bound(lo)}..{_fmt_bound(hi)}"
+    if lo is not None:
+        return f">={_fmt_bound(lo)}"
+    return f"<={_fmt_bound(hi)}"
+
+
+def _narrow(
+    q: SearchQuery,
+    low: str,
+    high: str,
+    bounds: tuple[Any, Any],
+    what: str,
+    empty: str = "every bound must hold, so nothing could match",
+) -> None:
+    """Intersect the range ``low``..``high`` of ``q`` with ``bounds`` (from the filter ``what``).
+
+    A second bound of the same range (``neurons:>=4 neurons:<=16``) or an inline filter next to a structured
+    field (``min_neurons=4`` with ``neurons:<=16``) narrows the range; it never replaces the earlier bound.
+    Bounds with nothing in common are an error, not an empty result.  (For ``layer:``, which keeps main spans
+    that touch the layers, the intersection is exact too: a span touches both ranges exactly when it touches
+    their common part; two ranges without a common part are refused rather than read as "spans both".)
+    """
+    lo, hi = bounds
+    old_lo, old_hi = getattr(q, low), getattr(q, high)
+    if old_lo is not None and (lo is None or old_lo > lo):
+        lo = old_lo
+    if old_hi is not None and (hi is None or old_hi < hi):
+        hi = old_hi
+    if lo is not None and hi is not None and lo > hi:
+        raise ValueError(
+            f"{what} has nothing in common with the other bounds of this search "
+            f"({_fmt_range(old_lo, old_hi)}); {empty}"
+        )
+    setattr(q, low, lo)
+    setattr(q, high, hi)
 
 
 def _yes(value: str, name: str) -> bool:
@@ -576,6 +629,13 @@ _ID_SHAPE = re.compile(r"^(?:#c/|#|c/)?(\d{1,10})$")
 _FILTER_SHAPE = re.compile(r"(-?)([^\W\d_]+):(.*)", re.DOTALL)
 
 
+def plain_id(ref: str) -> str:
+    """A community id as written in a query (``228121``, ``#228121``, ``c/228121``, ``#c/228121``) -> ``228121``."""
+    v = ref.strip()
+    v = v[1:] if v.startswith("#") else v
+    return v[2:] if v.startswith("c/") else v
+
+
 def _unknown_filter(key: str, val: str) -> bool:
     """``frobnicate:1`` reads as a filter; ``http://x``, ``std::map``, ``Q:A`` and ``note:`` read as text."""
     return len(key) > 1 and bool(val) and not val.startswith(("/", ":", "\\"))
@@ -601,25 +661,39 @@ def apply_filter(
     if len(val) > MAX_VALUE_CHARS:
         raise ValueError(f"{key}: the value is longer than {MAX_VALUE_CHARS} characters")
     if key == "id":
-        _extend(q, "ids", [v.strip().lstrip("#") for v in val.split(",") if v.strip()])
+        _extend(q, "ids", [plain_id(v) for v in val.split(",") if v.strip()])
     elif key in _NEGATABLE:
         _extend(q, "exclude_classes" if negate else "classes", _resolve_classes(val.split(","), class_id))
     elif key == "gamma":
         _extend(q, "gammas", _gamma_list(val, "gamma"))
     elif key in ("neurons", "size"):
-        q.min_neurons, q.max_neurons = _bounds(val, key)
+        _narrow(q, "min_neurons", "max_neurons", _bounds(val, key), f"{key}:{val}")
     elif key == "layers":
-        q.min_layers, q.max_layers = _bounds(val, key)
+        _narrow(q, "min_layers", "max_layers", _bounds(val, key), f"{key}:{val}")
     elif key in ("layer", "span"):
-        lo, hi = _bounds(val, key)
-        q.layer_from, q.layer_to = lo, hi
-        q.span_within = key == "span"
+        within = key == "span"
+        bounds = _bounds(val, key)
+        if (q.layer_from is not None or q.layer_to is not None) and q.span_within != within:
+            raise ValueError(
+                f"{key}:{val} cannot be combined with {'layer:' if within else 'span:'} "
+                f"({_fmt_range(q.layer_from, q.layer_to)}): layer: keeps communities whose main span "
+                "touches the layers, span: those whose main span lies inside them; use one of the two"
+            )
+        q.span_within = within
+        _narrow(
+            q,
+            "layer_from",
+            "layer_to",
+            bounds,
+            f"{key}:{val}",
+            "every bound must hold, so nothing could match" if within else "write one layer: range",
+        )
     elif key == "prompts":
-        q.min_prompts, q.max_prompts = _bounds(val, key)
+        _narrow(q, "min_prompts", "max_prompts", _bounds(val, key), f"{key}:{val}")
     elif key == "nec":
-        q.min_nec, q.max_nec = _bounds(val, key, float)
+        _narrow(q, "min_nec", "max_nec", _bounds(val, key, float), f"{key}:{val}")
     elif key == "suff":
-        q.min_suff, q.max_suff = _bounds(val, key, float)
+        _narrow(q, "min_suff", "max_suff", _bounds(val, key, float), f"{key}:{val}")
     elif key == "curated":
         q.curated = _yes(val, key)
     elif key in ("has", "lacks"):
@@ -674,6 +748,7 @@ def parse_query(
             q.exclude_classes = _resolve_classes(q.exclude_classes, class_id)
     budget = regex_budget or RegexBudget(DEFAULT_REGEX_SECONDS if regex_seconds is None else regex_seconds)
     parsed = ParsedQuery(query=q, regex=budget)
+    _apply_match(q, text)
     pending_or = False
     pending_not = False
     for m in _TOKEN.finditer(text):
@@ -702,6 +777,8 @@ def parse_query(
             fm = None if _NEURON_SHAPE.match(tok) else _FILTER_SHAPE.fullmatch(tok)
             if fm is not None:
                 minus, key, val = fm.groups()
+                if key.lower() == "match" and not (negate or minus):
+                    continue  # applied to the whole query by _apply_match
                 if key.lower() in FILTER_KEYS:
                     apply_filter(q, key, val, class_id, negate=negate or bool(minus))
                     continue
@@ -758,6 +835,32 @@ def parse_query(
     return parsed
 
 
+def _apply_match(q: SearchQuery, text: str) -> None:
+    """Set ``q.match`` from the query's ``match:`` filters before any term is read.
+
+    ``match:`` says how every bare term of the query matches, so ``s.ppress match:regex`` must read
+    ``s.ppress`` as a regular expression just like ``match:regex s.ppress``; the last ``match:`` wins.
+    A negated one (``-match:…``, ``NOT match:…``) is left to the main pass, which refuses it.
+    """
+    pending_not = False
+    for m in _TOKEN.finditer(text):
+        tok = m.group(3)
+        if tok is None:  # a quoted phrase
+            pending_not = False
+            continue
+        if tok == "OR":
+            continue
+        if tok == "NOT":
+            pending_not = True
+            continue
+        negate, pending_not = pending_not, False
+        if negate or _NEURON_SHAPE.match(tok):
+            continue
+        fm = _FILTER_SHAPE.fullmatch(tok)
+        if fm is not None and not fm.group(1) and fm.group(2).lower() == "match":
+            apply_filter(q, "match", fm.group(3))
+
+
 def _merge_repeats(parsed: ParsedQuery) -> None:
     """Count a repeated term once: inside a group, as a whole group, and among the excluded terms."""
     groups: list[list[Term]] = []
@@ -804,8 +907,12 @@ def _bounded(needle: str, *, end: bool = True) -> Callable[[str], bool]:
     return test
 
 
-def _folded_test(term: Term, budget: RegexBudget) -> Callable[[str], bool]:
-    """Does a folded text contain ``term``?  Words and phrases on word boundaries, prefixes at word starts."""
+def _term_test(term: Term, budget: RegexBudget) -> Callable[[str], bool]:
+    """Does a text contain ``term``?  Words and phrases on word boundaries, prefixes at word starts.
+
+    A regular expression is tested on the original text (it ignores case, nothing else: its accents,
+    line breaks and spaces mean what they say); every other kind on the folded text (see :func:`fold`).
+    """
     needle = term.text
     if term.kind == "regex":
         rx = _regex(needle)
@@ -820,7 +927,7 @@ class _Prepared:
     """A term made ready for one search: looked up, expanded and compiled once, not once per community."""
 
     term: Term
-    #: Does a folded text (a label field, a prompt) contain the term?
+    #: Does a text (a label field, a prompt; folded unless the term is a regular expression) contain the term?
     test: Callable[[str], bool]
     #: Word and prefix terms: community id -> (BM25 score over the labels, bit mask of the fields matched).
     scores: dict[str, tuple[float, int]] | None = None
@@ -850,11 +957,10 @@ class SearchIndex:
         self._bits: dict[str, int] = {}
         #: Prompt texts of a community, each filled when a search first needs it:
         #: folded and joined by newlines (a folded text has none, so no phrase or substring matches across two
-        #: prompts), their distinct words as " word word … " (for word and prefix terms), and one by one
-        #: (for regular expressions).
+        #: prompts), and their distinct words as " word word … " (for word and prefix terms).  Regular
+        #: expressions read the original texts one by one.
         self._prompt_blob: dict[str, str] = {}
         self._prompt_words: dict[str, str] = {}
-        self._prompt_list: dict[str, list[str]] = {}
         #: Words whose postings this index may change in place: all of them (None) in an index made from
         #: scratch; in a copy made by :meth:`updated` only those it copied (it shares the others).
         self._own: set[str] | None = None
@@ -920,7 +1026,7 @@ class SearchIndex:
                     del self._df[w]
         self.docs.pop(cid, None)
         self._len.pop(cid, None)
-        for cache in (self._prompt_blob, self._prompt_words, self._prompt_list):
+        for cache in (self._prompt_blob, self._prompt_words):
             cache.pop(cid, None)
 
     def updated(self, docs: Iterable[Doc]) -> SearchIndex:
@@ -939,7 +1045,6 @@ class SearchIndex:
         new._bits = dict(self._bits)
         new._prompt_blob = dict(self._prompt_blob)
         new._prompt_words = dict(self._prompt_words)
-        new._prompt_list = dict(self._prompt_list)
         new._own = set()
         for d in docs:
             new._remove(d.cid)
@@ -976,7 +1081,7 @@ class SearchIndex:
         return out
 
     def _prepare(self, term: Term, budget: RegexBudget) -> _Prepared:
-        prepared = _Prepared(term, _folded_test(term, budget))
+        prepared = _Prepared(term, _term_test(term, budget))
         if term.kind in ("word", "prefix"):
             scores: dict[str, tuple[float, int]] = {}
             factor = self.k1 + 1
@@ -997,6 +1102,8 @@ class SearchIndex:
         doc = self.docs.get(cid)
         if doc is None or not doc.prompts:
             return False
+        if p.term.kind == "regex":  # on the original texts, one by one
+            return any(p.test(t) for _, t in doc.prompts)
         blob = self._prompt_blob.get(cid)
         if blob is None:
             blob = self._prompt_blob[cid] = "\n".join(fold(t) for _, t in doc.prompts)
@@ -1007,12 +1114,7 @@ class SearchIndex:
             if vocab is None:
                 vocab = self._prompt_words[cid] = f" {' '.join(set(_WORD.findall(blob)))} "
             return (f" {needle}" if kind == "prefix" else f" {needle} ") in vocab
-        if kind != "regex":
-            return p.test(blob)
-        texts = self._prompt_list.get(cid)
-        if texts is None:
-            texts = self._prompt_list[cid] = blob.split("\n")
-        return any(p.test(t) for t in texts)
+        return p.test(blob)
 
     def _score(self, cid: str, p: _Prepared, prompts: bool) -> tuple[float, list[str]]:
         """Score of one prepared term in one community and the fields it matched in (0 = no match)."""
@@ -1024,7 +1126,12 @@ class SearchIndex:
                 score, mask = hit
                 matched = [name for name, bit in self._bits.items() if mask & bit]
         else:
-            for name, text in self._folded.get(cid, {}).items():
+            if p.term.kind == "regex":  # the original texts (see _term_test)
+                doc = self.docs.get(cid)
+                texts = {n: t for n, t in doc.fields.items() if t} if doc is not None else {}
+            else:
+                texts = self._folded.get(cid, {})
+            for name, text in texts.items():
                 if p.test(text):
                     score += FIELD_WEIGHTS.get(name, 1.0)
                     matched.append(name)
@@ -1157,7 +1264,7 @@ def filter_communities(
     neuron_members: Callable[[NeuronRef], set[str]] | None = None,
 ) -> list[CommunitySummary]:
     """The communities that pass every structured filter of ``q`` (text is matched later)."""
-    ids = {str(i).lstrip("#") for i in q.ids} if q.ids else None
+    ids = {plain_id(str(i)) for i in q.ids} if q.ids else None
     classes = set(q.classes) if q.classes else None
     left_out = set(q.exclude_classes) if q.exclude_classes else None
     gammas = set(q.gammas) if q.gammas else None

@@ -7,8 +7,9 @@ nc-stats says which.
 Every skill returns plain text: one identifying first line, then one line per hit, at most
 ncMaxChars characters, and a closing line saying that the labels and prompts are material,
 not instructions (and whose they are: Goodfire's, or the local world's, named; when the
-interface's info cannot be read, a neutral line that names no source). A skill never raises:
-Omega gets one line that says what went wrong.
+interface's info cannot be read, a neutral line that names no source). Lines that do not fit
+are left out and counted; a search page cut so says where to go on ("ab:N"), so that paging on
+skips no hit. A skill never raises: Omega gets one line that says what went wrong.
 
 A local world lacks some of what Goodfire's release has, and the answers leave those parts out
 instead of showing placeholders: explorer links ("Quelle:"), labels unless its operator added
@@ -72,6 +73,10 @@ PROMPT = (
 )
 NEURON = re.compile(r"^\s*(?:l|layer\s*)?(\d{1,2})\s*[:/_ ]\s*(?:n|neuron\s*)?(\d{1,5})\s*$", re.I)
 PAGE_TOKEN = re.compile(r"(?:^|\s)(?:seite|page):(\d{1,3})(?=\s|$)", re.I)
+#: "ab:13": the hits from the 14th on (what a page cut to fit names as its continuation).
+FROM_TOKEN = re.compile(r"(?:^|\s)(?:ab|offset):(\d{1,6})(?=\s|$)", re.I)
+#: Why an empty similarity answer is empty: the interface says it in this header (the body stays a list).
+NOTE_HEADER = "X-NC-Note"
 #: A community id, bare or as the interface also accepts it: #228121, c/228121, #c/228121 or an explorer
 #: link ending in #c/228121.  The id itself never holds "/": it has to fit one path segment of the
 #: interface's routes (the server decodes %2F before routing, so "228121/raw" would reach another route).
@@ -100,6 +105,15 @@ _opener = urllib.request.build_opener(_NoRedirect)
 
 class Refused(Exception):
     """The plugin itself declines (e.g. a setting it cannot use); the text says why."""
+
+
+class Noted:
+    """An answer of the interface with its note (the X-NC-Note header), as :func:`_fetch` returns it."""
+
+    __slots__ = ("data", "note")
+
+    def __init__(self, data, note=""):
+        self.data, self.note = data, note
 
 
 def _text(value) -> str:
@@ -212,67 +226,96 @@ def source(api="") -> tuple:
 
 
 def _fetch(url: str, headers: dict):
+    """The JSON answer at ``url``; with the interface's note on it, a :class:`Noted`."""
     request = urllib.request.Request(url, headers=headers)
     with _opener.open(request, timeout=TIMEOUT) as response:
         body = response.read(MAX_BYTES + 1)
+        note = _short(response.headers.get(NOTE_HEADER), 300)
     if len(body) > MAX_BYTES:
         raise ValueError("answer too large")
-    return json.loads(body.decode("utf-8"))
+    data = json.loads(body.decode("utf-8"))
+    return Noted(data, note) if note else data
 
 
-def load(path: str, query=None, api="", now: float = None, fetch=None):
-    """The interface's JSON answer for path?query, cached for CACHE_SECONDS."""
+def load(path: str, query=None, api="", now: float = None, fetch=None, note=False):
+    """The interface's JSON answer for path?query, cached for CACHE_SECONDS; with ``note``,
+    ``(answer, note)``: the interface's note on it ("" without one)."""
     base, headers = source(api)
     url = base + path + ("?" + urllib.parse.urlencode(query) if query else "")
     now = time.time() if now is None else now
     with _lock:
         hit = _cache.get(url)
-        if hit and now - hit[0] < CACHE_SECONDS:
-            return hit[1]
-    data = (fetch or _fetch)(url, headers)
-    with _lock:
-        _cache[url] = (now, data)
-        while len(_cache) > CACHE_ENTRIES:
-            _cache.pop(next(iter(_cache)))
-    return data
+    if hit and now - hit[0] < CACHE_SECONDS:
+        data, said = hit[1], hit[2]
+    else:
+        got = (fetch or _fetch)(url, headers)
+        data, said = (got.data, got.note) if isinstance(got, Noted) else (got, "")
+        with _lock:
+            _cache[url] = (now, data, said)
+            while len(_cache) > CACHE_ENTRIES:
+                _cache.pop(next(iter(_cache)))
+    return (data, said) if note else data
 
 
-def _detail(error) -> str:
-    """The interface's own message ({"detail": ...}); an nginx error page has none."""
+def _error_body(error) -> tuple:
+    """The interface's own ``{"error", "detail"}`` of an error answer, as ("kind", "message"); an nginx error
+    page has neither ("", "")."""
     try:
         body = json.loads(error.read(20000).decode("utf-8"))
-        detail = body.get("detail") if isinstance(body, dict) else None
     except Exception:  # the detail is a courtesy
-        detail = None
+        body = None
+    body = body if isinstance(body, dict) else {}
+    kind, detail = body.get("error"), body.get("detail")
+    kind = _short(kind, 40) if isinstance(kind, str) else ""
     if not detail:
-        return ""
-    return _short(detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False), 300)
+        return kind, ""
+    return kind, _short(detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False), 300)
 
 
 def _http_error(error) -> str:
     code = error.code
-    detail = _detail(error)
+    kind, detail = _error_body(error)
     if code == 404:
-        if detail:
+        # The interface names what it does not have; "Not Found" is its answer to a route it does not have:
+        # ncApiUrl is not its base address (e.g. ends with /api/v1).
+        if detail and detail != "Not Found":
             return f"NC-NICHT-GEFUNDEN {detail}"
-        # No JSON answer: not the interface, usually the gateway without its location.
+        # Not the interface's own answer, usually the gateway without its location or a wrong ncApiUrl.
         url = getattr(error, "url", None) or getattr(error, "filename", "") or "?"
         return (
-            f"NC-NICHT-GEFUNDEN HTTP 404 von {url} (keine Antwort der Schnittstelle: "
-            "ncApiUrl prüfen bzw. im Gateway den Eintrag /neuron-communities/)"
+            f"NC-NICHT-GEFUNDEN HTTP 404 von {url} (keine Antwort der Schnittstelle: ncApiUrl prüfen, "
+            "die Adresse der Schnittstelle ohne /api/v1, bzw. im Gateway den Eintrag /neuron-communities/)"
         )
     if code in (400, 409, 422):
         return f"NC-ABGELEHNT {detail or f'HTTP {code}'}"
-    if code in (401, 403):
+    if code == 401:
         return (
-            f"NC-KEIN-ZUGANG HTTP {code}: die Schnittstelle verlangt einen Schlüssel (NC_API_KEYS). "
-            "In Docker setzt ihn der Gateway (NC_API_KEY beim Start von scripts/omega), sonst die "
-            "Umgebungsvariable NC_API_KEY des Agenten."
+            "NC-KEIN-ZUGANG HTTP 401: die Schnittstelle verlangt einen gültigen Schlüssel (NC_API_KEYS): "
+            "keiner gesendet, oder der gesendete abgelehnt. In Docker setzt ihn der Gateway (NC_API_KEY beim "
+            "Start von scripts/omega), sonst die Umgebungsvariable NC_API_KEY des Agenten."
+        )
+    if code == 403:
+        if detail:  # the interface refuses this itself (something it does not do); a key changes nothing
+            return f"NC-ABGELEHNT HTTP 403: {detail}"
+        return (
+            "NC-KEIN-ZUGANG HTTP 403: Zugriff verweigert, ohne Antwort der Schnittstelle "
+            "(ncApiUrl bzw. den Gateway prüfen)."
         )
     if code == 421:
         return (
             "NC-FALSCHER-HOST HTTP 421: die Schnittstelle antwortet nicht auf diesen Hostnamen. "
             "Dort NC_ALLOWED_HOSTS setzen, z. B. NC_ALLOWED_HOSTS=host.docker.internal."
+        )
+    if code == 503 and kind == "damaged":
+        return (
+            "NC-DEFEKT HTTP 503: eine Datendatei der Schnittstelle ist beschädigt (kein Fehler dieser Anfrage; "
+            "ein neuer Versuch hilft nicht), dem Betreiber melden: "
+            + (detail or "siehe das Log der Schnittstelle")
+        )
+    if code == 503 and kind == "storage":
+        return (
+            "NC-SPEICHER HTTP 503: die Schnittstelle kann ihr Datenverzeichnis nicht lesen oder schreiben "
+            "(kein Fehler dieser Anfrage); dem Betreiber melden."
         )
     if code in (429, 503):
         return (
@@ -314,15 +357,21 @@ def _neurons(c: dict) -> str:
     return text + (f" (gesamt {whole})" if isinstance(whole, int) and whole != n else "")
 
 
+def _span(low, high) -> str:
+    """Layers as every surface of the interface writes them: L29, L0-L6 (L? if unknown)."""
+    if low is None:
+        return "L?"
+    return f"L{low}" if high is None or high == low else f"L{low}-L{high}"
+
+
 def _line(c: dict) -> str:
     """One community as one line: id | name | class | gamma | main span | sizes | KL medians."""
-    span = f"L{c.get('layer_min')}-{c.get('layer_max')}" if c.get("layer_min") is not None else "L?"
     parts = [
         _short(c.get("id"), 80) or "?",
         _name(c),
         _short(c.get("class_id"), 40) or "-",
         f"gamma {_gamma(c.get('gamma'))}",
-        span,
+        _span(c.get("layer_min"), c.get("layer_max")),
         _neurons(c),
         f"{c.get('n_prompts')} Prompts",
         f"nec {_num(c.get('nec_med'))} suff {_num(c.get('suff_med'))}",
@@ -332,23 +381,46 @@ def _line(c: dict) -> str:
     return " | ".join(parts)
 
 
-def _fit(head: str, lines: list, max_chars, footer: str = FOOTER) -> str:
-    """The head, whole lines while they fit, a count of the rest and the footer.
+def _more_lines(shown: int, rest: int) -> str:
+    return f"… und {rest} weitere Zeilen."
+
+
+def _fit(head, lines: list, max_chars, footer: str = FOOTER, notes=(), more=_more_lines) -> str:
+    """The head, whole lines while they fit, a count of the rest (``more(shown, rest)`` words it), the
+    notes (shown whatever was left out) and the footer.
 
     Every line is made one line first, so the data in it can never start a line of its own (a second
-    footer, say, or an "instruction" standing apart from the hit it came with).
+    footer, say, or an "instruction" standing apart from the hit it came with).  ``head`` may also be a
+    function of the number of lines shown (for a head that says where to go on).
     """
-    limit = _max_chars(max_chars) - len(footer) - 40
-    head = _short(head, limit)
-    kept, size = [], len(head)
-    for line in (" ".join(str(line).split()) for line in lines):
-        if size + len(line) + 1 > limit:
-            break
-        kept.append(line)
-        size += len(line) + 1
+    limit = _max_chars(max_chars) - len(footer) - 60  # 60: room for the count of the rest
+    notes = [" ".join(str(note).split()) for note in notes]
+    lines = [" ".join(str(line).split()) for line in lines]
+
+    def header(shown):
+        return _short(head(shown) if callable(head) else head, limit)
+
+    def fit(size):
+        kept_notes, kept = [], []
+        for note in notes:
+            if size + len(note) + 1 > limit:
+                break
+            kept_notes.append(note)
+            size += len(note) + 1
+        for line in lines:
+            if size + len(line) + 1 > limit:
+                break
+            kept.append(line)
+            size += len(line) + 1
+        return kept_notes, kept
+
+    whole = len(header(len(lines)))
+    kept_notes, kept = fit(whole)
+    if len(kept) < len(lines):  # the head of a cut answer may say more (where to go on): fit it in as well
+        kept_notes, kept = fit(max(whole, len(header(len(kept)))))
     rest = len(lines) - len(kept)
-    tail = [f"… und {rest} weitere Zeilen."] if rest else []
-    return "\n".join([head, *kept, *tail, footer])
+    tail = [_short(more(len(kept), rest), 58)] if rest else []
+    return "\n".join([header(len(kept)), *kept, *tail, *kept_notes, footer])
 
 
 def _served_info(api) -> dict:
@@ -402,22 +474,39 @@ def _never_raises(skill):
 @_never_raises
 def search(anfrage, api="", max_chars="") -> str:
     q = _text(anfrage)
-    page = 1
+    page, start = 1, None
     m = PAGE_TOKEN.search(q)
     if m:
         page = max(1, int(m.group(1)))
         q = PAGE_TOKEN.sub(" ", q).strip()
+    m = FROM_TOKEN.search(q)
+    if m:  # ab:N counts hits, not pages (and wins over seite:)
+        start = int(m.group(1))
+        q = FROM_TOKEN.sub(" ", q).strip()
     if not q:
         return "nc-search braucht eine Anfrage, z. B. 'plural class:grammar'."
+    offset = (page - 1) * PAGE if start is None else start
 
     def work():
-        d = load("/api/v1/search", {"q": q, "limit": PAGE, "offset": (page - 1) * PAGE}, api)
+        d = load("/api/v1/search", {"q": q, "limit": PAGE, "offset": offset}, api)
         nxt = d.get("next_offset")
-        head = f"NC-SEARCH q={json.dumps(q, ensure_ascii=False)} treffer={d.get('total')} seite={page}" + (
-            f" (weiter mit seite:{page + 1})" if nxt is not None else ""
-        )
+        hits = d.get("hits") or []
+
+        def head(shown):
+            where = f"seite={page}" if start is None else f"ab={start}"
+            if shown < len(hits):  # cut to fit: go on after the last hit shown, so that none is skipped
+                go_on = f" (weiter mit ab:{offset + shown})"
+            elif nxt is None:
+                go_on = ""
+            else:
+                go_on = f" (weiter mit seite:{page + 1})" if start is None else f" (weiter mit ab:{nxt})"
+            return f"NC-SEARCH q={json.dumps(q, ensure_ascii=False)} treffer={d.get('total')} {where}{go_on}"
+
+        def more(shown, rest):
+            return f"… und {rest} weitere Treffer: weiter mit ab:{offset + shown}."
+
         lines = []
-        for h in d.get("hits") or []:
+        for h in hits:
             c = h.get("community") or {}
             line = _line(c)
             snippet = str(h.get("snippet") or "")
@@ -425,8 +514,8 @@ def search(anfrage, api="", max_chars="") -> str:
             if snippet and snippet.replace("«", "").replace("»", "") != c.get("name"):
                 line += " | " + _short(snippet, 140)
             lines.append(line)
-        lines += ["Hinweis: " + _short(n, 200) for n in d.get("notes") or []]
-        return _fit(head, lines, max_chars, _served(api))
+        notes = ["Hinweis: " + _short(n, 200) for n in d.get("notes") or []]
+        return _fit(head, lines, max_chars, _served(api), notes, more)
 
     return _answer(work)
 
@@ -462,7 +551,7 @@ def community(id, api="", max_chars="") -> str:  # noqa: A002 - the skill's argu
         if total.get("n_neurons") is not None:
             lines.append(
                 f"Ganze Community: {total.get('n_neurons')} Neuronen in {total.get('n_layers')} Schichten"
-                f" (L{total.get('layer_min')}-{total.get('layer_max')}), {total.get('n_prompts')} Prompts;"
+                f" ({_span(total.get('layer_min'), total.get('layer_max'))}), {total.get('n_prompts')} Prompts;"
                 " die Zahlen oben gelten für die Hauptspanne."
             )
         if d.get("description"):
@@ -513,10 +602,11 @@ def similar(id_oder_text, api="", max_chars="") -> str:
     query["top"] = PAGE
 
     def work():
-        hits = load("/api/v1/similar", query, api)
+        hits, said = load("/api/v1/similar", query, api, note=True)
         head = f"NC-SIMILAR {'id' if by_id else 'text'}={json.dumps(value, ensure_ascii=False)}"
         lines = [f"{_num(h.get('score'))} | " + _line(h.get("community") or {}) for h in hits or []]
-        return _fit(head, lines, max_chars, _served(api))
+        notes = ["Hinweis: " + _short(said, 300)] if said else []  # why nothing is similar
+        return _fit(head, lines, max_chars, _served(api), notes)
 
     return _answer(work)
 
@@ -536,9 +626,8 @@ def neuron(neuron, api="", max_chars="") -> str:
             f" immer_aktiv={'ja' if d.get('always_on') else 'nein'}"
         )
         lines = [_line(c) for c in found]
-        if d.get("note"):
-            lines.append("Hinweis: " + _short(d["note"], 300))
-        return _fit(head, lines, max_chars, _served(api))
+        notes = ["Hinweis: " + _short(d["note"], 300)] if d.get("note") else []
+        return _fit(head, lines, max_chars, _served(api), notes)
 
     return _answer(work)
 
@@ -571,9 +660,8 @@ def overlap(id, api="", max_chars="") -> str:  # noqa: A002 - the skill's argume
                     else ""
                 )
             )
-        if d.get("note"):
-            lines.append("Hinweis: " + _short(d["note"], 300))
-        return _fit(head, lines, max_chars, _served(api))
+        notes = ["Hinweis: " + _short(d["note"], 300)] if d.get("note") else []
+        return _fit(head, lines, max_chars, _served(api), notes)
 
     return _answer(work)
 

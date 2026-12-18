@@ -131,7 +131,7 @@ def test_search_lists_one_line_per_hit_with_footer(plugin, seen):
     lines = out.splitlines()
     assert lines[0] == 'NC-SEARCH q="plural class:grammar" treffer=2 seite=1'
     assert lines[1] == (
-        "228121 | plural nouns | grammar | gamma 64 | L0-6 | 12 Neuronen | 1520 Prompts | nec 1.80 suff 0.05"
+        "228121 | plural nouns | grammar | gamma 64 | L0-L6 | 12 Neuronen | 1520 Prompts | nec 1.80 suff 0.05"
         " | the «plural» of nouns"
     )
     assert lines[2].startswith("228122 | plural verbs agreement") and lines[2].endswith("| kuratiert")
@@ -153,9 +153,9 @@ def test_search_names_the_next_page(plugin, seen, monkeypatch):
 
 def test_community_shows_everything_an_agent_needs(plugin, seen):
     lines = plugin.community("228121").splitlines()
-    assert lines[0].startswith("NC-COMMUNITY 228121 | plural nouns | grammar | gamma 64 | L0-6")
+    assert lines[0].startswith("NC-COMMUNITY 228121 | plural nouns | grammar | gamma 64 | L0-L6 |")
     assert lines[1] == (
-        "Ganze Community: 14 Neuronen in 8 Schichten (L0-9), 1600 Prompts; die Zahlen oben gelten für die Hauptspanne."
+        "Ganze Community: 14 Neuronen in 8 Schichten (L0-L9), 1600 Prompts; die Zahlen oben gelten für die Hauptspanne."
     )
     assert "Beschreibung: Marks plural nouns." in lines
     assert "Taxonomie: A grammar / morphology / plural" in lines
@@ -301,11 +301,11 @@ def test_stats(plugin, seen):
 #: The two communities of the local world of the hive tests as one line each: the unlabelled one is named
 #: after its id, and its gamma 0.5 stays 0.5.
 LOCAL_UNLABELLED_LINE = (
-    "7 | Community 7 ohne Label | unlabelled | gamma 0.5 | L1-2 | 3 Neuronen (gesamt 4) | 12 Prompts"
+    "7 | Community 7 ohne Label | unlabelled | gamma 0.5 | L1-L2 | 3 Neuronen (gesamt 4) | 12 Prompts"
     " | nec 1.20 suff 0.10"
 )
 LOCAL_LABELLED_LINE = (
-    "12 | Plural nouns (operator's label) | grammar | gamma 64 | L1-1 | 2 Neuronen | 40 Prompts"
+    "12 | Plural nouns (operator's label) | grammar | gamma 64 | L1 | 2 Neuronen | 40 Prompts"
     " | nec 1.20 suff 0.10"
 )
 LOCAL_SOURCE = f"Quelle: lokale Welt smoke (release {LOCAL_RELEASE_ID})"
@@ -354,7 +354,7 @@ def test_a_local_world_over_http(plugin, fake_server):
     # the answer leaves them out instead of showing placeholders.
     assert lines["community"] == [
         "NC-COMMUNITY " + LOCAL_UNLABELLED_LINE,
-        "Ganze Community: 4 Neuronen in 3 Schichten (L0-2), 14 Prompts; die Zahlen oben gelten für die Hauptspanne.",
+        "Ganze Community: 4 Neuronen in 3 Schichten (L0-L2), 14 Prompts; die Zahlen oben gelten für die Hauptspanne.",
         "Neuronen (4): L0:3 L1:5 L2:7 L2:9",
         "Immer aktive Knoten in diesen Schichten (bleiben im Suffizienztest an): L1:9",
         "Prompt p20: Synthetic local context 0: the cats -> (Ende des Dokuments) | nec 3.80",
@@ -364,7 +364,7 @@ def test_a_local_world_over_http(plugin, fake_server):
     ]
     assert lines["labelled"][:4] == [
         "NC-COMMUNITY " + LOCAL_LABELLED_LINE,
-        "Ganze Community: 2 Neuronen in 1 Schichten (L1-1), 42 Prompts; die Zahlen oben gelten für die Hauptspanne.",
+        "Ganze Community: 2 Neuronen in 1 Schichten (L1), 42 Prompts; die Zahlen oben gelten für die Hauptspanne.",
         "Beschreibung: Marks plural nouns (a label its operator added).",
         "Taxonomie: A grammar / morphology / plural",
     ]
@@ -551,11 +551,21 @@ def test_empty_arguments_explain_themselves(plugin, seen):
         (422, {"detail": [{"loc": ["query", "top"], "msg": "too big"}]},
          'NC-ABGELEHNT [{"loc": ["query", "top"], "msg": "too big"}]', None),
         (401, {"error": "unauthorized", "detail": "missing or wrong API key"}, "NC-KEIN-ZUGANG HTTP 401",
-         "NC_API_KEY"),
-        (403, {"error": "forbidden", "detail": "no"}, "NC-KEIN-ZUGANG HTTP 403", "NC_API_KEY"),
+         "keiner gesendet, oder der gesendete abgelehnt"),
+        # 403 is the interface refusing something it does not do: no key would change that.
+        (403, {"error": "forbidden", "detail": "mirror jobs are switched off on this server"},
+         "NC-ABGELEHNT HTTP 403: mirror jobs are switched off on this server", None),
+        (403, None, "NC-KEIN-ZUGANG HTTP 403: Zugriff verweigert, ohne Antwort der Schnittstelle", "ncApiUrl"),
         (421, {"error": "misdirected", "detail": "host"}, "NC-FALSCHER-HOST HTTP 421", "NC_ALLOWED_HOSTS"),
         (429, {"error": "rate_limited", "detail": "slow down"}, "NC-AUSGELASTET HTTP 429", "später"),
         (503, {"error": "upstream_busy", "detail": "busy"}, "NC-AUSGELASTET HTTP 503", "später"),
+        # A damaged file or an unreadable data directory: waiting does not help, the operator does.
+        (503, {"error": "damaged", "detail": "communities/999.json is damaged; build the release again"},
+         "NC-DEFEKT HTTP 503", "dem Betreiber melden: communities/999.json is damaged; build the release again"),
+        (503, {"error": "storage", "detail": "the server cannot read or write its data directory"},
+         "NC-SPEICHER HTTP 503", "dem Betreiber melden"),
+        # A route the interface does not have: ncApiUrl is not its base address.
+        (404, {"error": "not_found", "detail": "Not Found"}, "NC-NICHT-GEFUNDEN HTTP 404 von", "ohne /api/v1"),
         (502, {"error": "upstream", "detail": "Goodfire answered 500"},
          "NC-NICHT-ERREICHBAR HTTP 502: Goodfire answered 500", None),
         (500, None, "NC-NICHT-ERREICHBAR HTTP 500", None),
@@ -571,6 +581,8 @@ def test_http_errors_become_one_line(plugin, monkeypatch, code, body, start, hin
     out = plugin.community("999")
     assert out.startswith(start) and "\n" not in out
     assert hint is None or hint in out
+    assert code not in (403, 503) or "später" in out or "NC_API_KEY" not in out
+    assert code != 503 or body["error"] == "upstream_busy" or "später" not in out
 
 
 def test_gateway_without_location_names_the_url(plugin, monkeypatch):
@@ -632,10 +644,67 @@ def test_answers_are_capped_at_whole_lines(plugin, seen, monkeypatch):
     out = plugin.search("plural", max_chars="900")
     assert len(out) <= 900
     lines = out.splitlines()
-    assert all(line.startswith("30") for line in lines[1:-2])
-    assert lines[-2].startswith("… und ") and lines[-2].endswith(" weitere Zeilen.")
+    shown = lines[1:-2]
+    assert shown and all(line.startswith("30") for line in shown)
+    assert lines[-2] == f"… und {60 - len(shown)} weitere Treffer: weiter mit ab:{len(shown)}."
     assert lines[-1] == plugin.FOOTER
     assert len(plugin.search("x" * 2000, max_chars="500")) <= 500  # a long head is cut as well
+    neighbours = [{"shared": 1, "community": dict(C1, id=str(300000 + i))} for i in range(60)]
+    overlap = dict(ROUTES["/api/v1/communities/228121/overlap"], neighbours=neighbours)
+    monkeypatch.setitem(ROUTES, "/api/v1/communities/228121/overlap", overlap)
+    lines = plugin.overlap("228121", max_chars="900").splitlines()
+    assert lines[-2].startswith("… und ") and lines[-2].endswith(
+        " weitere Zeilen."
+    )  # no offset to go on with
+
+
+def _searched(seen):
+    """The query of the last search request (an answer also reads /api/v1/info for its closing line)."""
+    return _query(next(url for url, _ in reversed(seen) if "/api/v1/search" in url))
+
+
+def test_a_cut_page_goes_on_after_the_last_hit_shown(plugin, seen, monkeypatch):
+    """A search page cut to fit names the first hit left out as its continuation, so that none is skipped."""
+    hits = [{"community": dict(C1, id=str(300008 + i))} for i in range(8)]
+    page = dict(ROUTES["/api/v1/search"], hits=hits, total=40, next_offset=16, notes=["random order, seed 7"])
+    monkeypatch.setitem(ROUTES, "/api/v1/search", page)
+    out = plugin.search("plural seite:2", max_chars="900")
+    lines = out.splitlines()
+    assert len(out) <= 900 and _searched(seen)["offset"] == "8"
+    shown = [line for line in lines if line.startswith("3000")]
+    assert 0 < len(shown) < 8 and shown[-1].startswith(f"{300008 + len(shown) - 1} |")
+    assert lines[0] == f'NC-SEARCH q="plural" treffer=40 seite=2 (weiter mit ab:{8 + len(shown)})'
+    assert lines[len(shown) + 1] == f"… und {8 - len(shown)} weitere Treffer: weiter mit ab:{8 + len(shown)}."
+    # The notes stay, cut or not.
+    assert lines[-2] == "Hinweis: random order, seed 7" and lines[-1] == plugin.FOOTER
+    # ab:N asks for the hits from N on; a page that fits goes on after it.
+    out = plugin.search(f"plural ab:{8 + len(shown)}")
+    assert _searched(seen) == {"q": "plural", "limit": "8", "offset": str(8 + len(shown))}
+    assert out.splitlines()[0] == f'NC-SEARCH q="plural" treffer=40 ab={8 + len(shown)} (weiter mit ab:16)'
+    assert plugin.search("plural OFFSET:3 seite:5") and _searched(seen)["offset"] == "3"
+
+
+def test_an_empty_similarity_answer_says_why(plugin, monkeypatch):
+    why = "community 7 has no label to compare (this world's communities are unlabelled)"
+
+    def fetch(url, headers):
+        if "/api/v1/similar" in url:
+            return plugin.Noted([], why)
+        return {"release_id": "r1", "source": "goodfire"}
+
+    monkeypatch.setattr(plugin, "_fetch", fetch)
+    lines = plugin.similar("7").splitlines()
+    assert lines == ['NC-SIMILAR id="7"', f"Hinweis: {why}", plugin.FOOTER]
+    assert plugin.similar("7").splitlines()[1] == f"Hinweis: {why}"  # also from the cache
+
+
+def test_the_note_of_the_interface_is_read_from_its_header(plugin, fake_server):
+    why = "community 7 has no label to compare"
+    fake_server.answer("/api/v1/info", body={"release_id": "r1", "source": "goodfire"})
+    fake_server.answer("/api/v1/similar", body=[], headers={"X-NC-Note": why})
+    assert plugin.similar("7", api=fake_server.url).splitlines()[1] == f"Hinweis: {why}"
+    fake_server.answer("/api/v1/similar", body=[])
+    assert plugin.similar("8", api=fake_server.url).splitlines() == ['NC-SIMILAR id="8"', plugin.FOOTER]
 
 
 @pytest.mark.parametrize(("value", "expected"), [("", 4000), ("abc", 4000), ("10", 500), ("999999", 20000)])
@@ -786,7 +855,7 @@ def test_against_the_real_interface(plugin, interface_url):
 
     detail = plugin.community("900001", api=interface_url).splitlines()
     assert detail[0].startswith(
-        "NC-COMMUNITY 900001 | Synthetic plural noun ending | grammar | gamma 64 | L1-3"
+        "NC-COMMUNITY 900001 | Synthetic plural noun ending | grammar | gamma 64 | L1-L3 |"
     )
     assert "Neuronen (3): L1:5 L2:7 L3:9" in detail
     assert "Immer aktive Knoten in diesen Schichten (bleiben im Suffizienztest an): L2:4786 L3:6390" in detail

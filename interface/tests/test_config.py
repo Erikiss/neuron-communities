@@ -74,6 +74,17 @@ def test_a_bad_number_names_the_variable_and_the_value(monkeypatch, name, value,
         Settings.from_env()
 
 
+@pytest.mark.parametrize("rate", ["0", "-2", "0.0"])
+def test_a_rate_that_would_switch_the_politeness_limit_off_is_refused(monkeypatch, rate, tmp_path):
+    monkeypatch.setenv("NC_REQUESTS_PER_SECOND", rate)
+    with pytest.raises(ValueError, match="must be a number above 0"):
+        Settings.from_env()
+    with pytest.raises(ValueError, match="NC_REQUESTS_PER_SECOND / --rps"):
+        Settings(data_dir=tmp_path).with_overrides(requests_per_second=float(rate))
+    monkeypatch.setenv("NC_REQUESTS_PER_SECOND", "0.5")
+    assert Settings.from_env().requests_per_second == 0.5
+
+
 def test_numbers_from_the_environment(monkeypatch):
     monkeypatch.setenv("NC_MAX_PAGE_SIZE", " 42 ")
     monkeypatch.setenv("NC_REGEX_SECONDS", "0.5")

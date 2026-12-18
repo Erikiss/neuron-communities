@@ -110,8 +110,8 @@ class Settings:
     #: Never touch the network; serve only what is already mirrored.
     offline: bool = False
 
-    #: Politeness: sustained requests per second towards the upstream CDN and
-    #: the number of requests that may be in flight at once.
+    #: Politeness: requests per second towards the upstream CDN (above 0; requests go ``1 / rate``
+    #: apart, with no burst) and the number of requests that may be in flight at once.
     requests_per_second: float = 4.0
     max_concurrency: int = 4
     timeout_seconds: float = 60.0
@@ -150,6 +150,12 @@ class Settings:
     local_release: Path | None = None
 
     def __post_init__(self) -> None:
+        rate = self.requests_per_second
+        if not (isinstance(rate, (int, float)) and math.isfinite(rate) and rate > 0):
+            raise ValueError(
+                f"requests per second (NC_REQUESTS_PER_SECOND / --rps) must be a number above 0, not {rate!r}: "
+                "it is how politely the release is fetched (0 or less would switch the limit off)"
+            )
         if self.local_release is None:
             return
         if self.release_url:
@@ -170,7 +176,8 @@ class Settings:
         return self.local_release is not None
 
     @classmethod
-    def from_env(cls) -> Settings:
+    def from_env(cls, *, local_release: bool = True) -> Settings:
+        """Settings from the ``NC_*`` variables; ``local_release=False`` leaves ``NC_LOCAL_RELEASE`` out."""
         keys = tuple(k.strip() for k in (_env("API_KEYS") or "").split(",") if k.strip())
         cors = tuple(o.strip() for o in (_env("CORS_ORIGINS") or "").split(",") if o.strip())
         return cls(
@@ -195,7 +202,7 @@ class Settings:
             max_mirror_communities=_env_int("MAX_MIRROR_COMMUNITIES", 200),
             allowed_hosts=tuple(h.strip() for h in (_env("ALLOWED_HOSTS") or "").split(",") if h.strip()),
             in_container=_env_bool("IN_CONTAINER", False),
-            local_release=_local_path(_env("LOCAL_RELEASE")),
+            local_release=_local_path(_env("LOCAL_RELEASE")) if local_release else None,
         )
 
     def with_overrides(self, **changes: object) -> Settings:

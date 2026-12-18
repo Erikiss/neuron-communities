@@ -658,8 +658,9 @@ export function createSearchView({ getInfo }) {
       if (!lastOpened) return null;
       return list.querySelector(`a.card-link[data-id="${CSS.escape(lastOpened)}"]`);
     },
-    refresh() {
-      if (hasResults) run({ sameOrder: true });
+    /** Search again, keeping the order of the list on screen; `retry`: also after a failed search (a new API key). */
+    refresh({ retry = false } = {}) {
+      if (hasResults || retry) run({ sameOrder: true });
     },
     onLang() {
       texts();

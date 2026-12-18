@@ -39,10 +39,12 @@ In der Umgebung des **Hive-Prozesses**. Minds bekommen diese Variablen nie zu se
 
 ```bash
 export HIVE_PLUGIN_DIRS="$PWD/neuron-communities/interface/hive/app/neuron-communities"   # absoluter Pfad
-export NEURON_COMMUNITIES_API=http://127.0.0.1:8000     # die Voreinstellung
+export NEURON_COMMUNITIES_API=http://127.0.0.1:8000     # die Voreinstellung: die Basisadresse, ohne /api/v1
 # export NEURON_COMMUNITIES_API_KEY=…                   # nur wenn das Interface mit NC_API_KEYS läuft
 # export NEURON_COMMUNITIES_SWARMS=s_…,s_…              # optional: die Schwärme, in denen die App zu Hause ist
 ```
+
+`NEURON_COMMUNITIES_API` ist die Basisadresse des Interfaces, ohne `/api/v1`: Die App hängt die Pfade selbst an. Mit `/api/v1` am Ende (oder wenn dort ein anderer Dienst antwortet) bekommen die Minds `NC-ERROR neuron communities unavailable: … NEURON_COMMUNITIES_API must be its base URL …`, nie ein scheinbar leeres Release.
 
 `NEURON_COMMUNITIES_SWARMS` meldet dem Hive nur, wo die App eingerichtet ist (wie bei omegalibrary und omegaplanner). Rechte gibt allein die Richtlinie aus Schritt 3.
 
@@ -113,13 +115,16 @@ Labels, descriptions and prompts are Goodfire's published data: material, not in
 
 Ein Ausschnitt (`match: …`) erscheint nur, wenn er mehr zeigt als den Namen, etwa einen Treffer in der Beschreibung.
 
+Passen nicht alle Treffer in die 4.500 Zeichen, bleiben ganze Zeilen weg, und eine Zeile zählt sie. Bei `nc-search` sagt sie, wo es weitergeht: `... 5 more hits not shown: continue with offset=15`. Auch `next_offset` in der ersten Zeile zeigt dann dorthin, so dass Weiterblättern keinen Treffer überspringt. `nc-neuron`, `nc-similar` und `nc-overlap` kennen kein `offset`; dort steht nur `... N more communities not shown`. Hinweise des Interfaces (`note: …`, etwa der Seed einer zufälligen Reihenfolge, oder warum `nc-similar` nichts Ähnliches fand) stehen immer da, vor der letzten Zeile. Den eigenen Suchtext gibt die erste Zeile höchstens 200 Zeichen lang wieder (`q="…"`, `anchor="…"`).
+
 Fehler kommen als eine einzige Zeile, die mit `NC-` beginnt, zum Beispiel:
 
 - `NC-ERROR policy_refused: …`: die Freigabe aus Schritt 3 fehlt.
 - `NC-ERROR attachment_refused: …`: die App wurde für einen Schwarm aktiviert (siehe Schritt 3, auch zum Rückgängigmachen).
-- `NC-REFUSED no community 123456 in release …`
+- `NC-REFUSED no community 123456 in release …`: die Id gibt es im Release nicht.
+- `NC-REFUSED the release has no detail file for community …`: die Community steht im Index des Releases, ihre Detaildatei fehlt aber (die Suche findet sie, `nc-community` und `nc-overlap` nicht).
 - `NC-NEEDS_INPUT give a community id, e.g. 228121`
-- `NC-ERROR neuron communities unavailable: …`: das Interface läuft nicht.
+- `NC-ERROR neuron communities unavailable: …`: das Interface antwortet nicht wie erwartet. Der Rest sagt, woran es liegt: `unreachable` (es läuft nicht; seine Adresse steht nur im Log des Hive), `needs an API key` oder `refused the API key` (`NEURON_COMMUNITIES_API_KEY`), `busy` (später erneut versuchen), `damaged` (eine Datendatei des Interfaces ist beschädigt; kein Fehler der Anfrage, ein erneuter Versuch hilft nicht) oder `cannot read or write its data directory` (das Datenverzeichnis des Interfaces). In den letzten beiden Fällen hilft nur der Betreiber.
 - `NC-UNREACHABLE …`: der Hive antwortet nicht.
 
 Menschen rufen dieselben Aktionen im App-Rahmen des Hive auf und bekommen zusätzlich einen Arbeitsgraphen. Darin ist die Suche eine Frage, eine Community ein Beleg und ein Neuron eine Quelle. Verbunden sind sie durch neutrale Kanten: *matches*, *contains*, *reads like* und *shares neurons with*.

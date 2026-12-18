@@ -105,6 +105,20 @@ class DamagedFile(CommunitiesError):
         self.relpath = relpath
 
 
+class Refused(PermissionError):
+    """A request this server refuses on purpose (mirror jobs switched off, offline, a local release that has
+    nothing to download): HTTP 403 ``forbidden``.
+
+    The operating system's PermissionError (a file or directory the server may not read or write) is no
+    refusal but trouble with the data directory: the server logs it with its path and answers
+    :data:`STORAGE_TROUBLE` (HTTP 503 ``storage``), which names no path.
+    """
+
+
+#: What a client learns when the server cannot read or write its data directory (the path goes to the log).
+STORAGE_TROUBLE = "the server cannot read or write its data directory; see the server log"
+
+
 class Cancelled(CommunitiesError):
     """A transfer was stopped on request (Ctrl-C, a cancelled job) before it finished."""
 
@@ -131,11 +145,17 @@ class NotMirrored(CommunitiesError):
 
 
 class RateLimiter:
-    """Token bucket shared by all threads: at most ``rate`` acquisitions per second."""
+    """Token bucket shared by all threads: at most ``rate`` acquisitions per second.
+
+    ``burst`` (default 1) is how many may go at once after a quiet spell: with 1, acquisitions are
+    ``1 / rate`` apart from the very first on, also at the start of a mirror and after a pause, so
+    "4 requests per second" never means four at once.  A rate of 0 or less does not limit (a building
+    block for tests; :class:`~nc_interface.config.Settings` refuses such a rate for upstream requests).
+    """
 
     def __init__(self, rate: float, burst: int | None = None):
         self.rate = float(rate)
-        self.capacity = float(burst if burst is not None else max(1.0, rate))
+        self.capacity = float(burst if burst is not None else 1)
         self._tokens = self.capacity
         self._stamp = time.monotonic()
         self._lock = threading.Lock()
@@ -1078,6 +1098,10 @@ class CommunitySource:
         with self._pause_lock:
             self._pause_until = max(self._pause_until, time.monotonic() + seconds)
 
+    def _paused(self) -> bool:
+        with self._pause_lock:
+            return self._pause_until > time.monotonic()
+
     def _wait_for_pause(self, stop: threading.Event | None) -> None:
         """Wait out a pause upstream asked for.  A single read (no ``stop``) waits at most a few seconds."""
         while True:
@@ -1101,6 +1125,13 @@ class CommunitySource:
                 raise Cancelled()
             with self._slots:
                 self._limiter.acquire()
+                # A pause upstream asked for while this request waited for its slot and token holds it
+                # too; after the pause the requests go one token at a time again.
+                while self._paused():
+                    self._wait_for_pause(stop)
+                    if stop is not None and stop.is_set():
+                        raise Cancelled()
+                    self._limiter.acquire()
                 self.network_requests += 1
                 try:
                     resp = self.http.get(url)

@@ -36,11 +36,15 @@ local = [
   "numpy>=1.24",
   "tokenizers>=0.15",
 ]
+# Everything the tests use: numpy and tokenizers for `local build` (with --tokenizer), nbformat for the
+# check of the Colab notebook.  Without them those tests are skipped.
 dev = [
   "pytest>=8",
   "respx>=0.21",
   "ruff>=0.6",
   "numpy>=1.24",
+  "tokenizers>=0.15",
+  "nbformat>=5.7",
 ]
 all = [
   "pytest>=8",
@@ -48,6 +52,7 @@ all = [
   "ruff>=0.6",
   "numpy>=1.24",
   "tokenizers>=0.15",
+  "nbformat>=5.7",
 ]
 
 [project.scripts]
@@ -61,8 +66,13 @@ Homepage = "https://github.com/Erikiss/neuron-communities/tree/main/interface"
 [tool.hatch.build.targets.wheel]
 packages = ["src/nc_interface"]
 
+# The tests read the Dockerfile, docker-compose.yml, .gitignore and the Colab notebook: the sdist carries
+# them too (tests/test_packaging.py checks that every file the tests name is here).
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "README.md", "LICENSE", "hive", "omega"]
+include = [
+  "src", "tests", "README.md", "LICENSE", "hive", "omega",
+  "Dockerfile", "docker-compose.yml", ".dockerignore", ".gitignore", "notebooks",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "hive/tests", "omega/tests"]

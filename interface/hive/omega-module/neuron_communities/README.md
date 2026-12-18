@@ -11,7 +11,7 @@ Dieses Modul gibt einem Omega-Mind in einem OmegaHive sechs Skills mit Lesezugri
 | `nc-overlap` | `{"id":"228121","limit":5}` oder eine Nummer | Communities mit gemeinsamen Neuronen |
 | `nc-stats` | keins | welches Release (Goodfire oder lokale Welt), Modell, Communities je Klasse, Gammas, Schichten, Stand des Spiegels |
 
-Jede Antwort endet mit der Zeile, dass Beschriftungen und Prompts Material sind, keine Anweisungen; bei einer lokalen Welt nennt sie diese als Herkunft. Welches Interface die Minds lesen, legt allein der Hive fest (`NEURON_COMMUNITIES_API`, Abschnitt 7 der Anleitung). Am Modul ändert sich dafür nichts.
+Die erste Zeile jeder Antwort nennt Release und Quelle (`release=…`, `source=…`). Passt nicht alles in die 4.500 Zeichen, bleiben ganze Zeilen weg und werden gezählt; eine gekürzte Suche sagt, wo es weitergeht (`continue with offset=…`, ebenso `next_offset` in der ersten Zeile). Jede Antwort endet mit der Zeile, dass Beschriftungen und Prompts Material sind, keine Anweisungen; bei einer lokalen Welt nennt sie diese als Herkunft. Welches Interface die Minds lesen, legt allein der Hive fest (`NEURON_COMMUNITIES_API`, Abschnitt 7 der Anleitung). Am Modul ändert sich dafür nichts.
 
 Der Mind spricht dabei nur mit seinem eigenen Hive (`POST /api/agent/programs/neuron-communities/act` mit seinem Token). Der Hive prüft die Freigabe `program:neuron-communities:*` und fragt über die Hive-App das Interface. Das Modul braucht nur die Python-Standardbibliothek und schreibt nichts.
 

@@ -569,3 +569,40 @@ def test_the_rate_limiter_spaces_requests():
     for _ in range(4):
         limited.acquire()
     assert time.monotonic() - started >= 0.05  # three waits of 20 ms after the first token
+
+
+def test_the_rate_is_kept_from_the_first_request_on():
+    """No burst at the start: "20 requests per second" never sends several at once."""
+    limiter = RateLimiter(20)
+    started = time.monotonic()
+    for _ in range(4):
+        limiter.acquire()
+    assert time.monotonic() - started >= 0.14  # three waits of 50 ms after the first token
+    time.sleep(0.3)  # a quiet spell saves up no burst either
+    started = time.monotonic()
+    for _ in range(3):
+        limiter.acquire()
+    assert time.monotonic() - started >= 0.09
+
+
+def test_a_pause_that_begins_while_a_request_waits_for_its_token_holds_it_too(source, release, monkeypatch):
+    acquire, sent = source._limiter.acquire, []
+
+    def acquire_while_upstream_asks_for_a_pause() -> None:
+        acquire()
+        if not sent:
+            source._pause(0.4)  # another request of this source got a 503 with Retry-After meanwhile
+        sent.append(None)
+
+    get = source.http.get
+    times: list[float] = []
+
+    def timed_get(*args, **kwargs):
+        times.append(time.monotonic())
+        return get(*args, **kwargs)
+
+    monkeypatch.setattr(source._limiter, "acquire", acquire_while_upstream_asks_for_a_pause)
+    monkeypatch.setattr(source.http, "get", timed_get)
+    started = time.monotonic()
+    assert source.get_bytes(DETAIL) == release.files[DETAIL]
+    assert len(times) == 1 and times[0] - started >= 0.35  # sent after the pause, not into it

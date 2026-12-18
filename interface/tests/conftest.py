@@ -56,7 +56,9 @@ def _quick_wait(seconds: float, stop: threading.Event | None) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request: pytest.FixtureRequest) -> None:
+def _isolated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request: pytest.FixtureRequest
+) -> Iterator[None]:
     for key in list(os.environ):
         if key.startswith("NC_"):
             monkeypatch.delenv(key)
@@ -68,6 +70,11 @@ def _isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request: pytest.F
         monkeypatch.delenv("NO_PROXY", raising=False)
         monkeypatch.delenv("no_proxy", raising=False)
         monkeypatch.setattr(upstream, "_wait", _quick_wait)
+    yield
+    # A setting the code under test wrote itself (the notebook hands its release to shell commands through
+    # the environment) does not outlive the test: monkeypatch then puts back only what was there before.
+    for key in [key for key in os.environ if key.startswith("NC_")]:
+        del os.environ[key]
 
 
 def make_settings(data_dir: Path, **changes: object) -> Settings:

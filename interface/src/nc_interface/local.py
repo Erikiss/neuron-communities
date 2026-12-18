@@ -59,6 +59,11 @@ LOCAL_FORMAT = "nc-local-release/1"
 MANIFEST_FILE = "local-release.json"
 #: Name of a local release (``local-<name>`` is its release id): letters, digits, ``_`` and ``-``.
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+#: Control characters (C0, DEL and C1) that no one-line text of a local release holds: they could move a
+#: terminal's cursor or set its title, link or clipboard where the text is printed.
+CONTROL_LINE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+#: The same for a longer text (a description, a prompt), which may hold tabs and line breaks.
+CONTROL_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 #: The refusal of every mirror job and plan while a local release is served.
 LOCAL_MIRROR_REFUSAL = (
     "a local release is served from its directory and has nothing to download (no mirror jobs or plans)"
@@ -103,6 +108,9 @@ def validate_manifest(raw: Any) -> list[str]:
         problems.append(f"{MANIFEST_FILE}: release_id {raw.get('release_id')!r} is not 'local-{name}'")
     if not isinstance(raw.get("built_at"), str) or not raw["built_at"]:
         problems.append(f"{MANIFEST_FILE}: built_at is missing")
+    for key, pattern in (("built_at", CONTROL_LINE), ("model", CONTROL_LINE), ("caps", CONTROL_TEXT)):
+        if isinstance(raw.get(key), str) and pattern.search(raw[key]):
+            problems.append(f"{MANIFEST_FILE}: {key} holds control characters (`local build` writes none)")
     geometry = raw.get("geometry")
     if (
         not isinstance(geometry, dict)
@@ -559,6 +567,8 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
         return report
     catalog = Catalog.from_index(index, release_url=None, release_id=source.release_id, explorer_links=False)
     report["communities"] = len(catalog)
+    if isinstance(index.get("model"), str) and CONTROL_LINE.search(index["model"]):
+        problem(f"{_INDEX}: model holds control characters (`local build` writes none)")
     if catalog.skipped:
         problem(f"{_INDEX}: {catalog.skipped} entries cannot be read")
     if len(catalog) != len(index["communities"]) - catalog.skipped:
@@ -584,6 +594,7 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
         warnings.append(f"communities/{extra}.json is not in {_INDEX}")
     keys: dict[str, str] = {}
     read = 0
+    prompts_with_controls = 0
     for summary in catalog:
         relpath = community_path(summary.id)
         try:
@@ -614,6 +625,20 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
             problem(f"{relpath}: the same members as community {keys[key]} (member_key {key[:12]})")
         else:
             keys[key] = summary.id
+        tax = detail.taxonomy
+        texts = [("name", detail.name, CONTROL_LINE), ("description", detail.description, CONTROL_TEXT)]
+        if tax is not None:
+            texts += [
+                (f"taxonomy.{k}", getattr(tax, k), CONTROL_LINE)
+                for k in ("level1", "primary", "secondary", "function")
+            ]
+        for what, text, pattern in texts:
+            if text and pattern.search(text):
+                problem(
+                    f"{relpath}: {what} holds control characters (a labels file of `local build` may not)"
+                )
+        # Corpus text may hold them (Goodfire's release does too); every surface shows them as ⟨U+…⟩.
+        prompts_with_controls += sum(1 for p in detail.prompts if CONTROL_TEXT.search(p.text or ""))
         for n in detail.neurons:
             if not (0 <= n.layer < n_layers and 0 <= n.index < d_mlp):
                 problem(f"{relpath}: neuron {n.id} lies outside the geometry {n_layers}x{d_mlp}")
@@ -624,6 +649,11 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
         if len(problems) > max_problems:
             break
     report["detail_files"] = read
+    if prompts_with_controls:
+        warnings.append(
+            f"{prompts_with_controls:,} prompts hold control characters (from the corpus); the surfaces show "
+            "them as ⟨U+…⟩ and the command line never prints them raw"
+        )
     if len(problems) > max_problems:
         rest = len(problems) - max_problems
         del problems[max_problems:]

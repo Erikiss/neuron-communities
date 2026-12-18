@@ -2,6 +2,7 @@ import csv
 import io
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -189,6 +190,19 @@ def test_neurons_need_the_mirror(cli):
     assert [c["id"] for c in data["communities"]] == [fr.BIG, fr.INNER]
 
 
+def test_neuron_and_overlap_views_show_all_of_each_community(cli):
+    # L12:50 lies outside the main span of 300101 (L0-L3, 10 neurons): the view must not look contradictory
+    cli("mirror", "--all")
+    found = cli("neuron", "L12:50")
+    assert "L12:50: 1 communities" in found.stdout
+    for text in ("span neurons", "main span", "all neurons", "all layers", "L0-L12"):
+        assert text in found.stdout, text
+    row = next(line for line in found.stdout.splitlines() if line.lstrip("│ ").startswith(fr.BIG))
+    assert "L0-L3" in row and "L0-L12" in row and " 12 " in row
+    overlap = cli("overlap", fr.INNER)
+    assert "all neurons" in overlap.stdout and "main span" in overlap.stdout and "L0-L12" in overlap.stdout
+
+
 def test_overlap_compare_and_similar(cli):
     lonely = cli("overlap", fr.INNER)
     assert "no mirrored community shares a neuron with it" in lonely.stdout
@@ -216,6 +230,9 @@ def test_random_and_glossary(cli):
     topic = json.loads(cli("random", "-q", "class:topic", "-n", "5", "--json").stdout)
     assert sorted(c["id"] for c in topic) == sorted([fr.CASTLES, fr.CAFE])
     assert "300301" in cli("random", "-q", "class:topic").stdout
+    drawn = cli("random", "-n", "3", "--json")
+    seed = re.search(r"seed (\d+): --seed \1 draws the same communities again", drawn.stderr).group(1)
+    assert json.loads(cli("random", "-n", "3", "--seed", seed, "--json").stdout) == json.loads(drawn.stdout)
     german = cli("glossary", "--lang", "de").stdout
     assert german.startswith("community: Eine kleine Gruppe von MLP-Neuronen")
 
@@ -307,6 +324,16 @@ def test_mirror_dry_run_downloads_nothing(cli, release):
     failed(cli("mirror"), "choose what to mirror: ids, --query or --all")
 
 
+def test_a_rate_of_zero_is_refused_not_unlimited(cli, release):
+    refusal = "requests per second (NC_REQUESTS_PER_SECOND / --rps) must be a number above 0"
+    for rate in ("0", "-1"):
+        failed(cli("--rps", rate, "mirror", "--all"), refusal)
+    failed(cli("mirror", "--all", NC_REQUESTS_PER_SECOND="0"), refusal)
+    assert release.total == 0
+    slow = cli("--rps", "2", "mirror", fr.BIG, "--yes")
+    assert slow.exit_code == 0 and "at 2 requests/s this takes at least 1 s" in slow.stderr
+
+
 def test_mirror_downloads_once(cli, release):
     first = cli("mirror", fr.BIG, "#c/300102")
     assert first.exit_code == 0, first.output
@@ -320,7 +347,9 @@ def test_mirror_downloads_once(cli, release):
     assert "1 communities · 2 files, 2 already mirrored, 0 to fetch" in query.stdout
     assert release.count(f"communities/{fr.BIG}.json") == 1
     status = json.loads(cli("status", "--json").stdout)
-    assert (status["communities"], status["mirrored"], status["complete"]) == (14, 13, False)
+    # 9001 has no detail file upstream: nothing is left to mirror
+    assert (status["communities"], status["mirrored"], status["complete"]) == (14, 13, True)
+    assert status["no_detail_file"] == 1
     offline = cli("--offline", "neuron", "L1:77")
     assert offline.exit_code == 0 and "2 communities" in offline.stdout
 

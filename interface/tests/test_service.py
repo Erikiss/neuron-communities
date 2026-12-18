@@ -133,7 +133,7 @@ def test_communities_of_a_neuron(mirrored):
     assert cids(report.communities) == [fr.BIG, fr.INNER]
     assert (report.neuron.layer, report.neuron.index, report.always_on) == (1, 77, False)
     assert (report.indexed, report.total) == (13, 14)
-    assert report.note and "13 of 14" in report.note
+    assert report.note is None  # 9001 has no detail file upstream: the answer is complete
     assert cids(mirrored.neuron("L2/N4321").communities) == [fr.BIG, fr.INNER]
     assert cids(mirrored.neuron("L29:100").communities) == [fr.SUPPRESS, fr.SUPPRESS_TWIN]
     assert mirrored.neuron("L4:2").communities == []
@@ -146,8 +146,8 @@ def test_hub_neurons_are_marked_and_belong_to_no_community(mirrored):
         # No advice to mirror more: no detail file can ever list a hub as a member.
         assert report.note and "removed from every community" in report.note
         assert "no community contains it" in report.note and "mirror" not in report.note.lower()
-    # an ordinary neuron: 13 of 14 searched
-    assert "cover only the 13 of 14 communities" in mirrored.neuron("L1:77").note
+    # an ordinary neuron: every published detail file is searched (9001 has none), so no note either
+    assert mirrored.neuron("L1:77").note is None
 
 
 def test_bad_neurons_are_value_errors(nc):
@@ -155,6 +155,16 @@ def test_bad_neurons_are_value_errors(nc):
         nc.neuron("L2")
     with pytest.raises(ValueError, match="out of range"):
         nc.neuron("L99:1")
+
+
+@pytest.mark.parametrize("ref", ["L32:0", "L40:5", "L2:14336", "L2:20000"])
+def test_neurons_outside_llama_are_refused_for_goodfires_release(mirrored, ref):
+    # Llama-3.1-8B has 32 layers of 14,336 MLP neurons: no answer (and no advice to mirror more) for others
+    with pytest.raises(
+        ValueError, match=r"out of range: the model of this release has 32 layers \(L0-L31\) of "
+    ):
+        mirrored.neuron(ref)
+    assert mirrored.neuron("L31:14335").communities == []
 
 
 def test_without_a_mirror_a_neuron_look_up_says_so(nc):
@@ -251,6 +261,19 @@ def test_random_picks(nc):
     assert sorted(cids(topic)) == sorted([fr.CASTLES, fr.CAFE])
 
 
+def test_a_seed_draws_the_same_communities_whatever_order_the_search_gives(nc, monkeypatch):
+    # sort:random orders the hits anew on every call: the draw does not follow that order
+    picks = cids(nc.random(4, seed=7, query="sort:random"))
+    assert all(cids(nc.random(4, seed=7, query="sort:random")) == picks for _ in range(6))
+    # nor any other order of the same hits (the ranking changes as descriptions are mirrored)
+    assert picks == cids(nc.random(4, seed=7)) == cids(nc.random(4, seed=7, query=SearchQuery(sort="name")))
+    assert picks == cids(nc.random(4, seed=7, query=SearchQuery(sort="prompts", desc=False)))
+    # without a seed one is drawn and named, so the draw can be repeated
+    monkeypatch.setattr(service_module.secrets, "randbelow", lambda _: 4242)
+    drawn, seed = nc.draw(4, query="class:grammar")
+    assert seed == 4242 and cids(drawn) == cids(nc.random(4, seed=4242, query="class:grammar"))
+
+
 def test_search_sees_details_fetched_on_demand(nc):
     assert nc.search("defences").total == 0  # descriptions come with the detail file
     nc.community(fr.CASTLES)
@@ -306,7 +329,9 @@ def test_a_mirror_can_be_stopped(nc, release):
 
 def test_mirror_status(mirrored):
     status = mirrored.mirror_status()
-    assert (status["communities"], status["mirrored"], status["complete"]) == (14, 13, False)
+    # 9001 has no detail file upstream: nothing is left to mirror, so the mirror is complete
+    assert (status["communities"], status["mirrored"], status["complete"]) == (14, 13, True)
+    assert status["no_detail_file"] == 1
     assert 0 < status["stored_bytes"] < status["raw_bytes"] and status["damaged_files"] == 0
 
 
@@ -672,17 +697,31 @@ NOTE_RE = re.compile(
 )
 
 
-def test_coverage_notes_leave_a_full_mirror_to_the_operator(mirrored):
-    note = mirrored.neuron("L1:77").note
-    assert NOTE_RE.match(note).groups() == ("neuron look-ups", "13", "14")
+def test_coverage_notes_leave_a_full_mirror_to_the_operator(nc):
+    nc.mirror(MirrorRequest(ids=[fr.BIG, fr.INNER]))
+    note = nc.neuron("L1:77").note
+    assert NOTE_RE.match(note).groups() == ("neuron look-ups", "2", "14")
     assert note.endswith(
         "; a complete answer needs the detail files of all communities, and mirroring all of them is the "
         "operator's decision (on the command line) and needs Goodfire's consent"
     )
     for advice in ("POST", "/api/v1/mirror", "MCP", "mirror_communities", "--all"):
         assert advice not in note  # no person or agent is told to mirror everything through the API or MCP
-    prompt_note = mirrored.search(SearchQuery(q="plural in:prompts")).notes[0]
-    assert NOTE_RE.match(prompt_note).groups() == ("prompt search", "13", "14")
+    prompt_note = nc.search(SearchQuery(q="plural in:prompts")).notes[0]
+    assert NOTE_RE.match(prompt_note).groups() == ("prompt search", "2", "14")
+    assert prompt_note.startswith("prompt search covers only")  # one search, so "covers"
+
+
+def test_detail_files_the_release_does_not_publish_leave_nothing_to_mirror(nc):
+    nc.mirror(MirrorRequest(ids=[fr.BIG, fr.PERCENT]))  # 9001 has no detail file upstream
+    note = nc.neuron("L1:77").note
+    assert NOTE_RE.match(note).groups() == ("neuron look-ups", "1", "14")
+    assert "(1 more have no detail file in the release)" in note
+    assert (nc.mirror_status()["no_detail_file"], nc.mirror_status()["complete"]) == (1, False)
+    nc.mirror(MirrorRequest(all=True))
+    assert nc.neuron("L1:77").note is None and nc.overlap(fr.BIG).note is None
+    assert nc.search("plural in:prompts").notes == [] and nc.search("L1:77").notes == []
+    assert (nc.mirror_status()["mirrored"], nc.mirror_status()["complete"]) == (13, True)
 
 
 def test_the_mirror_status_says_what_a_mirror_job_may_do(nc, settings):

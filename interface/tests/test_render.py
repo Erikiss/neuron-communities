@@ -1,4 +1,6 @@
+import base64
 import csv
+import hashlib
 import html
 import io
 import json
@@ -260,6 +262,40 @@ def test_hostile_labels_bring_no_html_into_markdown():
     assert raw_html_tags(listing) == [], listing
 
 
+#: What GFM renderers (cmark-gfm on GitHub, Jupyter) turn into a link by themselves: a URL, www. and e-mail.
+GFM_AUTOLINK = re.compile(r"(?i)\b(?:https?|ftp)://|\bwww\.|[\w.+-]@[\w-]+\.")
+LURE = "Log in at https://evil.example/login or WWW.evil.example, or mail me@evil.example"
+
+
+def test_addresses_in_the_data_become_no_links_in_gfm():
+    d = hostile_detail(name=LURE, description=LURE)
+    d = d.model_copy(update={"prompts": [d.prompts[0].model_copy(update={"text": LURE})]})
+    md = render.community_markdown(d)
+    lured = [line for line in md.split("\n") if "evil" in line]
+    assert len(lured) == 3  # the heading, the quote of the description and the prompt
+    for line in lured:
+        assert not GFM_AUTOLINK.search(line), line
+        assert "https://evil.example/login or WWW.evil.example, or mail" in line.replace("\u2060", "")
+    assert "<a " not in MARKDOWN.render(md).split("</h1>")[0]  # CommonMark made none either
+    # the plain text reads as the data does (no word joiners)
+    assert LURE in render.community_text(d) and "\u2060" not in render.community_text(d)
+
+
+def test_the_print_page_shows_control_and_bidi_characters():
+    label = "Plural <b>endings</b> \u202egnirts"
+    d = hostile_detail(name=label, description="desc \x1b]0;TITLE\x07 \u2066x\u2069 \x9d")
+    d = d.model_copy(update={"prompts": [d.prompts[0].model_copy(update={"text": "abc \u202edef ghi"})]})
+    page = render.community_html(d)
+    for raw in ("\u202e", "\x1b", "\x07", "\u2066", "\x9d"):
+        assert raw not in page
+    assert "<title>Plural &lt;b&gt;endings&lt;/b&gt; ⟨U+202E⟩gnirts · 300101</title>" in page
+    assert "<h1>Plural &lt;b&gt;endings&lt;/b&gt; ⟨U+202E⟩gnirts</h1>" in page
+    assert "desc ⟨U+001B⟩]0;TITLE⟨U+0007⟩ ⟨U+2066⟩x⟨U+2069⟩ ⟨U+009D⟩" in page
+    assert '<div class="ctx bidi-iso" dir="ltr">…abc ⟨U+202E⟩def <span class="last">ghi</span></div>' in page
+    assert render.show_controls("a\tb\nc\u202ed") == "a\tb\nc⟨U+202E⟩d"  # tab and line break stay
+    assert render.terminal_safe("a\rb\x1b[2Kc\x9dd\x08") == "a⟨U+000D⟩b⟨U+001B⟩[2Kc⟨U+009D⟩d⟨U+0008⟩"
+
+
 def test_a_multi_line_description_stays_inside_its_quote():
     md = render.community_markdown(hostile_detail(), sections=["overview"])
     rendered = MARKDOWN.render(md)
@@ -317,8 +353,15 @@ def test_search_results_in_markdown(mirrored):
     assert "  - example: The knights raised the → next `␣draw`" in castles
     prompts = render.search_markdown(mirrored.search("ouagadougou in:prompts"))
     assert "  - prompt `p3000002`: Bus tickets from «Ouagadougou» cost little" in prompts
-    assert "_Note: prompt search cover only the 13 of 14" in prompts
+    assert "_Note:" not in prompts  # every published detail file is mirrored (9001 has none)
     assert render.search_markdown(mirrored.search("nothing-like-this")).startswith("**0** communities for")
+
+
+def test_a_partial_answer_carries_its_note_in_markdown(nc):
+    partial = render.search_markdown(nc.search("ouagadougou in:prompts"))
+    assert (
+        "_Note: prompt search covers only the 0 of 14 communities whose detail files are mirrored" in partial
+    )
 
 
 # --------------------------------------------------------------------------- tables and pages
@@ -408,7 +451,10 @@ def test_family_members_that_are_not_community_ids_are_never_links():
         page = render.community_html(d, links=links)
         assert not [h for h in hrefs(page) if "javascript" in h.lower() or "script" in h.lower()], links
         assert "<li>γ1024: javascript:alert(document.domain) · — neurons" in page
-        assert "<script>" not in page and "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+        assert (
+            page.count("<script>") == 1 and f"<script>{render._PAGE_SCRIPT}</script>" in page
+        )  # its own only
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
 
 
 @pytest.mark.parametrize(
@@ -444,3 +490,18 @@ def test_a_page_saved_as_a_file_links_only_outside():
     assert "<li>γ256: 300102 · 3 neurons" in page and "Markdown</a>" not in page
     with pytest.raises(ValueError, match="links must be one of page, api or None"):
         render.community_html(detail_of(fr.BIG), links="/c/")
+
+
+def test_the_page_runs_under_its_content_security_policy():
+    # no inline event handler and no style attribute: the policy allows the page's own style and script only
+    page = render.community_html(detail_of(fr.BIG), links="page")
+    assert "onclick" not in page and "style=" not in page
+    assert '<span class="badge c-grammar">' in page and '<button type="button" id="print">' in page
+    style = re.search(r"<style>(.*?)</style>", page, re.S).group(1)
+    script = re.search(r"<script>(.*?)</script>", page, re.S).group(1)
+    for text, directive in ((style, "style-src"), (script, "script-src")):
+        digest = base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()
+        assert f"{directive} 'sha256-{digest}'" in render.PAGE_CSP
+    assert "default-src 'none'" in render.PAGE_CSP and "unsafe-inline" not in render.PAGE_CSP
+    unknown = detail_of(fr.BIG).model_copy(update={"class_id": 'x" onmouseover="alert(1)'})
+    assert '<span class="badge c-other">' in render.community_html(unknown, links="page")

@@ -7,15 +7,20 @@ end of each prompt's context marked «like this».
 
 Labels, descriptions, prompt texts and ids come from the release and are
 treated as untrusted text: in Markdown every character with a meaning there is
-escaped (no HTML, link, code span or heading can come from the data), in HTML
-everything is escaped and only checked ids and http(s) addresses become links,
-and in CSV a cell that a spreadsheet would read as a formula starts with an
-apostrophe.
+escaped (no HTML, link, code span or heading can come from the data; an address
+or e-mail that GFM renderers such as GitHub and Jupyter would link by themselves
+gets an invisible word joiner, U+2060), in HTML everything is escaped, control
+and bidi characters are shown as ``⟨U+202E⟩`` (as the web UI shows them) and only
+checked ids and http(s) addresses become links, and in CSV a cell that a
+spreadsheet would read as a formula starts with an apostrophe.
+:func:`terminal_safe` makes text safe for a terminal (the command line uses it).
 """
 
 from __future__ import annotations
 
+import base64
 import csv
+import hashlib
 import html
 import io
 import json
@@ -62,6 +67,31 @@ def kl(value: float | None) -> str:
 
 def pct(value: float | None) -> str:
     return "—" if value is None else f"{100 * value:.0f}%"
+
+
+#: Control and bidi characters a reader must see rather than have act on the text around them: C0 but tab,
+#: line feed and carriage return, DEL and C1, the Arabic letter mark, the bidi marks, embeddings, overrides
+#: and isolates.  The web UI's rule (web/js/dom.js ``CONTROLS``): a label with U+202E would otherwise read
+#: backwards on the page and reorder the title around it.
+_CONTROLS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+#: The same for a terminal, where a carriage return acts as well (back to the start of the line).
+_TERMINAL_CONTROLS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def _escape_of(m: re.Match[str]) -> str:
+    return f"⟨U+{ord(m.group()):04X}⟩"
+
+
+def show_controls(text: str | None) -> str:
+    """Control and bidi characters as visible escapes: ``"a\u202eb"`` -> ``"a⟨U+202E⟩b"`` (as the web UI)."""
+    return _CONTROLS.sub(_escape_of, text or "")
+
+
+def terminal_safe(text: str | None) -> str:
+    """Text for a terminal: every control character but line feed and tab as a visible escape (ESC, the C1
+    codes, carriage return, backspace, bidi overrides), so that text of a release can neither move the
+    cursor, erase or hide lines nor set a title, a link or the clipboard."""
+    return _TERMINAL_CONTROLS.sub(_escape_of, text or "")
 
 
 def visible(token: str | None) -> str:
@@ -120,9 +150,17 @@ _MD_LINE_START = re.compile(r"^(?:([-+=])|(\d{1,9})([.)]))")
 _MD_MARKUP = re.compile(r"\\([\\`*_\[\]<>|#&~$+=.)-])|(?<!`)(`+)(?!`)(.*?[^`])\2(?!`)|\*\*|`+")
 
 
+#: Where a GFM renderer (GitHub, Jupyter) would make a link of plain text by itself: after the colon of a
+#: scheme (``https://``), inside ``www.`` and after the ``@`` of an e-mail address.
+_AUTOLINK = re.compile(r"(?<=[A-Za-z0-9]:)(?=//)|(?<=[Ww][Ww][Ww])(?=\.)|(?<=[\w.+-]@)(?=[\w-])")
+#: An invisible word joiner: put there, it stops the link and the text reads the same.
+_WORD_JOINER = "\u2060"
+
+
 def _md_escape(text: str) -> str:
-    """Text with every Markdown special character escaped (line breaks are kept: see :func:`_md_line`)."""
-    return _MD_SPECIAL.sub(r"\\\1", text or "")
+    """Text with every Markdown special character escaped (line breaks are kept: see :func:`_md_line`), and
+    no address or e-mail that a GFM renderer would turn into a link by itself."""
+    return _AUTOLINK.sub(_WORD_JOINER, _MD_SPECIAL.sub(r"\\\1", text or ""))
 
 
 def _md_line(text: str | None) -> str:
@@ -392,7 +430,7 @@ def community_text(d: CommunityDetail | CommunitySummary, **kwargs: Any) -> str:
     md = community_markdown(d, **kwargs)
     text = re.sub(r"(?<!\\)\[([^\]]+)\]\(([^)\s]+)\)", r"\1 <\2>", md)
     text = re.sub(r"^#+\s*", "", text, flags=re.M)
-    return _MD_MARKUP.sub(_unmark, text)
+    return _MD_MARKUP.sub(_unmark, text).replace(_WORD_JOINER, "")
 
 
 def search_markdown(resp: SearchResponse, *, examples: bool = False) -> str:
@@ -532,6 +570,7 @@ code, .tok { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monos
 .tok { background: #ecefe9; border-radius: 3px; padding: 0 3px; white-space: pre; }
 .prompt { border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; margin: 10px 0; break-inside: avoid; background: #fff; }
 .ctx { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }
+.bidi-iso { unicode-bidi: isolate; }
 .last { background: #f6e3cf; border-radius: 3px; }
 .preds { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; font-size: 13px; }
 .preds div b { display: block; font-weight: 600; color: var(--muted); font-size: 12px; }
@@ -541,10 +580,36 @@ code, .tok { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monos
 .toolbar a, .toolbar button { margin-right: 10px; font-size: 13px; }
 @media print { .toolbar { display: none; } body { background: #fff; } main { padding: 0; } }
 """
+#: The page's whole style: the rules above and a badge colour per class (a class attribute, as the policy below
+#: allows no style attribute).
+_PAGE_STYLE = _PAGE_CSS + "".join(
+    f".badge.c-{key} {{ background: {color}; }}\n" for key, color in CLASS_COLORS.items()
+)
+#: The page's only script: the print button (an inline event handler would need 'unsafe-inline').
+_PAGE_SCRIPT = 'document.getElementById("print").addEventListener("click", function () { window.print(); });'
+
+
+def _csp_hash(text: str) -> str:
+    return "'sha256-" + base64.b64encode(hashlib.sha256(text.encode("utf-8")).digest()).decode("ascii") + "'"
+
+
+#: Content-Security-Policy of a page of :func:`community_html` when the server sends it: its own style and
+#: script and nothing else, so that no other script could run even if a text of the release slipped through
+#: the escaping.
+PAGE_CSP = (
+    f"default-src 'none'; script-src {_csp_hash(_PAGE_SCRIPT)}; style-src {_csp_hash(_PAGE_STYLE)}; "
+    "img-src 'self' data:; base-uri 'none'; form-action 'none'"
+)
+
+
+def _h(text: str | None) -> str:
+    """Text of the release for the page: escaped, its control and bidi characters shown (:func:`show_controls`)."""
+    return html.escape(show_controls(text))
 
 
 def _tok(token: str) -> str:
-    return f'<span class="tok">{html.escape(visible(token))}</span>'
+    # whitespace made visible, every other control character (a carriage return too) as an escape
+    return f'<span class="tok" dir="ltr">{html.escape(terminal_safe(visible(token)))}</span>'
 
 
 def _preds(title: str, items: list[TokenProb]) -> str:
@@ -589,7 +654,7 @@ def community_html(
 
     def member(cid: str) -> str:
         """A member of the family: a link to its page where this page has a place in the site, else text."""
-        text = html.escape(cid)
+        text = _h(cid)
         if root is None or not _CID.fullmatch(cid):
             return text
         if links == "api":
@@ -606,8 +671,8 @@ def community_html(
             tools += [f'<a href="{api}?format=md">Markdown</a>', f'<a href="{api}">JSON</a>']
     if explorer:
         tools.append(f'<a href="{html.escape(explorer)}" rel="noopener">Goodfire</a>')
-    tools.append('<button onclick="window.print()">' + L("Print", "Drucken") + "</button>")
-    color = CLASS_COLORS.get(d.class_id, CLASS_COLORS["other"])
+    tools.append('<button type="button" id="print">' + L("Print", "Drucken") + "</button>")
+    color = d.class_id if d.class_id in CLASS_COLORS else "other"
     title = d.name if (d.name or "").strip() else display_name(d, lang)
     badge = (
         L(UNLABELLED_NAME, "noch ohne Label") if d.class_id == UNLABELLED else (d.class_name or d.class_id)
@@ -636,22 +701,22 @@ def community_html(
         "<!DOCTYPE html>",
         f'<html lang="{"de" if de else "en"}"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
-        f"<title>{html.escape(title)} · {html.escape(d.id)}</title>",
-        f"<style>{_PAGE_CSS}</style></head><body><main>",
+        f"<title>{_h(title)} · {_h(d.id)}</title>",
+        f"<style>{_PAGE_STYLE}</style></head><body><main>",
         '<div class="toolbar">' + "".join(tools) + "</div>",
-        f"<h1>{html.escape(title)}</h1>",
-        f'<div class="meta"><span class="badge" style="background:{color}">{html.escape(badge)}</span> '
-        f"<code>{html.escape(d.id)}</code> · γ {fmt_gamma(d.gamma) if d.gamma is not None else '—'}"
+        f"<h1>{_h(title)}</h1>",
+        f'<div class="meta"><span class="badge c-{color}">{_h(badge)}</span> '
+        f"<code>{_h(d.id)}</code> · γ {fmt_gamma(d.gamma) if d.gamma is not None else '—'}"
         + (f" · {L('curated', 'kuratiert')}" if d.curated else "")
         + "</div>",
     ]
     if d.description:
-        parts.append(f"<blockquote>{html.escape(d.description)}</blockquote>")
+        parts.append(f"<blockquote>{_h(d.description)}</blockquote>")
     if d.taxonomy:
         t = d.taxonomy
         tax = " · ".join(x for x in (t.level1, t.primary, t.secondary, t.function) if x)
         if tax:
-            parts.append(f'<p class="small">{L("Taxonomy", "Taxonomie")}: {html.escape(tax)}</p>')
+            parts.append(f'<p class="small">{L("Taxonomy", "Taxonomie")}: {_h(tax)}</p>')
     parts.append(
         f"<table><tr><th></th><th>{L('main span', 'Haupt-Bereich')}</th><th>{L('whole community', 'ganze Community')}</th></tr>{table}</table>"
     )
@@ -696,13 +761,9 @@ def community_html(
         for p in prompts:
             parts_of = split_last(p.text)
             if parts_of:
-                ctx = (
-                    html.escape(parts_of[0])
-                    + f'<span class="last">{html.escape(parts_of[1])}</span>'
-                    + html.escape(parts_of[2])
-                )
+                ctx = _h(parts_of[0]) + f'<span class="last">{_h(parts_of[1])}</span>' + _h(parts_of[2])
             else:
-                ctx = html.escape(p.text)
+                ctx = _h(p.text)
             # A release without the model's predictions (a local one) has no columns to show.
             preds = (
                 '<div class="preds">'
@@ -715,11 +776,9 @@ def community_html(
             )
             parts.append(
                 '<div class="prompt">'
-                f'<div class="ctx">{"…" if p.cut else ""}{ctx}</div>'
+                f'<div class="ctx bidi-iso" dir="ltr">{"…" if p.cut else ""}{ctx}</div>'
                 f'<div class="small">{L("next token", "nächstes Token")} {_tok(p.target) if p.target else L("(end of document)", "(Ende des Dokuments)")} · KL nec {kl(p.nec)} · suff {kl(p.suff)} · '
-                f"{L('layer', 'Layer')} {kl(p.layer_nec)} · <code>{html.escape(p.id)}</code></div>"
-                + preds
-                + "</div>"
+                f"{L('layer', 'Layer')} {kl(p.layer_nec)} · <code>{_h(p.id)}</code></div>" + preds + "</div>"
             )
     local = (source or "").startswith("local:")
     if local:
@@ -727,8 +786,8 @@ def community_html(
         parts.append(
             f'<p class="small">{L("Data", "Daten")}: '
             + L(
-                f"local world {html.escape(name)}, built from a pipeline run (not Goodfire's release)",
-                f"lokale Welt {html.escape(name)}, aus einem eigenen Pipeline-Lauf gebaut (nicht Goodfires Release)",
+                f"local world {_h(name)}, built from a pipeline run (not Goodfire's release)",
+                f"lokale Welt {_h(name)}, aus einem eigenen Pipeline-Lauf gebaut (nicht Goodfires Release)",
             )
             + "</p>"
         )
@@ -742,5 +801,5 @@ def community_html(
             f'<p class="small">{L("Data", "Daten")}: Goodfire AI, {origin} · '
             f"{L('unofficial interface', 'inoffizielles Interface')}</p>"
         )
-    parts.append("</main></body></html>")
+    parts.append(f"</main><script>{_PAGE_SCRIPT}</script></body></html>")
     return "\n".join(parts)

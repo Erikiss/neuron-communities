@@ -379,14 +379,16 @@ def serve_local_world(server, info=None):
 
 def mock_transport(files=None):
     files = files if files is not None else release_files()
+    # The release bucket answers a key it does not have like this (the interface reads it as "absent").
+    missing = {"Content-Type": "application/xml", "Server": "AmazonS3"}
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if not url.startswith(RELEASE_URL):
-            return httpx.Response(403, content=MISSING, headers={"Content-Type": "application/xml"})
+            return httpx.Response(403, content=MISSING, headers=missing)
         rel = url[len(RELEASE_URL) :].split("?", 1)[0]
         if rel not in files:
-            return httpx.Response(403, content=MISSING, headers={"Content-Type": "application/xml"})
+            return httpx.Response(403, content=MISSING, headers=missing)
         return httpx.Response(200, json=files[rel])
 
     return httpx.MockTransport(handler)
@@ -437,7 +439,7 @@ def interface_service(tmp_path_factory):
         data_dir=tmp_path_factory.mktemp("nc-data"),
         release_url=RELEASE_URL,
         offline=False,
-        requests_per_second=0,
+        requests_per_second=1000.0,  # no waiting in tests (0 is refused: it would switch the limit off)
     )
     source = CommunitySource(settings, client=httpx.Client(transport=mock_transport()))
     service = Communities(settings, source=source)

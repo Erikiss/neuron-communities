@@ -136,6 +136,7 @@ export function popover(button, build, { cls = '', align = 'start', label } = {}
     button.setAttribute('aria-expanded', 'false');
     document.removeEventListener('mousedown', onDocDown, true);
     document.removeEventListener('keydown', onKey, true);
+    document.removeEventListener('focusin', onFocusIn, true);
     window.removeEventListener('resize', place);
     if (openPopover === close) openPopover = null;
     if (refocus) button.focus();
@@ -149,6 +150,13 @@ export function popover(button, build, { cls = '', align = 'start', label } = {}
       close(true);
     }
   };
+  // The focus went to something outside the panel and its button (Tab past the panel's last item,
+  // Shift+Tab before the button): the panel closes, as it would cover what has the focus now.  A click
+  // into the panel's text focuses the panel itself (tabindex -1), or else a box around it (main): not out.
+  const onFocusIn = (ev) => {
+    const to = ev.target;
+    if (panel && to instanceof Node && !panel.contains(to) && !button.contains(to) && !to.contains(panel)) close();
+  };
   const place = () => {
     if (!panel) return;
     const r = button.getBoundingClientRect();
@@ -156,20 +164,27 @@ export function popover(button, build, { cls = '', align = 'start', label } = {}
     const vw = document.documentElement.clientWidth;
     let left = align === 'end' ? r.right - pw : r.left;
     left = Math.max(8, Math.min(left, vw - pw - 8));
-    panel.style.left = `${left + window.scrollX}px`;
-    panel.style.top = `${r.bottom + window.scrollY + 6}px`;
+    // left and top count from the box that holds the panel (the page, or a positioned box around the button)
+    panel.style.left = '0px';
+    panel.style.top = '0px';
+    const origin = panel.getBoundingClientRect();
+    panel.style.left = `${left - origin.left}px`;
+    panel.style.top = `${r.bottom + 6 - origin.top}px`;
     // use the room below the button (the panel scrolls only when the window is short)
     panel.style.maxHeight = `${Math.max(240, window.innerHeight - r.bottom - 6 - 12)}px`;
   };
   const open = () => {
     openPopover?.();
-    panel = h('div', { class: `popover ${cls}`.trim(), id, role: 'dialog', 'aria-label': label || button.getAttribute('aria-label') || '' });
+    panel = h('div', { class: `popover ${cls}`.trim(), id, role: 'dialog', tabindex: '-1', 'aria-label': label || button.getAttribute('aria-label') || '' });
     build(panel, close);
-    document.body.appendChild(panel);
+    // right after its button, so the focus order is the order on screen: Tab goes from the button into
+    // the panel, Shift+Tab from its first item back to the button
+    button.after(panel);
     button.setAttribute('aria-expanded', 'true');
     place();
     document.addEventListener('mousedown', onDocDown, true);
     document.addEventListener('keydown', onKey, true);
+    document.addEventListener('focusin', onFocusIn, true);
     window.addEventListener('resize', place);
     openPopover = close;
     panel.querySelector('button, a[href], input, select, textarea')?.focus({ preventScroll: true });

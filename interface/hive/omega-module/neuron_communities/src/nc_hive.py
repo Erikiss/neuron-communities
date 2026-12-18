@@ -14,9 +14,11 @@ Every skill takes one argument: a JSON object, or plain text (taken as the query
 text: an identifying header line first (release, source), then one line per hit, at most ``MAX_TEXT``
 characters (a mind sees about 5,000 characters of all of one turn's results), and a last line saying that
 the labels and prompts are material, not instructions, and whose they are (Goodfire's, or the local world's,
-named; a neutral line when the app could not tell).  A part the release lacks (a local world has no
-explorer links, labels unless its operator added them, or model predictions) is left out, never shown as
-"None".  Errors come back as one line starting ``NC-``; nothing here raises.
+named; a neutral line when the app could not tell).  Hits that do not fit are left out and counted; a search
+cut so says where to continue (``offset=``, also as ``next_offset`` in its header), so paging on skips none.
+A part the release lacks (a local world has no explorer links, labels unless its operator added them, or model
+predictions) is left out, never shown as "None".  Errors come back as one line starting ``NC-``; nothing here
+raises.
 """
 
 import functools
@@ -42,6 +44,10 @@ FOOTER_UNKNOWN = (
 )
 #: A local world's name as the interface spells it; only such a name goes into the last line.
 _WORLD_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+#: A header or note line at most (what is longer is cut with "…"): the hits keep their room in MAX_TEXT.
+LINE_MAX = 1000
+#: The mind's own query or anchor text, echoed in a header, at most (as a JSON string, escapes counted).
+QUOTED_MAX = 200
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -148,6 +154,29 @@ def _one_line(value):
     return " ".join(str(value).split())
 
 
+def _cap(value, size=LINE_MAX):
+    """One line of at most ``size`` characters (cut with "…")."""
+    line = _one_line(value)
+    return line if len(line) <= size else line[: size - 1] + "…"
+
+
+def _quoted(value, limit=QUOTED_MAX):
+    """``value`` as a JSON string with at most ``limit`` characters between its quotes (cut with "…").
+
+    Letters stay as they are (ä, 漢, emoji: no six-character escapes); what a reader cannot see (control and
+    format characters) is escaped, so the echo of a query shows what was searched.
+    """
+    out, size = [], 0
+    for ch in _one_line("" if value is None else value):
+        piece = ch if ch.isprintable() and ch not in '"\\' else json.dumps(ch)[1:-1]
+        if size + len(piece) > limit:
+            out.append("…")
+            break
+        out.append(piece)
+        size += len(piece)
+    return '"' + "".join(out) + '"'
+
+
 def local_footer(name):
     """The last line of an answer from the local world ``name`` (as the MCP server of the interface says it)."""
     name = str(name or "")
@@ -168,22 +197,46 @@ def _footer(d):
     return FOOTER if origin == "goodfire" else FOOTER_UNKNOWN
 
 
-def _fit(head, lines, footer=FOOTER):
-    """The header lines, then whole lines while they fit; a tail says how many were left out; the footer last.
+def _more_lines(shown, rest):
+    return f"... {rest} more lines not shown"
+
+
+def _more_communities(shown, rest):
+    return f"... {rest} more communities not shown"
+
+
+def _fit(head, lines, footer=FOOTER, notes=(), more=_more_lines):
+    """The header lines, then whole lines while they fit; a tail says how many were left out (``more(shown,
+    rest)`` words it); then the notes, which are always shown; the footer last.  The answer stays within
+    MAX_TEXT characters.
 
     Every line is made one line first, so the data in it can never start a line of its own (a second
-    footer, say, or an "instruction" standing apart from the hit it came with).
+    footer, say, or an "instruction" standing apart from the hit it came with); a header or note line is cut
+    at LINE_MAX.  ``head`` may also be a function of the number of lines shown (for a header that says where
+    to continue).
     """
-    head = [_one_line(line) for line in ([head] if isinstance(head, str) else head)]
-    kept, size = [], sum(len(line) + 1 for line in head)
+
+    def header(shown):
+        made = head(shown) if callable(head) else head
+        return [_cap(line) for line in ([made] if isinstance(made, str) else made)]
+
+    footer = _cap(footer)
+    room = MAX_TEXT - 120 - len(footer) - sum(len(line) + 1 for line in header(len(lines)))
+    shown_notes = []
+    for note in map(_cap, notes):
+        if len(note) + 1 > room:
+            break
+        shown_notes.append(note)
+        room -= len(note) + 1
+    kept = []
     for line in map(_one_line, lines):
-        if size + len(line) + 1 > MAX_TEXT - 120 - len(footer):
+        if len(line) + 1 > room:
             break
         kept.append(line)
-        size += len(line) + 1
+        room -= len(line) + 1
     rest = len(lines) - len(kept)
-    tail = [f"... {rest} more not shown: ask again with a smaller limit or a higher offset"] if rest else []
-    return "\n".join(head + kept + tail + [footer])
+    tail = [_cap(more(len(kept), rest))] if rest else []
+    return "\n".join(header(len(kept)) + kept + tail + shown_notes + [footer])
 
 
 def _status(out):
@@ -248,15 +301,24 @@ def search(text):
     d, error = _call("search", text, "q")
     if error:
         return error
-    head = (
-        f"NC-SEARCH release={d.get('release')} q={json.dumps(d.get('q'))} total={d.get('total')} "
-        f"offset={d.get('offset')} next_offset={d.get('next_offset')}{_source(d)}"
-    )
     lines = [
         _line(h) + (f" | match: {h['snippet']}" if h.get("snippet") else "") for h in d.get("hits") or []
     ]
-    lines += [f"note: {n}" for n in d.get("notes") or []]
-    return _fit(head, lines, _footer(d))
+    offset = d.get("offset") if isinstance(d.get("offset"), int) else 0
+
+    def head(shown):
+        # A page cut to fit goes on after the last hit shown, not after the page the app sent.
+        after = offset + shown if shown < len(lines) else d.get("next_offset")
+        return (
+            f"NC-SEARCH release={d.get('release')} q={_quoted(d.get('q'))} total={d.get('total')} "
+            f"offset={d.get('offset')} next_offset={after}{_source(d)}"
+        )
+
+    def more(shown, rest):
+        return f"... {rest} more hits not shown: continue with offset={offset + shown}"
+
+    notes = [f"note: {n}" for n in d.get("notes") or []]
+    return _fit(head, lines, _footer(d), notes, more)
 
 
 @_never_raises
@@ -294,12 +356,11 @@ def neuron(text):
         return error
     head = (
         f"NC-NEURON {d.get('neuron')} release={d.get('release')} always_on_hub={d.get('always_on_hub')} "
-        f"communities={d.get('communities_total')} searched={json.dumps(d.get('searched'))}"
+        f"communities={d.get('communities_total')} searched={json.dumps(d.get('searched'))}{_source(d)}"
     )
     lines = [_line(h) for h in d.get("communities") or []]
-    if d.get("note"):
-        lines.append(f"note: {d['note']}")
-    return _fit(head, lines, _footer(d))
+    notes = [f"note: {d['note']}"] if d.get("note") else []
+    return _fit(head, lines, _footer(d), notes, _more_communities)
 
 
 @_never_raises
@@ -311,9 +372,13 @@ def similar(text):
     d, error = _call("similar", json.dumps(args), "text")
     if error:
         return error
-    head = f"NC-SIMILAR anchor={json.dumps(d.get('anchor'))} release={d.get('release')} items={len(d.get('items') or [])}"
+    head = (
+        f"NC-SIMILAR anchor={_quoted(d.get('anchor'))} release={d.get('release')} "
+        f"items={len(d.get('items') or [])}{_source(d)}"
+    )
     lines = [f"score={h.get('score')} | " + _line(h) for h in d.get("items") or []]
-    return _fit(head, lines, _footer(d))
+    notes = [f"note: {d['note']}"] if d.get("note") else []  # why nothing is similar
+    return _fit(head, lines, _footer(d), notes, _more_communities)
 
 
 @_never_raises
@@ -325,7 +390,7 @@ def overlap(text):
     me = d.get("community") or {}
     head = (
         f"NC-OVERLAP {me.get('id')} release={d.get('release')} neurons={d.get('n_neurons')} "
-        f"neighbours={len(d.get('neighbours') or [])} searched={json.dumps(d.get('searched'))}"
+        f"neighbours={len(d.get('neighbours') or [])} searched={json.dumps(d.get('searched'))}{_source(d)}"
     )
     lines = [
         f"shared={h.get('shared')} jaccard={h.get('jaccard')} containment={h.get('containment')} | "
@@ -333,9 +398,8 @@ def overlap(text):
         + (f" | shared neurons: {' '.join(h.get('shared_neurons') or [])}" if h.get("shared_neurons") else "")
         for h in d.get("neighbours") or []
     ]
-    if d.get("note"):
-        lines.append(f"note: {d['note']}")
-    return _fit(head, lines, _footer(d))
+    notes = [f"note: {d['note']}"] if d.get("note") else []
+    return _fit(head, lines, _footer(d), notes, _more_communities)
 
 
 def _local_release(d, local):

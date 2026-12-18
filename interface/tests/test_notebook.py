@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import csv
 import gzip
+import importlib.util
 import io
 import json
 import logging
@@ -198,6 +199,13 @@ def test_in_colab_the_mirror_lives_on_the_session_disk(fake_colab, monkeypatch, 
     # An explicit NC_DATA_DIR wins.
     monkeypatch.setenv("NC_DATA_DIR", str(tmp_path / "mine"))
     assert notebook.settings_for_notebook().data_dir == tmp_path / "mine"
+
+
+def test_start_hands_its_release_to_shell_commands(nc, launch, monkeypatch, no_colab):
+    # A local release named earlier must not stay in effect for `!communities ...` once Goodfire's is served.
+    monkeypatch.setenv("NC_LOCAL_RELEASE", "/elsewhere/release")
+    launch(nc)
+    assert "NC_LOCAL_RELEASE" not in os.environ
 
 
 def test_open_communities_is_shared_until_settings_are_given(monkeypatch, no_colab):
@@ -728,6 +736,92 @@ def test_the_colab_notebook_code_matches_the_package():
     import nc_interface
 
     assert all(hasattr(nc_interface, name) for name in imported), imported
+    # The install cell checks exactly these names on the package it installed (see run_install_cell).
+    assert install_needs() == used
+
+
+def install_cell() -> str:
+    return cell_text(next(c for c in notebook_json()["cells"] if c["id"] == "install"))
+
+
+def install_needs() -> set[str]:
+    tree = ast.parse(install_cell())
+    found = [n.value for n in tree.body if isinstance(n, ast.Assign) and n.targets[0].id == "NEEDS"]
+    return set(ast.literal_eval(found[0]))
+
+
+def run_install_cell(monkeypatch, installed: str | None, lacks: dict[str, list[str]]) -> list[str]:
+    """Run the install cell against a fake pip; ``lacks`` maps an installed revision to the names it lacks.
+
+    Returns what was done, in order: ``probe <revision>``, ``install <ref>``, ``uninstall``.
+    """
+    state = {"installed": installed}
+    done: list[str] = []
+
+    def run(args, **kwargs):
+        if args[1] == "-c":  # the probe in a fresh process: which of NEEDS the package lacks
+            done.append(f"probe {state['installed']}")
+            if state["installed"] is None:
+                return subprocess.CompletedProcess(args, 1, "", "ModuleNotFoundError: nc_interface")
+            return subprocess.CompletedProcess(
+                args, 0, " ".join(lacks.get(state["installed"], [])) + "\n", ""
+            )
+        if "uninstall" in args:
+            done.append("uninstall")
+            state["installed"] = None
+            return subprocess.CompletedProcess(args, 0, "", "")
+        ref = re.search(r"\.git@([^#]+)#", args[-1]).group(1)
+        done.append(f"install {ref}")
+        if state["installed"] is None:  # pip installs only into an empty place (same version number)
+            state["installed"] = ref
+        return subprocess.CompletedProcess(
+            args, 0, "Successfully installed neuron-communities-interface-0.1\n", ""
+        )
+
+    fake = types.ModuleType("subprocess")
+    fake.run, fake.CompletedProcess = run, subprocess.CompletedProcess
+    monkeypatch.setitem(sys.modules, "subprocess", fake)
+    monkeypatch.setitem(sys.modules, "google.colab", None)  # no Colab secret: no token
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a: (
+            (object() if state["installed"] else None) if name == "nc_interface" else real_find_spec(name, *a)
+        ),
+    )
+    exec(compile(install_cell(), "install-cell", "exec"), {"__name__": "__main__"})
+    return done
+
+
+BRANCH = "claude/blissful-goldberg-f7pcmc"
+
+
+def test_the_install_cell_takes_the_branch_when_main_lacks_what_the_notebook_uses(monkeypatch, capsys):
+    # Before the merge: main's package has no notebook.status, so the branch of this notebook is installed.
+    done = run_install_cell(monkeypatch, None, {"main": ["status"]})
+    assert done == ["install main", "probe main", "uninstall", f"install {BRANCH}", f"probe {BRANCH}"]
+    out = capsys.readouterr().out
+    assert "too old for this notebook, lacks: status" in out and "Successfully installed" in out
+    # An older package of this runtime is replaced the same way (pip alone would keep it: same version).
+    done = run_install_cell(monkeypatch, "old", {"old": ["status"], "main": ["status"]})
+    assert done == [
+        "probe old",
+        "install main",
+        "probe old",
+        "uninstall",
+        f"install {BRANCH}",
+        f"probe {BRANCH}",
+    ]
+
+
+def test_the_install_cell_keeps_to_main_when_it_has_everything(monkeypatch, capsys):
+    assert run_install_cell(monkeypatch, None, {}) == ["install main", "probe main"]
+    assert run_install_cell(monkeypatch, "main", {}) == ["probe main"]
+    assert "Schon installiert · already installed" in capsys.readouterr().out
+    with pytest.raises(RuntimeError, match="Installation fehlgeschlagen"):
+        run_install_cell(monkeypatch, None, {"main": ["status"], BRANCH: ["status"]})
+    assert "ERROR: this notebook needs nc_interface.notebook.status" in capsys.readouterr().out
 
 
 def test_the_colab_notebook_states_the_rules_and_the_examples():
@@ -744,6 +838,12 @@ def test_the_colab_notebook_states_the_rules_and_the_examples():
     start = " ".join(cells["start-md"].split())
     assert 'notebook.open_communities(local="/content/…/release")' in start
     assert "Die Schritte 3, 6 und 9 entfallen" in start and "`notebook.status(nc)`" in start
+    # Its examples name Goodfire's ids; shell commands read the same release as the cells.
+    assert "Die Beispiele der Schritte 5, 7 und 8 nennen Goodfires Ids und Klassen" in start
+    assert "(`!communities …`) liest dann ebenfalls die eigene Welt" in start
+    assert "dasselbe Release und denselben Spiegel" in " ".join(cells["cli-md"].split())
+    install = " ".join(cells["install-md"].split())
+    assert "noch nicht enthält" not in install and "noch kein interface/" not in cells["install"]
     steps = [cells[i].split(".")[0] for i in ("drive-md", "mirror-md", "backup-md")]
     assert steps == ["## 3", "## 6", "## 9"]
     assert "notebook.status(nc)" in cells["start"] and "open_communities(local=" in cells["start"]

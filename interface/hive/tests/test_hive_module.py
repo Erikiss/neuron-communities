@@ -223,10 +223,107 @@ def test_answers_fit_the_minds_budget_in_whole_lines(monkeypatch, fake_server):
     assert len(out) <= nc.MAX_TEXT
     assert lines[0].startswith("NC-SEARCH ")
     assert lines[-1] == nc.FOOTER
-    assert re.fullmatch(r"\.\.\. \d+ more not shown: .*", lines[-2])
+    assert re.fullmatch(r"\.\.\. \d+ more hits not shown: continue with offset=\d+", lines[-2])
     shown = lines[1:-2]
     assert all(line.endswith("x" * 80) for line in shown)  # no hit line is cut
     assert int(lines[-2].split()[1]) == 200 - len(shown)
+    # Paging on, from the tail or from the header, starts at the first hit left out.
+    assert lines[-2].endswith(f" offset={len(shown)}") and f" next_offset={len(shown)}" in lines[0]
+
+
+def _long_hits(n, start=0):
+    return [_hit(start + i, name=f"Synthetic community {start + i} " + "y" * 300) for i in range(n)]
+
+
+def test_a_cut_page_goes_on_after_the_last_hit_shown(monkeypatch, fake_server):
+    """A search page cut to fit says where to continue so that paging on skips no hit."""
+    page = {
+        "kind": "search", "release": "r1", "q": "plural", "total": 200, "offset": 40, "limit": 20,
+        "next_offset": 60, "hits": _long_hits(20, 40), "notes": ["random order, seed 7; add seed:7 to repeat it"],
+    }  # fmt: skip
+    fake_server.answer(ACT, body=_done(page))
+    nc = load_membrane(monkeypatch, fake_server.url)
+    out = nc.search('{"q": "plural", "offset": 40, "limit": 20}')
+    lines = out.splitlines()
+    assert len(out) <= nc.MAX_TEXT
+    shown = [line for line in lines if line.startswith("9000")]
+    assert 0 < len(shown) < 20 and shown[-1].startswith(f"{900040 + len(shown) - 1} |")
+    assert f" offset=40 next_offset={40 + len(shown)}" in lines[0]
+    assert (
+        lines[len(shown) + 1]
+        == f"... {20 - len(shown)} more hits not shown: continue with offset={40 + len(shown)}"
+    )
+    # The notes are shown, cut page or not.
+    assert lines[-2] == "note: random order, seed 7; add seed:7 to repeat it" and lines[-1] == nc.FOOTER
+    # A page that fits keeps the app's next_offset and has no tail.
+    fake_server.answer(ACT, body=_done(dict(page, hits=[_hit(40), _hit(41)])))
+    lines = nc.search("plural").splitlines()
+    assert " offset=40 next_offset=60" in lines[0] and not any(line.startswith("...") for line in lines)
+
+
+def test_other_answers_cut_say_only_how_many_are_left_out(monkeypatch, fake_server):
+    """nc-neuron, nc-similar and nc-overlap take no offset: their tail gives none."""
+    fake_server.answer(
+        ACT,
+        body=_done(
+            {"kind": "neuron", "release": "r1", "neuron": "L1:5", "communities": _long_hits(20),
+             "communities_total": 20, "searched": "20 of 20 communities", "note": "a note"}
+        ),
+    )  # fmt: skip
+    nc = load_membrane(monkeypatch, fake_server.url)
+    out = nc.neuron("L1:5")
+    lines = out.splitlines()
+    assert len(out) <= nc.MAX_TEXT
+    assert re.fullmatch(r"\.\.\. \d+ more communities not shown", lines[-3])
+    assert lines[-2] == "note: a note"
+    assert "offset" not in out and "limit" not in out
+
+
+def test_the_echo_of_the_minds_text_stays_short_and_readable(monkeypatch, fake_server):
+    """A query or anchor text is echoed in the header: letters as they are, cut to fit, invisible ones escaped."""
+    nc = load_membrane(monkeypatch, fake_server.url)
+    for q in ("\U0001f600" * 500, "\u00c4" * 500):
+        fake_server.answer(
+            ACT, body=_done({"kind": "search", "release": "r1", "q": q, "total": 0, "hits": []})
+        )
+        out = nc.search(json.dumps({"q": q}))
+        head = out.splitlines()[0]
+        assert len(out) <= nc.MAX_TEXT and len(head) < 400, len(head)
+        assert f'q="{q[: nc.QUOTED_MAX]}\u2026"' in head and "\\u" not in head
+    fake_server.answer(
+        ACT, body=_done({"kind": "similar", "release": "r1", "anchor": "\U0001f600" * 300, "items": []})
+    )
+    head = nc.similar("\U0001f600" * 300).splitlines()[0]
+    assert head.startswith('NC-SIMILAR anchor="' + "\U0001f600" * nc.QUOTED_MAX + '\u2026" release=r1')
+    fake_server.answer(
+        ACT, body=_done({"kind": "search", "release": "r1", "q": 'a\u202eb"c', "total": 0, "hits": []})
+    )
+    assert 'q="a\\u202eb\\"c"' in nc.search("x").splitlines()[0]  # a right-to-left mark is shown, not obeyed
+    assert nc._quoted("x" * 300).endswith('x\u2026"') and len(nc._quoted("\u202e" * 300)) <= nc.QUOTED_MAX + 3
+
+
+def test_every_header_names_the_source(monkeypatch, fake_server):
+    source = "https://static.goodfire.ai/neuron-communities/r1/index.json"
+    nc = load_membrane(monkeypatch, fake_server.url)
+    details = {
+        "neuron": {"kind": "neuron", "neuron": "L1:5", "communities": [_hit(1)], "communities_total": 1},
+        "similar": {"kind": "similar", "anchor": "900001", "items": [dict(_hit(2), score=0.5)]},
+        "overlap": {"kind": "overlap", "community": _hit(1), "n_neurons": 3, "neighbours": []},
+    }
+    for skill, detail in details.items():
+        fake_server.answer(ACT, body=_done(dict(detail, release="r1", source=source)))
+        head = getattr(nc, skill)("900001" if skill != "neuron" else "L1:5").splitlines()[0]
+        assert head.endswith(f" source={source}"), (skill, head)
+
+
+def test_an_empty_similarity_answer_says_why(monkeypatch, fake_server):
+    why = "community 7 has no label to compare (this world's communities are unlabelled)"
+    fake_server.answer(
+        ACT, body=_done({"kind": "similar", "release": "r1", "anchor": "7", "items": [], "note": why})
+    )
+    nc = load_membrane(monkeypatch, fake_server.url)
+    lines = nc.similar("7").splitlines()
+    assert lines[0] == 'NC-SIMILAR anchor="7" release=r1 items=0' and lines[1] == f"note: {why}"
 
 
 def test_community_answer(monkeypatch, fake_server):
@@ -524,6 +621,10 @@ def test_a_local_world_through_the_app(local_mind):
     assert answers["overlap"].splitlines()[1] == (
         "shared=1 jaccard=0.25 containment=0.5 | " + labelled + " | shared neurons: L1:5"
     )
+    # Every answer names the world in its first line: release=local-<name> and source=local:<name>.
+    for skill, out in answers.items():
+        head = out.splitlines()[0]
+        assert f"release={LOCAL_RELEASE_ID}" in head and head.endswith(" source=local:smoke"), (skill, head)
     assert answers["stats"].splitlines() == [
         f'NC-STATS release={LOCAL_RELEASE_ID} model="2 layers x 64 MLP neurons" communities=2 source=local:smoke',
         f"release: local world smoke (release {LOCAL_RELEASE_ID}), built {LOCAL_BUILT_AT}, prompts decoded",

@@ -13,15 +13,18 @@ build it).
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 import respx
+from typer.testing import CliRunner
 
 from nc_interface import notebook, render
 from nc_interface.api import LocalReleaseInfo, ServerInfo
+from nc_interface.cli import app as cli_app
 from nc_interface.config import Settings
 from nc_interface.glossary import glossary, llms_txt
 from nc_interface.local import LOCAL_MIRROR_REFUSAL
@@ -469,6 +472,42 @@ def test_the_notebook_refuses_what_a_local_release_does_not_need(
     with pytest.raises(ValueError, match="leave out nc"):
         notebook.start(nc, local=built)
     assert notebook._current is None
+
+
+def test_shell_commands_in_the_notebook_read_the_same_release(
+    built, tmp_path, monkeypatch, no_http, no_notebook_state
+):
+    for name in ("NC_LOCAL_RELEASE", "NC_RELEASE_URL"):  # registered, so that monkeypatch removes them again
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("NC_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("NC_OFFLINE", "1")
+    nc = notebook.open_communities(local=built)
+    assert os.environ["NC_LOCAL_RELEASE"] == str(nc.settings.local_release)
+    # `!communities ...` is a process of its own: it reads the release from the environment.
+    shell = CliRunner().invoke(cli_app, ["info", "--json"], catch_exceptions=False)
+    assert shell.exit_code == 0 and json.loads(shell.output)["source"] == "local:fx"
+    # A later service keeps to it, until local= names another (None: Goodfire's release).
+    assert notebook.open_communities(offline=True).is_local
+    assert not notebook.open_communities(local=None).is_local and "NC_LOCAL_RELEASE" not in os.environ
+
+
+def test_mcp_info_for_a_local_world_names_its_directory(
+    built, tmp_path, monkeypatch, no_http, no_notebook_state, capsys
+):
+    monkeypatch.setenv("NC_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(notebook, "in_colab", lambda: True)
+    notebook.open_communities(local=built)
+    info = notebook.mcp_info()
+    assert info["local"] == "fx" and info["stdio"] == {
+        "command": "communities",
+        "args": ["--local", "DIR", "mcp"],
+    }
+    out = capsys.readouterr().out
+    assert "communities --local DIR mcp" in out and "communities --local DIR serve" in out
+    assert "lokalen Welt fx" in out and "local world fx" in out
+    assert "Tunnel" in out and "NC_API_KEYS" in out and "Goodfire" not in out
+    no_path(out + json.dumps(info), built, tmp_path)
 
 
 def test_the_notebook_says_when_goodfires_release_is_served(nc, no_notebook_state, capsys):

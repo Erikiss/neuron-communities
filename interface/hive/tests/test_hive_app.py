@@ -13,6 +13,7 @@ import math
 import os
 import sys
 import time
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -72,6 +73,14 @@ def test_manifest_and_describe():
     assert manifest["contract"] == "0.2"
     assert manifest["module"] == "program.py"
     assert manifest.get("capabilities") == []  # reads only; asks the hive for nothing
+
+
+def test_the_search_action_names_every_sort_of_the_interface(monkeypatch):
+    from nc_interface.search import SORT_KEYS
+
+    program = load_program(monkeypatch, closed_url())
+    (search,) = [a for a in program.describe()["actions"] if a["id"] == "search"]
+    assert search["params"]["sort"].split(" | ") == list(SORT_KEYS)
 
 
 def test_every_action_is_a_read_minds_may_call(monkeypatch):
@@ -255,12 +264,36 @@ def test_similar(program):
     assert neither["status"] == "needs_input"
     unknown = act(program, MIND, "similar", {"id": "123456"})
     assert unknown["status"] == "refused"
+    # Where the answer comes from, like a search's: the labels of the release's index.
+    assert by_id["detail"]["source"] == by_text["detail"]["source"] == RELEASE_URL + "index.json"
+
+
+def test_an_empty_similarity_answer_says_why(monkeypatch, fake_server):
+    """The interface says in a header why nothing is similar (the body stays a list); the mind reads it."""
+    why = "community 7 has no label to compare (the release gives it none)"
+    fake_server.answer("/api/v1/info", body={"release_id": "r1", "release_url": RELEASE_URL})
+    fake_server.answer("/api/v1/similar", body=[], headers={"X-NC-Note": why})
+    program = load_program(monkeypatch, fake_server.url)
+    out = act(program, MIND, "similar", {"id": "7"})
+    assert out["status"] == "done" and out["detail"]["items"] == [] and out["detail"]["note"] == why
+    fake_server.answer("/api/v1/similar", body=[])
+    assert act(program, MIND, "similar", {"id": "7"})["detail"]["note"] is None
+
+
+def test_a_community_without_its_detail_file_is_not_called_unknown(program):
+    """900004 is in the release's index, but the release has no detail file for it."""
+    for action in ("community", "overlap"):
+        out = act(program, MIND, action, {"id": "900004"})
+        assert out["status"] == "refused", (action, out)
+        assert "no detail file for community 900004" in out["message"], (action, out)
+        assert "no community 900004" not in out["message"], (action, out)
 
 
 def test_overlap(program):
     out = act(program, MIND, "overlap", {"id": "900002"})
     d = out["detail"]
     assert out["status"] == "done" and d["community"]["id"] == "900002"
+    assert d["source"] == RELEASE_URL + "communities/"
     (n,) = d["neighbours"]
     assert n["id"] == "900001" and n["shared"] == 2 and n["containment"] == 1.0
     assert n["shared_neurons"] == ["L1:5", "L2:7"]
@@ -283,21 +316,99 @@ def test_view(program):
 # --------------------------------------------------------------------------- the interface's failures
 
 
-def test_view_and_act_when_the_interface_is_down(monkeypatch):
-    program = load_program(monkeypatch, closed_url())
-    graph = asyncio.run(program.view(PERSON, None, "unfold"))
+def test_view_and_act_when_the_interface_is_down(monkeypatch, caplog):
+    url = closed_url()
+    program = load_program(monkeypatch, url)
+    with caplog.at_level("WARNING", logger="omegahive.neuron-communities"):
+        graph = asyncio.run(program.view(PERSON, None, "unfold"))
+        out = act(program, MIND, "search", {"q": "x"})
     assert graph["revision"].startswith("offline:") and "unreachable" in graph["notes"][-1]
+    assert out["status"] == "error" and "unreachable" in out["message"] and "operator" in out["message"]
+    # The interface's address is configuration of the hive: its log has it, minds and the work graph do not.
+    port = url.rsplit(":", 1)[1]
+    assert port not in json.dumps(graph) and port not in out["message"]
+    assert url in caplog.text
+    # A password in the address reaches neither a mind nor the log (no request leaves: the opener refuses).
+    program = load_program(monkeypatch, url.replace("//", "//nc:pw-secret-9@"))
+
+    def refused(*args, **kwargs):
+        raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    monkeypatch.setattr(program._OPENER, "open", refused)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="omegahive.neuron-communities"):
+        out = act(program, MIND, "stats", {})
+    assert out["status"] == "error" and "pw-secret-9" not in json.dumps(out)
+    assert url in caplog.text and "pw-secret-9" not in caplog.text
+
+
+@pytest.mark.parametrize("suffix", ["/api/v1", "/api/v1/", "/v1"])
+def test_an_api_url_with_the_route_prefix_is_named_as_the_mistake(monkeypatch, interface_url, suffix):
+    """NEURON_COMMUNITIES_API is the base URL; with /api/v1 every route is one the interface does not have."""
+    program = load_program(monkeypatch, interface_url.rstrip("/") + suffix)
+    for action, params in (("community", {"id": "900001"}), ("search", {"q": "plural"}), ("stats", {})):
+        out = act(program, MIND, action, params)
+        assert out["status"] == "error" and "without /api/v1" in out["message"], (action, out)
+        assert "no community" not in out["message"]
+    graph = asyncio.run(program.view(PERSON, None, "unfold"))
+    assert graph["revision"].startswith("offline:") and "without /api/v1" in graph["notes"][-1]
+
+
+@pytest.mark.parametrize(
+    "info", [{}, {"status": "ok"}, [], {"release_id": "", "release_url": None, "source": ""}]
+)
+def test_another_service_at_the_api_url_is_named_as_the_mistake(monkeypatch, fake_server, info):
+    fake_server.answer("/api/v1/info", body=info)
+    fake_server.answer("/api/v1/communities/900001", body={"id": "900001", "name": "x"})
+    program = load_program(monkeypatch, fake_server.url)
+    out = act(program, MIND, "community", {"id": "900001"})
+    assert out["status"] == "error" and "NEURON_COMMUNITIES_API" in out["message"], out
+
+
+def test_a_route_the_server_does_not_have_is_not_an_unknown_id(monkeypatch, fake_server):
+    """Another server's 404 (or one without the interface's error body) says nothing about the release."""
+    fake_server.answer("/api/v1/info", body={"release_id": "r1", "release_url": RELEASE_URL})
+    program = load_program(monkeypatch, fake_server.url)  # /api/v1/communities/… answers 404 "no route"
+    out = act(program, MIND, "community", {"id": "900001"})
+    assert out["status"] == "error" and "without /api/v1" in out["message"], out
+    fake_server.answer(
+        "/api/v1/communities/900001",
+        status=404,
+        body={"error": "not_found", "detail": "no community '900001' in this release"},
+    )
+    out = act(program, MIND, "community", {"id": "900001"})
+    assert out == {"status": "refused", "message": "no community 900001 in release r1"}
+
+
+def test_an_api_key_the_interface_needs_but_was_not_given(monkeypatch, fake_server):
+    fake_server.answer(
+        "/api/v1/info", status=401, body={"error": "unauthorized", "detail": "missing API key"}
+    )
+    program = load_program(monkeypatch, fake_server.url)
     out = act(program, MIND, "search", {"q": "x"})
-    assert out["status"] == "error" and "unreachable" in out["message"]
+    assert out["status"] == "error" and "needs an API key" in out["message"]
+    assert "set NEURON_COMMUNITIES_API_KEY" in out["message"]
 
 
 @pytest.mark.parametrize(
     ("status", "body", "expected"),
     [
-        (401, {"detail": "missing API key"}, "needs an API key"),
+        # A key was sent and refused: the operator checks it (it may be wrong, or one of NC_API_KEYS no more).
+        (401, {"detail": "missing API key"}, "refused the API key (check NEURON_COMMUNITIES_API_KEY"),
         (421, {"detail": "host"}, "NC_ALLOWED_HOSTS"),
         (429, {"detail": "slow down"}, "busy"),
-        (503, {"detail": "upstream busy"}, "busy"),
+        (503, {"error": "upstream_busy", "detail": "upstream busy"}, "busy"),
+        (503, {"detail": "busy"}, "busy"),
+        (
+            503,
+            {"error": "damaged", "detail": "communities/7.json is damaged: not JSON"},
+            "damaged (not a mistake in this call); tell the operator: communities/7.json is damaged",
+        ),
+        (
+            503,
+            {"error": "storage", "detail": "the server cannot read or write its data directory"},
+            "cannot read or write its data directory (not a mistake in this call); tell the operator",
+        ),
         (500, {"detail": "boom"}, "HTTP 500: boom"),
     ],
 )

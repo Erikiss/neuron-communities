@@ -25,7 +25,7 @@
         (configure ncPrompt "an")
         (add-skill
             nc-search
-            "Sucht in den Neuronen-Communities der Schnittstelle (Goodfires 1941 Communities von Llama-3.1-8B oder eine lokale Welt; nur lesen). anfrage: englische Wörter und Filter, z. B. 'plural class:grammar layer:0..6 neurons:<=16', eine Community-ID wie 228121 oder ein Neuron wie L2:1857; 'seite:2' zeigt die nächsten Treffer."
+            "Sucht in den Neuronen-Communities der Schnittstelle (Goodfires 1941 Communities von Llama-3.1-8B oder eine lokale Welt; nur lesen). anfrage: englische Wörter und Filter, z. B. 'plural class:grammar layer:0..6 neurons:<=16', eine Community-ID wie 228121 oder ein Neuron wie L2:1857; 'seite:2' zeigt die nächsten Treffer, 'ab:13' die ab dem 14. (so nennt eine gekürzte Antwort ihre Fortsetzung)."
             (anfrage))
         (add-skill
             nc-community
