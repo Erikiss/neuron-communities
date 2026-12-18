@@ -364,6 +364,13 @@ class Communities:
         return self._holder.loaded()
 
     @property
+    def warmed(self) -> bool:
+        """Everything :meth:`warm` loads is loaded: the index, the mirrored details and the search index."""
+        return (
+            self.catalog_loaded and self._deep is not None and self._deep.loaded and self._search is not None
+        )
+
+    @property
     def is_local(self) -> bool:
         """This process serves a local release (built from a pipeline world), not Goodfire's."""
         return getattr(self.source, "kind", "goodfire") == "local"
@@ -954,29 +961,41 @@ class Communities:
 
     @property
     def mirror_jobs_allowed(self) -> bool:
-        """Whether this server runs mirror jobs for the API and MCP (NC_ALLOW_MIRROR, not offline,
-        not a local release)."""
-        return self.settings.allow_mirror and not self.settings.offline and not self.is_local
+        """Whether this server runs mirror jobs for the API and MCP (NC_ALLOW_MIRROR, not offline, a mirror it
+        may write, not a local release)."""
+        return self.mirror_job_refusal() is None
+
+    def mirror_job_refusal(self) -> str | None:
+        """Why this server runs no mirror job for the API and MCP (one sentence, no path), or None."""
+        if self.is_local:
+            return LOCAL_MIRROR_REFUSAL
+        if not self.settings.allow_mirror:
+            return "mirror jobs are switched off on this server (NC_ALLOW_MIRROR=0)"
+        if self.settings.offline:
+            return "the server is offline (NC_OFFLINE=1); nothing can be downloaded"
+        if self.source.read_only:  # type: ignore[union-attr] - not a local release (above)
+            return (
+                "the data directory of this server is read-only: nothing downloaded could be kept "
+                "(a finished mirror on a read-only mount is served as it is)"
+            )
+        return None
 
     def mirror_job_plan(self, request: MirrorRequest) -> MirrorPlan:
         """The plan of a mirror job for the API or MCP, or the refusal this server gives such a job.
 
         The job, the REST plan and the MCP tool all ask here, so they answer alike.  Raises
         :class:`~nc_interface.upstream.Refused` (a PermissionError) when mirror jobs are switched off
-        (NC_ALLOW_MIRROR=0) or the server is
-        offline, and :class:`MirrorTooLarge` (a ValueError that says "per job") when the job would
+        (NC_ALLOW_MIRROR=0), the server is offline or its data directory is read-only
+        (:meth:`mirror_job_refusal`), and :class:`MirrorTooLarge` (a ValueError that says "per job") when the job would
         cover more than ``max_mirror_communities`` communities, however they were chosen (ids, the
         hits of a search, ``all``); a request that says nothing to mirror is a plain ValueError.
         The command line (:meth:`mirror`) is not limited.  A local release refuses every job and plan
         (:class:`~nc_interface.upstream.Refused`, :data:`~nc_interface.local.LOCAL_MIRROR_REFUSAL`): it has
         nothing to download.
         """
-        if self.is_local:
-            raise Refused(LOCAL_MIRROR_REFUSAL)
-        if not self.settings.allow_mirror:
-            raise Refused("mirror jobs are switched off on this server (NC_ALLOW_MIRROR=0)")
-        if self.settings.offline:
-            raise Refused("the server is offline (NC_OFFLINE=1); nothing can be downloaded")
+        refusal = self.mirror_job_refusal()
+        if refusal is not None:
+            raise Refused(refusal)
         plan = self.plan_mirror(request)
         limit = self.settings.max_mirror_communities
         if plan.size > limit:
@@ -1006,6 +1025,7 @@ class Communities:
         have = len(self._mirrored_in(catalog))
         absent = len(self._absent_in(catalog))
         store = self.source.store.summary()
+        refusal = self.mirror_job_refusal()
         return {
             "communities": total,
             "mirrored": have,
@@ -1018,7 +1038,8 @@ class Communities:
             # What a mirror job of the API or MCP may do here (the command line is not limited); a local
             # release has nothing to download, so no job may fetch anything.
             "max_per_job": 0 if self.is_local else self.settings.max_mirror_communities,
-            "allowed": self.mirror_jobs_allowed,
+            "allowed": refusal is None,
+            **({"refusal": refusal} if refusal is not None else {}),
         }
 
     # ------------------------------------------------------------------ meta
@@ -1041,7 +1062,9 @@ class Communities:
             mirror=self.mirror_status(),
             neurons=self.deep.neuron_stats(),
             offline=self.settings.offline,
-            remote_fetch=self.settings.allow_remote_fetch and not self.settings.offline,
+            # whether a community that is not mirrored is fetched when it is opened (not offline, allowed,
+            # a mirror this server may write; a local release fetches nothing)
+            remote_fetch=self.source.can_fetch(),
             network_requests=self.source.network_requests,
         )
         if local:

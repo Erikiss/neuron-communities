@@ -21,8 +21,10 @@ invisible word joiner (U+2060) into such addresses of the data, so that a GFM vi
 makes no link of them; renderers with a looser link finder (markdown-it with its
 linkify option, as in VS Code's preview) may still link a bare domain or an e-mail
 address.  Markdown read as data (``gfm=False``: MCP, the REST API unless it is asked
-for ``gfm=true``) keeps the text exactly as the release has it, so that a quoted
-phrase still finds it; so does the plain text (:func:`community_text`).
+for ``gfm=true``) has no such joiners: it is the text of the release with only
+Markdown's special characters (``\\ ` * _ [ ] < > | # & ~ $``) escaped by a backslash,
+and a query matches a phrase quoted from it with or without those backslashes (the
+plain text, :func:`community_text`, and JSON have the text exactly).
 """
 
 from __future__ import annotations
@@ -224,24 +226,33 @@ _CID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 # --------------------------------------------------------------------------- one-liners
 
 
-def summary_line(c: CommunitySummary, *, gfm: bool | None = None) -> str:
+def summary_line(c: CommunitySummary, *, gfm: bool | None = None, whole: bool = False) -> str:
     """One line of Markdown (the data in it escaped):
 
     ``228121 · Grammar · γ64 · 10 neurons · L0–L3 · 19,755 prompts · nec 1.68 · suff 0.121 — name``
 
     A community without a label (a local release) ends ``— unlabelled community <id>``.  ``gfm``: see the
-    module doc (``None``: as the document it is part of, else for a GFM view).
+    module doc (``None``: as the document it is part of, else for a GFM view).  ``whole``: where the community
+    reaches beyond its main span, the span says so and names all of it (``L0–L3 (main span; whole community:
+    12 neurons · L0–L12)``), as for a hit found by a neuron.
     """
-    return _with_gfm(gfm, lambda: _summary_line(c))
+    return _with_gfm(gfm, lambda: _summary_line(c, whole))
 
 
-def _summary_line(c: CommunitySummary) -> str:
+def _summary_line(c: CommunitySummary, whole: bool = False) -> str:
+    span = span_text(c.layer_min, c.layer_max)
+    t = c.total
+    beyond = (t.n_neurons, t.layer_min, t.layer_max) != (c.n_neurons, c.layer_min, c.layer_max)
+    if whole and beyond and t.layer_min is not None:
+        span += (
+            f" (main span; whole community: {t.n_neurons} neurons · {span_text(t.layer_min, t.layer_max)})"
+        )
     parts = [
         _md_line(c.id),
         _md_line(c.class_name or c.class_id),
         f"γ{fmt_gamma(c.gamma)}" if c.gamma is not None else None,
         f"{c.n_neurons} neurons",
-        span_text(c.layer_min, c.layer_max),
+        span,
         f"{num(c.n_prompts)} prompts",
         f"nec {kl(c.nec_med)}",
         f"suff {kl(c.suff_med)}",
@@ -327,8 +338,9 @@ def community_markdown(
 ) -> str:
     """The whole community as one Markdown document (sections can be chosen).
 
-    ``gfm=False`` keeps the text of the data exactly (for agents, who quote it); the default writes it for a
-    GFM view (see the module doc).
+    ``gfm=False`` writes the text of the data without word joiners (for agents, who quote it; Markdown's
+    special characters carry their backslash, which a query ignores); the default writes it for a GFM view
+    (see the module doc).
     """
     return _with_gfm(gfm, lambda: _community_markdown(d, sections, max_prompts, max_neurons))
 
@@ -493,8 +505,10 @@ def _search_markdown(resp: SearchResponse, examples: bool) -> str:
         + (f" — showing {resp.offset + 1}–{resp.offset + len(resp.hits)}" if resp.hits else ""),
         "",
     ]
+    # A community found by a neuron may hold it outside its main span: its line names all of the community.
+    whole = bool(resp.query.neurons)
     for h in resp.hits:
-        out.append(f"- {summary_line(h.community)}")
+        out.append(f"- {summary_line(h.community, whole=whole)}")
         if h.snippet and "name" not in h.matched[:1]:
             out.append(f"  - match: {_md_line(h.snippet)}")
         for pm in h.prompts:

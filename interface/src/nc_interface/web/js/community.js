@@ -287,7 +287,7 @@ export function communityPage(id, ctx) {
       hasDetail ? keyedLink(h('a', { class: 'btn btn-small', href: `api/v1/communities/${enc(c.id)}?format=md&gfm=true`, target: '_blank', rel: 'noopener' }, icon('doc', 15), h('span', null, 'Markdown'))) : null,
       // This page itself, printed (styles.css @media print; every prompt is shown while printing):
       // no second page that would need the API key in its address.
-      hasDetail ? h('button', { type: 'button', class: 'btn btn-small', title: t('act.printTip'), onclick: () => printPage() }, icon('print', 15), h('span', null, t('act.print'))) : null,
+      hasDetail ? h('button', { type: 'button', class: 'btn btn-small', title: t('act.printTip'), onclick: (ev) => printPage(ev.currentTarget) }, icon('print', 15), h('span', null, t('act.print'))) : null,
       h('button', { type: 'button', class: 'btn btn-small', onclick: () => jump('similar') }, icon('similar', 15), h('span', null, t('act.similar'))),
       h('button', { type: 'button', class: 'btn btn-small', onclick: () => jump('overlap') }, icon('overlap', 15), h('span', null, t('act.overlap'))));
   }
@@ -715,7 +715,9 @@ export function communityPage(id, ctx) {
     const res = extra.overlap || {};
     const list = res.neighbours || [];
     const note = coverageNote(res);
-    if (!list.length) return replace(box, note, h('p', { class: 'muted' }, t(isLocal() ? 'c.overlapNoneLocal' : 'c.overlapNone')));
+    // a local release whose detail files cannot all be read: only the readable ones were compared (the note)
+    const none = !isLocal() ? 'c.overlapNone' : res.note ? 'c.overlapNonePartialLocal' : 'c.overlapNoneLocal';
+    if (!list.length) return replace(box, note, h('p', { class: 'muted' }, t(none)));
     replace(box, note, h('ol', { class: 'minis' }, list.map((nb) => miniRow(nb.community, { whole: true },
       h('div', { class: 'mini-overlap' },
         h('span', { class: 'mini-score-val' }, t('c.shared', { n: Number(nb.shared) })),

@@ -69,15 +69,16 @@ if (STEERABLE) {
 }
 
 // A frame may not let the page open tabs (sandboxed without allow-popups): a link to a new tab would
-// do nothing at all there.  In a frame such links open through openTab, which says so when no tab
-// opens and offers the address to copy.  (Links that need the API key prevent the default themselves.)
+// do nothing at all there.  In a frame such links open through openTab, which says so right at the
+// link when no tab opens and offers the address to copy.  (Links that need the API key prevent the
+// default themselves.)
 if (inFrame()) {
   document.addEventListener('click', (ev) => {
     if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
     const a = ev.target instanceof Element ? ev.target.closest('a[href]') : null;
     if (!(a instanceof HTMLAnchorElement) || a.target !== '_blank' || a.hasAttribute('download')) return;
     ev.preventDefault();
-    openTab(a.href);
+    openTab(a.href, { anchor: a });
   });
 }
 

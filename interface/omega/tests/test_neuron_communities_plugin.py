@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import random
 import re
 import sys
 import types
@@ -702,8 +703,13 @@ COVERAGE = (
 )
 
 
-def _paged(plugin, monkeypatch, hits, notes=(), echo=None):
-    """Answer /api/v1/search like the interface: the page at the offset asked for, with ``notes``."""
+def _paged(plugin, monkeypatch, hits, notes=(), echo=None, shuffled=False):
+    """Answer /api/v1/search like the interface: the page at the offset asked for, with ``notes``.
+
+    ``shuffled``: like sort:random, the order of the seed the query names (the last seed:), and without
+    one a newly drawn seed and order on every call, which the answer echoes.
+    """
+    drawn = iter(range(1000, 2000))
 
     def fetch(url, headers):
         parts = urllib.parse.urlsplit(url)
@@ -711,10 +717,16 @@ def _paged(plugin, monkeypatch, hits, notes=(), echo=None):
             return ROUTES["/api/v1/info"]
         asked = dict(urllib.parse.parse_qsl(parts.query))
         offset, limit = int(asked["offset"]), int(asked["limit"])
-        page = hits[offset : offset + limit]
+        order, said = hits, dict(echo or {})
+        if shuffled:
+            seeds = re.findall(r"(?:^|\s)seed:(\d+)", asked["q"])
+            seed = int(seeds[-1]) if seeds else next(drawn)
+            order = random.Random(seed).sample(hits, len(hits))
+            said.update(sort="random", seed=seed)
+        page = order[offset : offset + limit]
         end = offset + len(page)
         return {
-            "query": dict(echo or {}, q=asked["q"]),
+            "query": dict(said, q=asked["q"]),
             "total": len(hits),
             "offset": offset,
             "limit": limit,
@@ -805,6 +817,52 @@ def test_a_note_that_does_not_fit_even_cut_is_counted(plugin, seen, monkeypatch)
     ]
 
 
+def test_an_answer_without_lines_keeps_to_ncmaxchars_too(plugin, monkeypatch):
+    # Before: with no hit line the notes were never measured against the budget: a search without hits and its
+    # coverage notes came to 581 characters at ncMaxChars=500 (three notes: 826), an empty nc-similar to 510.
+    seed = "random order, seed 7; add seed:7 to the query to page through or repeat this order"
+    notes = [COVERAGE, COVERAGE.replace("prompt search", "neuron filters"), seed]
+    _paged(plugin, monkeypatch, [], notes=notes)
+    for query in (
+        "election neuron:L6:887 in:prompts",
+        "zzzzqqq neuron:L6:887 in:prompts sort:random " + "x" * 90,
+    ):
+        out = plugin.search(query, max_chars="500")
+        lines = out.splitlines()
+        assert len(out) <= 500 and lines[0].startswith("NC-SEARCH q=") and lines[-1] == plugin.FOOTER, out
+        assert any(line.startswith("Hinweis: ") for line in lines)  # cut or counted, never dropped
+    out = plugin._fit(
+        'NC-SEARCH q="zzz" treffer=0 seite=1', [], 500, plugin.FOOTER, ["Hinweis: " + "n " * 120] * 3
+    )
+    assert len(out) <= 500 and [line[:12] for line in out.splitlines()[1:-1]] == ["Hinweis: n n"] * 3
+    why = "the text has no word the labels hold; " + "x " * 120
+
+    def fetch(url, headers):
+        if "/api/v1/similar" in url:
+            return plugin.Noted([], why)
+        return {"release_id": "r1", "source": "goodfire"}
+
+    monkeypatch.setattr(plugin, "_fetch", fetch)
+    out = plugin.similar("plural nouns and verbs " * 21, max_chars="500")
+    assert len(out) <= 500 and out.splitlines()[1].startswith("Hinweis: the text has no word"), out
+
+
+def test_when_nothing_else_fits_the_notes_are_counted_and_the_head_gives_way(plugin):
+    # Before: the last resort kept the head whole and reserved no room for the line that counts the hits left
+    # out (523 characters at 500), and dropped the notes without a word.
+    head = "NC-SEARCH " + "h" * 240
+    lines = [f"{300000 + i} | " + "w" * 148 for i in range(8)]
+    footer = plugin.local_footer("a" * 64)
+    out = plugin._fit(head, lines, 500, footer, ["Hinweis: " + "n " * 100])
+    shown = out.splitlines()
+    assert len(out) <= 500, len(out)
+    assert shown[0].startswith("NC-SEARCH hhh") and shown[1].startswith("300000 | www")
+    assert shown[2] == "… und 7 weitere Zeilen." and shown[-1] == " ".join(footer.split())
+    assert shown[3] == "Hinweis: 1 Hinweis der Schnittstelle ausgelassen, um ncMaxChars einzuhalten."
+    alone = plugin._fit(head, lines[:1], 500, footer, ["Hinweis: " + "n " * 100] * 3)
+    assert len(alone) <= 500 and alone.splitlines()[1].startswith("300000 | www")
+
+
 def test_one_line_left_out_is_one_line(plugin):
     assert plugin._more_lines(3, 1) == "… und 1 weitere Zeile."
     assert plugin._more_lines(3, 2) == "… und 2 weitere Zeilen."
@@ -821,9 +879,20 @@ def test_a_random_order_goes_on_with_its_seed(plugin, monkeypatch):
         r"… und \d+ weitere Treffer: weiter mit ab:\d+ seed:4242\.",
         cut[-2] if cut[-2].startswith("…") else cut[-3],
     )
-    # a seed the query names already stays there
-    assert plugin.search("plural sort:random seed:4242").splitlines()[0].endswith("(weiter mit seite:2)")
-    assert _walk(plugin, "plural sort:random", 600) == [str(300000 + i) for i in range(13)]
+    # also when the query names the seed already (before: "(weiter mit seite:2)", and an agent that added the
+    # continuation to its first query got a new order from the third page on)
+    head = plugin.search("plural sort:random seed:4242").splitlines()[0]
+    assert head.endswith("(weiter mit seite:2 seed:4242)")
+
+
+@pytest.mark.parametrize("max_chars", [500, 600, 1000, 4000])
+def test_every_continuation_of_a_random_order_names_its_seed(plugin, monkeypatch, max_chars):
+    # The fake draws a new order on every call without a seed, as the interface does: a walk that adds each
+    # continuation to the first query (as _walk does) sees every hit once only if each names the seed.
+    hits = [{"community": dict(C1, id=str(300000 + i))} for i in range(29)]
+    _paged(plugin, monkeypatch, hits, shuffled=True)
+    seen = _walk(plugin, "plural sort:random", max_chars)
+    assert sorted(seen) == [str(300000 + i) for i in range(29)]
 
 
 def test_lines_name_the_whole_community_where_it_reaches_further(plugin):

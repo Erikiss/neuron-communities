@@ -322,6 +322,19 @@ def _job(job: dict[str, Any], *, errors: int, more: str = "ask for this job by j
     return job
 
 
+#: The fields of a single mirror job, most telling first: a budget too small for all of them drops fields from
+#: the end, so the timestamps and the report go before why a failed job failed (``error``).
+_JOB_FIRST = ("id", "state", "error", "label", "progress", "communities", "files_to_fetch", "files_done")
+
+
+def _job_alone(job: dict[str, Any]) -> dict[str, Any]:
+    """A job asked for by its id, its fields in the order of :data:`_JOB_FIRST` (the others after them)."""
+    return {
+        **{k: job[k] for k in _JOB_FIRST if k in job},
+        **{k: v for k, v in job.items() if k not in _JOB_FIRST},
+    }
+
+
 def _job_line(job: dict[str, Any]) -> dict[str, Any]:
     """A mirror job in short, for a list that has no room for whole jobs: what to ask for it by."""
     return {
@@ -454,26 +467,33 @@ def _first_hit_alone(
     """A page of search hits cut down to its first hit, for a budget too small for one hit next to its notes.
 
     What goes first: the snippet and the matched prompts of the hit, then the class counts, then length of
-    texts and notes.  ``next_offset`` always moves on (``offset + 1``); if not even the short hit fits, the
-    answer names its id (for get_community) and skips it.
+    texts, then notes: as many as fit, each as long as fits (whole, else cut to 160, 120 or 80 characters),
+    the coverage notes before the note on the random seed (they qualify the total; the seed stays in
+    ``seed`` and in the step to the next page).  ``next_offset`` always moves on (``offset + 1``); if not
+    even the short hit fits, the answer names its id (for get_community) and skips it.
     """
     nxt = offset + 1 if offset + 1 < total else None
     keep_seed = f" and seed:{seed} in the query" if seed is not None else ""
     step = f"continue with offset={nxt}{keep_seed}" if nxt is not None else "this was the last hit"
     first = {k: v for k, v in hits[0].items() if k not in ("snippet", "prompts_matched")}
-    said = f"only the first of the {len(hits)} hits on this page fits max_chars={budget}, in short; {step}"
+    if len(hits) == 1:
+        said = f"the only hit on this page fits max_chars={budget} only in short; {step}"
+    else:
+        said = (
+            f"only the first of the {len(hits)} hits on this page fits max_chars={budget}, in short; {step}"
+        )
     room = budget - _notice_size(notice)
     head: dict[str, Any] = {"total": total, "next_offset": nxt}
     if seed is not None:
         head["seed"] = seed
-    short_notes = [_cut(n, 160) for n in notes]
-    for limit, with_classes, kept_notes in (
-        (80, True, notes),
-        (80, False, notes),
-        (40, False, notes),
-        (40, False, short_notes),
-        (40, False, []),
-    ):
+    ranked = sorted(notes, key=lambda n: seed is not None and f"seed:{seed}" in n)  # stable: else in order
+    attempts: list[tuple[int, bool, list[str]]] = [(80, True, ranked), (80, False, ranked)]
+    for count in range(len(ranked), 0, -1):
+        attempts += [
+            (40, False, [_cut(n, cut) if cut else n for n in ranked[:count]]) for cut in (0, 160, 120, 80)
+        ]
+    attempts.append((40, False, []))
+    for limit, with_classes, kept_notes in attempts:
         out = {**head, "hits": [_shorten(first, limit)]}
         if with_classes and classes:
             out["classes"] = classes
@@ -536,6 +556,16 @@ def _whole(c: CommunitySummary) -> dict[str, Any]:
     return {**_summary(c), "all_neurons": t.n_neurons, "all_layers": layers}
 
 
+def _hit(c: CommunitySummary) -> dict[str, Any]:
+    """A search hit: :func:`_summary`, and the whole community (``all_neurons``, ``all_layers``) where it
+    reaches further than its main span: a hit found by a neuron outside its main span then still shows the
+    layer of that neuron."""
+    whole = _whole(c)
+    if whole["all_neurons"] == whole["neurons"] and whole["all_layers"] in (whole["layers"], "?"):
+        return _summary(c)
+    return whole
+
+
 def _fit_detail(
     detail: CommunityDetail, budget: int, sections: list[str] | None, max_prompts: int, label: str = ""
 ) -> str:
@@ -544,8 +574,8 @@ def _fit_detail(
     ``label`` names the budget in the note (default ``max_chars=<budget>``).
     """
     label = label or f"max_chars={budget}"
-    # gfm=False: the text of the release exactly (no word joiners in its addresses), so that an agent's quote
-    # of it is the release's text and finds it again
+    # gfm=False: no word joiners in the addresses of the release's text, so that an agent's quote of it finds
+    # it again (the backslashes before Markdown's special characters are ignored by a query as well)
     text = community_markdown(detail, sections=sections, max_prompts=max_prompts, gfm=False)
     if len(text) <= budget:
         return text
@@ -711,10 +741,10 @@ def build_server(nc: Communities) -> MCPServer:
           has:detail  in:prompts (also search prompt texts of mirrored ones)
         sort: relevance | prompts | neurons | layers | layer | nec | suff | gamma | name | id | random
           (random: the answer names its seed; keep seed:N in the query while paging, or every page is
-          shuffled anew and repeats or misses communities)
-        Returns hits (id, name, class, size, main span, prompts explained, median KL) with ids for
-        get_community, the total count, next_offset for paging, seed (sort random), and class counts over
-        all matches.
+          shuffled anew and repeats or misses communities; seed:N with no other sort means random)
+        Returns hits (id, name, class, neurons and layers of the main span, all_neurons and all_layers of the
+        whole community where it reaches further, prompts explained, median KL) with ids for get_community,
+        the total count, next_offset for paging, seed (sort random), and class counts over all matches.
         max_chars: length budget of the answer (at least 1,000); long texts are cut first, then the page is
           shortened (next_offset then continues right after the last entry returned; a page keeps at least
           its first hit, in short if need be).
@@ -727,7 +757,7 @@ def build_server(nc: Communities) -> MCPServer:
             res = nc.search(SearchQuery(q=query, limit=limit, offset=offset, sort=sort))
             hits = []
             for h in res.hits:
-                item = _summary(h.community)
+                item = _hit(h.community)
                 if h.snippet and (not h.matched or h.matched[0] != "name"):
                     item["snippet"] = h.snippet
                 if h.prompts:
@@ -770,7 +800,8 @@ def build_server(nc: Communities) -> MCPServer:
     async def batch_search(
         queries: list[str], limit: int = 5, max_chars: int = _DEFAULT_MAX_CHARS
     ) -> dict[str, Any]:
-        """Run several searches at once (same query syntax as search_communities); one result list per query.
+        """Run several searches at once (same query syntax and hits as search_communities); one result list per
+        query.
 
         max_chars: length budget of the whole answer (at least 1,000); when it is too small, every query keeps
         fewer hits (its total still tells how many there are), and if one hit each is still too much, the last
@@ -795,7 +826,7 @@ def build_server(nc: Communities) -> MCPServer:
                 {
                     "query": q,
                     "total": r.total,
-                    "hits": [_summary(h.community) for h in r.hits],
+                    "hits": [_hit(h.community) for h in r.hits],
                     **({"notes": r.notes} if r.notes else {}),
                 }
                 for q, r in zip(queries, results, strict=True)
@@ -1130,7 +1161,8 @@ def build_server(nc: Communities) -> MCPServer:
         """How much is mirrored, and the progress of mirror jobs (one job with `job_id`, else all, newest first;
         the list shows the first 3 errors of each job, a single job up to 20).
         max_chars: length budget of the answer (at least 1,000); when whole jobs do not fit, the list shows each
-        job in short (id, state, label, progress), and when older jobs are left out, a note says so.
+        job in short (id, state, label, progress), and when older jobs are left out, a note says so; a single
+        job gives up its report and timestamps before its id, state, error (why it failed), label and progress.
         """
 
         def work() -> dict[str, Any]:
@@ -1142,7 +1174,9 @@ def build_server(nc: Communities) -> MCPServer:
                 if job is None:
                     raise ValueError(f"no mirror job {_cut(str(job_id), 40)!r}")
                 for errors in (20, 5, 1, 0):  # fewer errors listed rather than the whole job cut away
-                    out["job"] = _job(job.as_dict(), errors=errors, more="raise max_chars to see more")
+                    out["job"] = _job_alone(
+                        _job(job.as_dict(), errors=errors, more="raise max_chars to see more")
+                    )
                     if _size({**out, "job": _shorten(out["job"], 200)}) <= room:
                         break
                 return _answer(out, budget, [("job", "fields of the job")], notice=JOB_NOTICE)

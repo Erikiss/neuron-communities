@@ -341,7 +341,10 @@ def test_a_directory_this_server_may_not_enter_is_storage_trouble(built, tmp_pat
             with serve(nc) as client:
                 r = client.get("/api/v1/communities/4")
                 assert (r.status_code, r.json()["error"]) == (503, "storage")
-                assert client.get("/healthz").status_code == 200
+                # The index loads, but not the details the warm-up reads: no data route can answer, so the
+                # health check fails as well (README, 503 storage).
+                health = client.get("/healthz")
+                assert (health.status_code, health.json()["error"]) == (503, "storage")
         finally:
             nc.close()
     finally:
@@ -542,21 +545,40 @@ def test_the_command_line_never_prints_the_control_codes_of_a_release(built, tmp
     assert check.exit_code == 1 and "communities/4.json: name holds control characters" in check.stderr
 
 
-def test_an_export_redirected_into_a_file_keeps_every_byte(built, tmp_path):
+@pytest.mark.parametrize(
+    ("fmt", "kept", "piped_as"),
+    [
+        ("csv", ESCAPES, "Plural ⟨U+001B⟩[2K"),
+        ("ndjson", "\x9d\x90", "\\u009d\\u0090"),  # JSON itself escapes C0 codes; C1 codes stay as they are
+        ("md", "\x9d\x90", "⟨U+009D⟩⟨U+0090⟩"),
+    ],
+)
+def test_an_export_redirected_into_a_file_keeps_every_byte(built, tmp_path, fmt, kept, piped_as):
     """`export > FILE` is a file like -o FILE: the text of the release as it is, control codes included."""
+    # Before: NDJSON on stdout always had \u escapes, also in a file: `> FILE` and -o FILE differed.
     release = crafted(built, tmp_path)
     env = {k: v for k, v in os.environ.items() if not k.startswith("NC_")}
     env.update(NC_DATA_DIR=str(tmp_path / "data"), NC_LOCAL_RELEASE=str(release), NC_OFFLINE="1")
-    run = [sys.executable, "-c", "from nc_interface.cli import app; app()", "export", "Plural"]
-    exported = tmp_path / "redirected.csv"
+    run = [sys.executable, "-c", "from nc_interface.cli import app; app()", "export", "Plural", "-f", fmt]
+    run += ["--details"] if fmt != "csv" else []
+    exported, written = tmp_path / f"redirected.{fmt}", tmp_path / f"written.{fmt}"
     with exported.open("wb") as stdout:
         done = subprocess.run(run, stdout=stdout, stderr=subprocess.PIPE, text=True, env=env, timeout=120)
     assert done.returncode == 0, done.stderr
-    assert ESCAPES in exported.read_text(encoding="utf-8")
+    assert kept in exported.read_text(encoding="utf-8")
+    to_file = subprocess.run([*run, "-o", str(written)], capture_output=True, text=True, env=env, timeout=120)
+    assert to_file.returncode == 0, to_file.stderr
+    assert exported.read_bytes() == written.read_bytes()  # byte for byte
     # the same export into a pipe (| head, | cat) shows the codes instead of sending them on
     piped = subprocess.run(run, capture_output=True, text=True, env=env, timeout=120)
     assert piped.returncode == 0, piped.stderr
-    assert "Plural ⟨U+001B⟩[2K" in piped.stdout and "\x1b" not in piped.stdout and "\x07" not in piped.stdout
+    assert piped_as in piped.stdout
+    for code in ("\x1b", "\x07", "\x9d", "\x90"):
+        assert code not in piped.stdout, code
+    if fmt == "ndjson":  # the same JSON, written with escapes
+        assert [json.loads(line) for line in piped.stdout.splitlines()] == [
+            json.loads(line) for line in exported.read_text(encoding="utf-8").splitlines()
+        ]
 
 
 def test_a_manifest_with_control_codes_is_refused(built, tmp_path, no_http):

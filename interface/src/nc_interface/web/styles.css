@@ -305,8 +305,10 @@ kbd,
 
 /* index.html's note for a page whose scripts did not run.  boot.js marks the page (.js) before the
    first paint and app.js removes the note first thing: while the scripts load, it takes no room and
-   stays out of sight; should they never run (a module the browser refused or could not load), it
-   shows after a while.  Without scripting it stays hidden: the noscript note says what to do. */
+   stays out of sight.  boot.js shows it when they failed (.boot-failed: DOMContentLoaded came, and
+   the note is still there) or when they take long (.boot-slow: 8 s without DOMContentLoaded, a
+   module that does not arrive); then its first sentence says so instead.  Without scripting it
+   stays hidden: the noscript note says what to do. */
 .boot-fallback {
   max-width: 720px;
   margin: 24px auto;
@@ -317,16 +319,22 @@ kbd,
   max-height: 0;
   overflow: hidden;
   margin: 0 auto;
-  animation: boot-fallback 0s 8s forwards;
 }
 
-@keyframes boot-fallback {
-  to {
-    visibility: visible;
-    max-height: none;
-    overflow: visible;
-    margin: 24px auto;
-  }
+.js.boot-failed .boot-fallback,
+.js.boot-slow .boot-fallback {
+  visibility: visible;
+  max-height: none;
+  overflow: visible;
+  margin: 24px auto;
+}
+
+.boot-slow:not(.boot-failed) .boot-slow-text {
+  display: inline;
+}
+
+.boot-slow:not(.boot-failed) .boot-failed-text {
+  display: none;
 }
 
 @media (scripting: none) {
@@ -545,7 +553,8 @@ mark {
   color: var(--ink-2);
 }
 
-.btn:disabled {
+.btn:disabled,
+.btn[aria-disabled="true"] {
   opacity: 0.55;
   cursor: not-allowed;
 }
@@ -1392,6 +1401,12 @@ kbd {
   align-items: flex-start;
 }
 
+/* ... right at the link or button it is about (ui.js stickyNote sets left and top) */
+.toast-at {
+  position: absolute;
+  z-index: 1000;
+}
+
 .toast-body {
   display: grid;
   gap: 8px;
@@ -1404,12 +1419,13 @@ kbd {
 
 .toast-row {
   display: flex;
+  flex-wrap: wrap; /* a narrow screen: the button goes below the address, which keeps a usable width */
   gap: 6px;
   align-items: center;
 }
 
 .toast-address {
-  flex: 1;
+  flex: 1 1 10rem;
   min-width: 0;
   font-family: var(--mono);
   font-size: 0.78rem;
@@ -2773,11 +2789,6 @@ kbd {
     transition: none !important;
     scroll-behavior: auto !important;
   }
-
-  /* no motion: it only shows index.html's note for a page whose scripts did not run */
-  .js .boot-fallback {
-    animation: boot-fallback 0s 8s forwards !important;
-  }
 }
 
 @media (forced-colors: active) {
@@ -2828,6 +2839,7 @@ kbd {
   .notice-actions,
   .key-box,
   .toasts,
+  .toast-sticky,
   .tooltip,
   .popover {
     display: none !important;

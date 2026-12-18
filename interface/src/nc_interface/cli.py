@@ -435,7 +435,10 @@ def search(
     shown = f"{res.offset + 1}–{res.offset + len(res.hits)} of " if res.hits else ""
     out.print(
         _table(
-            [h.community for h in res.hits], title=f"{shown}{res.total:,} communities for {query or '(all)'}"
+            [h.community for h in res.hits],
+            title=f"{shown}{res.total:,} communities for {query or '(all)'}",
+            # a community found by a neuron may hold it outside its main span: show the whole community too
+            whole=bool(res.query.neurons),
         )
     )
     for h in res.hits:
@@ -644,7 +647,8 @@ def export(
 
     CSV cells that a spreadsheet would compute (starting with = + - @ or a tab) start with an apostrophe.
     -o FILE and stdout sent into a file (> FILE) get the text as it is; a terminal or a pipe gets its
-    control characters made visible (NDJSON: the same JSON with \\u escapes).
+    control characters made visible (NDJSON: the same JSON with \\u escapes). For the text as it is in a
+    pipe to another program, use -o /dev/stdout (Linux, macOS).
     """
     from . import render
 
@@ -657,10 +661,11 @@ def export(
             output.parent.mkdir(parents=True, exist_ok=True)
         stream = open(output, "w", encoding="utf-8") if output else sys.stdout  # noqa: SIM115
         write = stream.write  # a file gets every byte as it is (-o FILE, or stdout sent to a file)
-        if not output and fmt == "ndjson":
-            write = lambda text: sys.stdout.write(_json_safe(text))  # noqa: E731 - the same JSON
-        elif not output and not _regular_file(sys.stdout):  # a terminal, or a pipe (| head) that ends in one
-            write = lambda text: sys.stdout.write(terminal_safe(text))  # noqa: E731
+        if not output and not _regular_file(sys.stdout):  # a terminal, or a pipe (| head) that ends in one
+            if fmt == "ndjson":
+                write = lambda text: sys.stdout.write(_json_safe(text))  # noqa: E731 - the same JSON
+            else:
+                write = lambda text: sys.stdout.write(terminal_safe(text))  # noqa: E731
         n = 0
         summary_only: dict[str, str] = {}  # with --details: community -> why its detail is not in the export
         try:
@@ -752,6 +757,12 @@ def mirror(
             return
         if nc.settings.offline:
             raise _fail("offline (--offline / NC_OFFLINE=1): nothing can be downloaded")
+        if getattr(nc.source, "read_only", False):
+            # nothing downloaded could be stored: refused before the first request, not after each file
+            raise _fail(
+                f"the mirror in {nc.settings.data_dir} is read-only for this process: nothing downloaded could "
+                "be kept; mirror into a directory it may write (--data-dir / NC_DATA_DIR)"
+            )
         rate = nc.settings.requests_per_second  # above 0: Settings refuses anything else
         seconds = est["files_to_fetch"] / rate
         duration = f"{seconds / 60:,.0f} min" if seconds >= 90 else f"{max(1, round(seconds))} s"
@@ -819,6 +830,7 @@ def status(as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
         return
     per_job = data.pop("max_per_job", None)
     allowed = data.pop("allowed", None)
+    refusal = data.pop("refusal", None)
     for key, value in data.items():
         if value is None:  # e.g. the release URL of a local release (JSON keeps it as null)
             continue
@@ -829,11 +841,7 @@ def status(as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
         if local:
             jobs = "none (a local release has nothing to download)"
         else:
-            jobs = (
-                f"at most {per_job:,} communities per job"
-                if allowed
-                else "none (NC_ALLOW_MIRROR=0, or offline)"
-            )
+            jobs = f"at most {per_job:,} communities per job" if allowed else f"none: {refusal or 'refused'}"
         out.print(_text(f"{'API/MCP jobs':>16}: {jobs}"))
 
 
@@ -966,7 +974,8 @@ def local_build(
         typer.Option(
             "--tokenizer",
             help="tokenizer.json of the model (or a directory holding one) to show the prompts as text; "
-            "needs the package tokenizers. Without it the prompts show token ids.",
+            "needs the package tokenizers 0.x (pip install 'tokenizers>=0.15,<1'). Without it the prompts show "
+            "token ids.",
         ),
     ] = None,
     dataset_root: Annotated[

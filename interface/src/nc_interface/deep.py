@@ -337,6 +337,11 @@ class DeepIndex:
         return self._prompts.get(cid, [])
 
     @property
+    def loaded(self) -> bool:
+        """The summaries are in line with the mirror (:meth:`load` ran to its end)."""
+        return self._loaded
+
+    @property
     def prompts_loaded(self) -> bool:
         return self._prompts_loaded
 

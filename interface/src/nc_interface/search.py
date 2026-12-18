@@ -29,7 +29,8 @@ Query syntax (the search box of the web page, ``GET /api/v1/search?q=…``, the
 ``in:prompts``              also search the prompt texts of mirrored communities
 ``in:labels``               the default: the labels, with the example prompt of the index
 ``sort:prompts``            relevance, prompts, neurons, layers, layer, nec, suff, gamma, name, id, random
-``seed:7``                  the order of ``sort:random``; without it a seed is drawn and named in the notes
+``seed:7``                  the order of ``sort:random`` (alone, it means ``sort:random``); without it a
+                            seed is drawn and named in the notes
 ``match:substring``         how bare terms match: words (default), substring or regex
 ==========================  ===========================================================
 
@@ -46,7 +47,8 @@ class (every neuron named, by contrast, must be in the community).  ``match:`` a
 wherever it stands; a regular expression matches the original text (ignoring case only), words, phrases
 and substrings match without accents and case.  The word joiners that Markdown for GFM views puts into
 addresses (U+2060) mean nothing in a query.  ``sort:random`` without ``seed:`` shuffles anew on every call:
-to page through one random order, keep the seed the first page names in the query.
+to page through one random order, keep the seed the first page names in the query (``seed:N`` with no other
+sort means ``sort:random``; next to another sort it orders nothing, and the notes say so).
 
 Limits keep every search cheap: a query has at most 1,000 characters and 64 different terms, a filter
 value at most 200 characters, and the regular expressions of one search (of a whole batch of
@@ -70,7 +72,15 @@ from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal
 
 import regex
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from .models import CommunitySummary, NeuronRef, as_gamma, fmt_gamma, parse_neuron
 
@@ -133,6 +143,14 @@ MAX_REGEX_UNROLL = 2000
 DEFAULT_REGEX_SECONDS = 2.0
 
 _Value = Annotated[str, Field(max_length=MAX_VALUE_CHARS)]
+#: How each list of a request body is written, for the message when it holds blank items only.
+_LIST_EXAMPLES = {
+    "ids": '["228121", "213330"]',
+    "classes": '["grammar", "topic"]',
+    "exclude_classes": '["topic"]',
+    "neurons": '["L2:1857"]',
+    "scopes": '["prompts"]',
+}
 
 #: Structured lower / upper bounds that must not be reversed.
 _RANGES = (
@@ -211,6 +229,22 @@ class SearchQuery(BaseModel):
     #: Order of ``sort=random``; without one the search draws a seed and names it in its notes.
     seed: int | None = None
     facets: bool = True
+    #: Each bound of a range as an inline filter wrote it (``min_nec`` -> ``>1.5``), for messages: ``>1.5``
+    #: reads as the float right after 1.5, which prints otherwise.  Not part of the request or its echo.
+    _spelled: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    @field_validator("ids", "classes", "exclude_classes", "neurons", "scopes")
+    @classmethod
+    def _items(cls, v: list[str] | None, info: ValidationInfo) -> list[str] | None:
+        """Items without surrounding spaces, blank ones left out.  A list of blank items only names nothing
+        and is refused, as ``class:,`` is (read as no filter, it would widen the search to everything); an
+        empty list counts as not given."""
+        if not v:
+            return v
+        items = [s.strip() for s in v if s.strip()]
+        if not items:
+            raise ValueError(f"no value given (e.g. {_LIST_EXAMPLES[info.field_name or '']})")
+        return items
 
     @field_validator("gammas")
     @classmethod
@@ -324,6 +358,11 @@ _WORD = re.compile(r"\w+", re.UNICODE)
 #: the addresses of the data for GFM views, and the zero width no-break space (U+FEFF).  Matching ignores
 #: them in the data and in a query, so a phrase copied from such Markdown still finds its text.
 _JOINERS = re.compile("[\u2060\ufeff]")
+#: A character that the Markdown of this project escapes in the text of the data (``\&``, ``\_``, ``\$``; see
+#: ``render._MD_SPECIAL``).  A word or phrase of the query that holds such escapes also matches without
+#: them, so that a phrase quoted from that Markdown (MCP, ``format=md``) still finds its text; the form as
+#: written matches too, for data that holds the backslash itself (LaTeX in the prompts: ``a \\ b``).
+_MD_ESCAPED = re.compile(r"\\([\\`*_\[\]<>|#&~$])")
 
 
 def fold(text: str) -> str:
@@ -520,10 +559,26 @@ def _bounds(value: str, name: str, cast: Callable[[str], Any] = int) -> tuple[An
     return lo, hi
 
 
+def _spelling(value: str) -> tuple[str | None, str | None]:
+    """The two sides of a range filter as written (``>5e-324`` -> (``>5e-324``, None), ``1.5..3`` ->
+    (``>=1.5``, ``<=3``), ``4`` -> (``>=4``, ``<=4``)), for messages; call it on a value :func:`_bounds` read."""
+    v = value.strip()
+    for op in (">=", "<=", ">", "<", "="):
+        if v.startswith(op):
+            x = v[len(op) :].strip()
+            if op == "=":
+                return f">={x}", f"<={x}"
+            return (f"{op}{x}", None) if op.startswith(">") else (None, f"{op}{x}")
+    sides = _split_range(v)
+    if sides is None:
+        return f">={v}", f"<={v}"
+    return (f">={sides[0]}" if sides[0] else None), (f"<={sides[1]}" if sides[1] else None)
+
+
 def _fmt_bound(x: Any) -> str:
     """A bound as written in a query: ``2``, ``1.5``, ``0.1`` (the shortest form that reads back the same)."""
     if isinstance(x, float):
-        text = repr(x)
+        text = repr(x + 0.0)  # + 0.0: -0.0 is 0
         return text[:-2] if text.endswith(".0") else text
     return str(x)
 
@@ -541,15 +596,16 @@ def _fmt_side(x: Any, inclusive: str, strict: str, towards: float) -> str:
     return f"{inclusive}{_fmt_bound(x)}"
 
 
-def _fmt_range(lo: Any, hi: Any) -> str:
-    """A range as a filter value: ``4``, ``4..16``, ``>=4``, ``<=16``, ``>1.5`` or ``>1.5 <3`` (strict ends)."""
-    low = _fmt_side(lo, ">=", ">", -math.inf) if lo is not None else None
-    high = _fmt_side(hi, "<=", "<", math.inf) if hi is not None else None
+def _fmt_range(lo: Any, hi: Any, spelled: tuple[str | None, str | None] = (None, None)) -> str:
+    """A range as a filter value: ``4``, ``4..16``, ``>=4``, ``<=16``, ``>1.5`` or ``>1.5 <3`` (strict ends).
+
+    ``spelled`` holds the sides as a filter wrote them (:func:`_spelling`); the others are written anew.
+    """
+    low = (spelled[0] or _fmt_side(lo, ">=", ">", -math.inf)) if lo is not None else None
+    high = (spelled[1] or _fmt_side(hi, "<=", "<", math.inf)) if hi is not None else None
     if low is not None and high is not None:
-        if lo == hi:
-            return _fmt_bound(lo)
         if low.startswith(">=") and high.startswith("<="):
-            return f"{low[2:]}..{high[2:]}"
+            return low[2:] if lo == hi and low[2:] == high[2:] else f"{low[2:]}..{high[2:]}"
         return f"{low} {high}"
     return low or high or ""
 
@@ -558,31 +614,42 @@ def _narrow(
     q: SearchQuery,
     low: str,
     high: str,
+    value: str,
     bounds: tuple[Any, Any],
     what: str,
     empty: str = "every bound must hold, so nothing could match",
 ) -> None:
-    """Intersect the range ``low``..``high`` of ``q`` with ``bounds`` (from the filter ``what``).
+    """Intersect the range ``low``..``high`` of ``q`` with ``bounds`` (read from ``value`` of the filter
+    ``what``).
 
     A second bound of the same range (``neurons:>=4 neurons:<=16``) or an inline filter next to a structured
     field (``min_neurons=4`` with ``neurons:<=16``) narrows the range; it never replaces the earlier bound.
-    Bounds with nothing in common are an error, not an empty result.  (For ``layer:``, which keeps main spans
-    that touch the layers, the intersection is exact too: a span touches both ranges exactly when it touches
-    their common part; two ranges without a common part are refused rather than read as "spans both".)
+    Bounds with nothing in common are an error, not an empty result, which names the earlier bounds as they
+    were written.  (For ``layer:``, which keeps main spans that touch the layers, the intersection is exact
+    too: a span touches both ranges exactly when it touches their common part; two ranges without a common
+    part are refused rather than read as "spans both".)
     """
     lo, hi = bounds
     old_lo, old_hi = getattr(q, low), getattr(q, high)
-    if old_lo is not None and (lo is None or old_lo > lo):
-        lo = old_lo
-    if old_hi is not None and (hi is None or old_hi < hi):
-        hi = old_hi
-    if lo is not None and hi is not None and lo > hi:
+    take_lo = lo is not None and (old_lo is None or lo >= old_lo)
+    take_hi = hi is not None and (old_hi is None or hi <= old_hi)
+    new_lo, new_hi = (lo if take_lo else old_lo), (hi if take_hi else old_hi)
+    if new_lo is not None and new_hi is not None and new_lo > new_hi:
         raise ValueError(
             f"{what} has nothing in common with the other bounds of this search "
-            f"({_fmt_range(old_lo, old_hi)}); {empty}"
+            f"({_fmt_range(old_lo, old_hi, _spelled_as(q, low, high))}); {empty}"
         )
-    setattr(q, low, lo)
-    setattr(q, high, hi)
+    spelling = _spelling(value)
+    for name, taken, side in ((low, take_lo, spelling[0]), (high, take_hi, spelling[1])):
+        if taken and side:
+            q._spelled[name] = side
+    setattr(q, low, new_lo)
+    setattr(q, high, new_hi)
+
+
+def _spelled_as(q: SearchQuery, low: str, high: str) -> tuple[str | None, str | None]:
+    """The bounds ``low`` and ``high`` of ``q`` as inline filters wrote them (None: not by a filter)."""
+    return q._spelled.get(low), q._spelled.get(high)
 
 
 def _agree(q: SearchQuery, field_name: str, value: bool, what: str, spelled: tuple[str, str]) -> None:
@@ -733,33 +800,35 @@ def apply_filter(
     elif key == "gamma":
         _extend(q, "gammas", _gamma_list(val, "gamma"))
     elif key in ("neurons", "size"):
-        _narrow(q, "min_neurons", "max_neurons", _bounds(val, key), f"{key}:{val}")
+        _narrow(q, "min_neurons", "max_neurons", val, _bounds(val, key), f"{key}:{val}")
     elif key == "layers":
-        _narrow(q, "min_layers", "max_layers", _bounds(val, key), f"{key}:{val}")
+        _narrow(q, "min_layers", "max_layers", val, _bounds(val, key), f"{key}:{val}")
     elif key in ("layer", "span"):
         within = key == "span"
         bounds = _bounds(val, key)
         if (q.layer_from is not None or q.layer_to is not None) and q.span_within != within:
             raise ValueError(
                 f"{key}:{val} cannot be combined with {'layer:' if within else 'span:'} "
-                f"({_fmt_range(q.layer_from, q.layer_to)}): layer: keeps communities whose main span "
-                "touches the layers, span: those whose main span lies inside them; use one of the two"
+                f"({_fmt_range(q.layer_from, q.layer_to, _spelled_as(q, 'layer_from', 'layer_to'))}): layer: "
+                "keeps communities whose main span touches the layers, span: those whose main span lies inside "
+                "them; use one of the two"
             )
         q.span_within = within
         _narrow(
             q,
             "layer_from",
             "layer_to",
+            val,
             bounds,
             f"{key}:{val}",
             "every bound must hold, so nothing could match" if within else "write one layer: range",
         )
     elif key == "prompts":
-        _narrow(q, "min_prompts", "max_prompts", _bounds(val, key), f"{key}:{val}")
+        _narrow(q, "min_prompts", "max_prompts", val, _bounds(val, key), f"{key}:{val}")
     elif key == "nec":
-        _narrow(q, "min_nec", "max_nec", _bounds(val, key, float), f"{key}:{val}")
+        _narrow(q, "min_nec", "max_nec", val, _bounds(val, key, float), f"{key}:{val}")
     elif key == "suff":
-        _narrow(q, "min_suff", "max_suff", _bounds(val, key, float), f"{key}:{val}")
+        _narrow(q, "min_suff", "max_suff", val, _bounds(val, key, float), f"{key}:{val}")
     elif key == "curated":
         _agree(q, "curated", _yes(val, key), f"{key}:{val}", ("curated:yes", "curated:no"))
     elif key in ("has", "lacks"):
@@ -820,9 +889,12 @@ def parse_query(
     _apply_match(q, text)
     pending_or = False
     pending_not = False
+    counted: set[tuple[str, str]] = set()  # the terms as written (their unescaped forms are not counted)
+    sort_named = False  # the query text names its order (sort:…), even the default one
     for m in _TOKEN.finditer(text):
         neg_quote, quoted, bare = m.group(1), m.group(2), m.group(3)
         term: Term | None = None
+        plain: Term | None = None  # the term without Markdown's escapes, as an alternative
         if quoted is not None:
             folded = fold(quoted)
             if not folded:
@@ -830,9 +902,11 @@ def parse_query(
             if q.match == "regex":
                 term = Term(quoted, "regex", negate=bool(neg_quote))
             else:
-                term = Term(
-                    folded, "substring" if q.match == "substring" else "phrase", negate=bool(neg_quote)
-                )
+                kind = "substring" if q.match == "substring" else "phrase"
+                term = Term(folded, kind, negate=bool(neg_quote))
+                unescaped = fold(_MD_ESCAPED.sub(r"\1", quoted))
+                if unescaped and unescaped != folded:
+                    plain = Term(unescaped, kind, negate=bool(neg_quote))
         else:
             tok = bare
             if tok == "OR":
@@ -850,6 +924,7 @@ def parse_query(
                     continue  # applied to the whole query by _apply_match
                 if key.lower() in FILTER_KEYS:
                     apply_filter(q, key, val, class_id, negate=negate or bool(minus))
+                    sort_named = sort_named or key.lower() == "sort"
                     continue
                 if q.match != "regex" and _unknown_filter(key, val):
                     raise ValueError(
@@ -869,41 +944,62 @@ def parse_query(
                 negate, tok = True, tok[1:]
             if q.match == "regex":
                 term = Term(tok, "regex", negate)
-            elif q.match == "substring" or not _WORD.fullmatch(tok.rstrip("*")):
-                if tok.endswith("*") and _WORD.fullmatch(tok[:-1] or "-"):
-                    term = Term(fold(tok[:-1]), "prefix", negate)
-                else:
-                    term = Term(fold(tok), "substring", negate)
-            elif tok.endswith("*"):
-                term = Term(fold(tok[:-1]), "prefix", negate)
             else:
-                term = Term(fold(tok), "word", negate)
+                term = _bare_term(tok, q.match, negate)
+                unescaped = _MD_ESCAPED.sub(r"\1", tok)
+                if unescaped != tok:
+                    plain = _bare_term(unescaped, q.match, negate)
         if term is None or not term.text:
             continue
+        terms = [term] if plain is None or not plain.text or plain.key == term.key else [term, plain]
         if pending_not:
-            term.negate = True
+            for t in terms:
+                t.negate = True
             pending_not = False
+        counted.add(term.key)
         if term.negate:
-            parsed.excluded.append(term)
+            parsed.excluded.extend(terms)
             pending_or = False
             continue
         if pending_or and parsed.groups:
-            parsed.groups[-1].append(term)
+            parsed.groups[-1].extend(terms)
         else:
-            parsed.groups.append([term])
+            parsed.groups.append(terms)  # the unescaped form is an alternative: either may match
         pending_or = False
     _merge_repeats(parsed)
-    distinct = {t.key for g in parsed.groups for t in g} | {t.key for t in parsed.excluded}
-    if len(distinct) > MAX_TERMS:
+    if len(counted) > MAX_TERMS:
         raise ValueError(
-            f"the query has {len(distinct)} different search terms; at most {MAX_TERMS} are allowed"
+            f"the query has {len(counted)} different search terms; at most {MAX_TERMS} are allowed"
         )
+    if q.seed is not None and q.sort != "random":
+        if q.sort == "relevance" and not sort_named:
+            # A seed orders nothing but sort:random: a query that keeps the seed of a random order (as every
+            # page of one says to) and asks for no other order goes on in that order, also where the order was
+            # a parameter of the first page that the next one does not repeat.
+            q.sort = "random"
+        else:  # another order was asked for: the seed does nothing, and the answer says so
+            parsed.notes.append(
+                f"seed:{q.seed} orders only sort:random; this answer is sorted by {q.sort} (leave out the "
+                "other sort, or add sort:random, to page through the random order)"
+            )
     if q.sort == "random" and q.seed is None:
         q.seed = secrets.randbelow(1_000_000)
         parsed.notes.append(
             f"random order, seed {q.seed}; add seed:{q.seed} to the query to page through or repeat this order"
         )
     return parsed
+
+
+def _bare_term(tok: str, match: str, negate: bool) -> Term:
+    """The term of a word of the query outside quotes (not a filter): a word, a prefix (``plur*``) or, for
+    anything that is no plain word or with ``match:substring``, a substring."""
+    if match == "substring" or not _WORD.fullmatch(tok.rstrip("*")):
+        if tok.endswith("*") and _WORD.fullmatch(tok[:-1] or "-"):
+            return Term(fold(tok[:-1]), "prefix", negate)
+        return Term(fold(tok), "substring", negate)
+    if tok.endswith("*"):
+        return Term(fold(tok[:-1]), "prefix", negate)
+    return Term(fold(tok), "word", negate)
 
 
 def _apply_match(q: SearchQuery, text: str) -> None:

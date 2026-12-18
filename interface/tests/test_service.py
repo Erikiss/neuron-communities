@@ -691,10 +691,10 @@ def test_upstream_failures_reach_the_caller(nc, release):
 
 # --------------------------------------------------------------------------- second review round
 
-#: How the web page reads a coverage note (web/js/i18n.js NOTE_GOODFIRE and NOTE_LOCAL): it translates a note only
-#: when the whole wording matches, the advice and "(N more have no detail file in the release)" included; a change
-#: of the wording in service.py (_coverage_note, similar_with_note) needs the same change there, or the page shows
-#: the server's English words.
+#: The answer a coverage note of Goodfire's release names and its counts (only the start of the wording).  The web
+#: page translates a note only when its whole wording matches (web/js/i18n.js serverNote): a change of a wording
+#: in service.py (_coverage_note, similar_with_note) needs the same change there, which tests/test_web_notes.py
+#: checks for every wording the page translates.
 NOTE_RE = re.compile(
     r"^(.+?) cover(?:s)? only the ([\d,.]+) of ([\d,.]+) communities whose detail files are mirrored", re.I
 )

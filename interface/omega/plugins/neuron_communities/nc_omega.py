@@ -77,8 +77,6 @@ PROMPT = (
 )
 NEURON = re.compile(r"^\s*(?:l|layer\s*)?(\d{1,2})\s*[:/_ ]\s*(?:n|neuron\s*)?(\d{1,5})\s*$", re.I)
 PAGE_TOKEN = re.compile(r"(?:^|\s)(?:seite|page):(\d{1,3})(?=\s|$)", re.I)
-#: A seed in the query (sort:random): it is kept there, so a continuation need not name it again.
-SEED_TOKEN = re.compile(r"(?:^|\s)seed:", re.I)
 #: The query as the first line of nc-search echoes it, at most (the continuation after it must stay).
 QUERY_SHOWN = 100
 #: The line that counts what was left out, at most (it may carry where to go on, with a seed).
@@ -442,7 +440,9 @@ def _fit(head, lines: list, max_chars, footer: str = FOOTER, notes=(), more=_mor
 
     The first line always stands, cut short if not even it fits whole: an answer is never notes alone, and a
     page that is cut goes on after at least one hit.  The notes come next in importance: whole, else each
-    cut short, else only counted; only then come the other lines.  Every line is made one line first, so
+    cut short, else only counted; only then come the other lines.  Where even that does not fit (a long head
+    next to a long closing line), the notes are counted and the head and the first line share what is left:
+    the answer never goes over ``max_chars``.  Every line is made one line first, so
     the data in it can never start a line of its own (a second footer, say, or an "instruction" standing
     apart from the hit it came with).  ``head`` may also be a function of the number of lines shown (for a
     head that says where to go on).
@@ -483,15 +483,23 @@ def _fit(head, lines: list, max_chars, footer: str = FOOTER, notes=(), more=_mor
                     break
                 kept.append(line)
                 size += len(line) + 1
+        elif size > budget:  # no lines: the head, the notes and the footer alone must fit too
+            return None
         return kept, shown_notes
 
     for cut, first_cut in FIT_STEPS:
         done = layout(cut, first_cut)
         if done is not None:
             break
-    else:  # a head and a footer that leave almost no room: the first line as far as it goes
-        room = max(1, budget - top - len(footer) - 3)
-        done = ([_short(lines[0], room)] if lines else []), []
+    else:  # a head and a footer that leave almost no room: the notes counted, the head and first line cut
+        shown_notes = _notes_as(notes, 0)
+        tail = TAIL_MAX + 1 if len(lines) > 1 else 0
+        room = (
+            budget - len(footer) - sum(len(note) + 1 for note in shown_notes) - tail - 1 - (1 if lines else 0)
+        )
+        first = min(len(lines[0]), max(FIRST_MIN, room - top)) if lines else 0
+        top = max(1, min(top, room - first))  # the head gives way only as far as the first line needs
+        done = ([_short(lines[0], room - top)] if lines else []), shown_notes
     kept, shown_notes = done
     rest = len(lines) - len(kept)
     tail = [_short(more(len(kept), rest), TAIL_MAX)] if rest else []
@@ -568,10 +576,11 @@ def search(anfrage, api="", max_chars="") -> str:
         hits = d.get("hits") or []
         total = d.get("total")
         # sort:random without a seed draws one on every call: each continuation names it, or the next page
-        # would be another order and repeat or miss hits (a seed already in the query stays there)
+        # would be another order and repeat or miss hits.  Also when the query names it already: an agent may
+        # build the next call from its first query and the continuation (a repeated seed: is the same seed).
         echo = d.get("query") if isinstance(d.get("query"), dict) else {}
         seed = echo.get("seed") if echo.get("sort") == "random" else None
-        keep_seed = f" seed:{seed}" if isinstance(seed, int) and not SEED_TOKEN.search(q) else ""
+        keep_seed = f" seed:{seed}" if isinstance(seed, int) else ""
 
         def head(shown):
             where = f"seite={page}" if start is None else f"ab={start}"

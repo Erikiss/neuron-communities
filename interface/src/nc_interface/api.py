@@ -124,12 +124,14 @@ ISOLATED = {"Cross-Origin-Opener-Policy": "same-origin"}
 NOTE_HEADER = "X-NC-Note"
 #: Most unknown ids a mirror plan names in ``not_in_release`` (``not_in_release_more`` counts the rest).
 MAX_UNKNOWN = 100
-#: The ``gfm`` parameter of the Markdown answers.  Without it they keep the text of the release exactly, so that
-#: a phrase quoted from them finds it again; the page asks for it where people copy Markdown.
+#: The ``gfm`` parameter of the Markdown answers.  Without it they hold no word joiners, so that a phrase quoted
+#: from them finds its text again (a query also ignores the backslashes that escape Markdown's special
+#: characters); the page asks for it where people copy Markdown.
 GFM_HELP = (
     "For md: Markdown for a GFM view (GitHub, Jupyter) that people read: an invisible word joiner (U+2060) "
     "goes into each address and e-mail address of the data, so that the view makes no link of it. Off by "
-    "default: the text is then exactly the release's (a query ignores those joiners anyway)."
+    "default: the text is then the release's, with Markdown's special characters escaped by a backslash "
+    "(a query ignores those backslashes and the joiners, so a quoted phrase finds its text either way)."
 )
 
 
@@ -268,16 +270,35 @@ class ServerInfo(BaseModel):
     mcp: bool = Field(description="whether `/mcp` serves the MCP endpoint")
 
 
-def _csv(value: str | None) -> list[str] | None:
-    if value is None:
+#: How each comma-list parameter is written, for the message when one lists nothing (``class=,``).
+_CSV_EXAMPLES = {
+    "ids": "ids=228121,213330",
+    "class": "class=grammar,topic",
+    "exclude_class": "exclude_class=topic",
+    "gamma": "gamma=64,256",
+    "neuron": "neuron=L2:1857",
+    "scope": "scope=prompts",
+    "sections": "sections=overview,prompts",
+}
+
+
+def _csv(value: str | None, name: str) -> list[str] | None:
+    """A comma-list parameter: its items, or None when it is not given or empty (``class=``).
+
+    A value that lists no item (``class=,``) is refused, as the inline ``class:,`` is: read as no filter, it
+    would widen the search to everything.
+    """
+    if value is None or not value.strip():
         return None
     items = [v.strip() for v in value.split(",") if v.strip()]
-    return items or None
+    if not items:
+        raise HTTPException(400, f"{name}: no value given (e.g. {_CSV_EXAMPLES.get(name, name + '=…')})")
+    return items
 
 
 def _csv_gamma(value: str | None) -> list[int | float] | None:
     """The ``gamma`` parameter: whole (64) and fractional (0.5) resolutions; the search checks the rest."""
-    items = _csv(value)
+    items = _csv(value, "gamma")
     if items is None:
         return None
     gammas = [as_gamma(v) for v in items]
@@ -544,7 +565,7 @@ def create_app(
     # be opened): trouble of this server, not a refusal and not the client's mistake.  The path goes to the log.
     async def _storage(request: Request, exc: Exception) -> JSONResponse:
         storage_trouble(exc, f"{request.method} {request.url.path}")
-        if not nc.catalog_loaded:
+        if not nc.warmed:
             health["storage"] = True  # /healthz says so until the release loads
         return JSONResponse({"error": "storage", "detail": STORAGE_TROUBLE}, status_code=503)
 
@@ -573,7 +594,9 @@ def create_app(
         # async on purpose: it must answer even when every worker thread is busy.  It fails while the
         # release cannot be loaded because the server may not read or write its data directory (a read-only
         # directory that holds a mirror is fine); other failures (Goodfire unreachable) show on the routes.
-        if health["storage"] and not nc.catalog_loaded:
+        # "Loaded" is all of the warm-up (the index, the mirrored details, the search index): a release whose
+        # index loads while the rest fails on its storage answers every data route with 503 as well.
+        if health["storage"] and not nc.warmed:
             return JSONResponse(
                 {"ok": False, "error": "storage", "detail": STORAGE_TROUBLE, "version": __version__},
                 status_code=503,
@@ -688,13 +711,15 @@ def create_app(
         facets: bool = True,
     ) -> SearchQuery:
         data: dict[str, Any] = {
-            "q": q, "ids": _csv(ids), "classes": _csv(cls), "exclude_classes": _csv(exclude_class),
+            "q": q, "ids": _csv(ids, "ids"), "classes": _csv(cls, "class"),
+            "exclude_classes": _csv(exclude_class, "exclude_class"),
             "gammas": _csv_gamma(gamma),
             "min_neurons": min_neurons, "max_neurons": max_neurons, "min_layers": min_layers, "max_layers": max_layers,
             "layer_from": layer_from, "layer_to": layer_to, "span_within": span_within,
             "min_prompts": min_prompts, "max_prompts": max_prompts, "min_nec": min_nec, "max_nec": max_nec,
             "min_suff": min_suff, "max_suff": max_suff, "curated": curated, "mirrored": mirrored,
-            "neurons": _csv(neuron), "scopes": _csv(scope), "match": match, "sort": sort, "desc": desc,
+            "neurons": _csv(neuron, "neuron"), "scopes": _csv(scope, "scope"), "match": match, "sort": sort,
+            "desc": desc,
             "limit": limit, "offset": offset, "seed": seed, "facets": facets,
         }  # fmt: skip
         try:
@@ -791,7 +816,7 @@ def create_app(
     # ------------------------------------------------------------------ communities
 
     def _sections(value: str | None) -> list[str] | None:
-        items = _csv(value)
+        items = _csv(value, "sections")
         if items is None or items == ["all"]:
             return None
         unknown = sorted(set(items) - set(SECTIONS))
@@ -896,7 +921,7 @@ def create_app(
     def compare(
         ids: Annotated[str, Query(description="Comma list of 2 to 12 community ids.")],
     ) -> CompareReport:
-        return nc.compare(_csv(ids) or [])
+        return nc.compare(_csv(ids, "ids") or [])
 
     # ------------------------------------------------------------------ export
 

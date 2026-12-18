@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import csv
+import errno
 import gzip
 import importlib.util
 import io
@@ -18,16 +19,18 @@ import logging
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import tarfile
+import tempfile
 import types
 from pathlib import Path
 
 import httpx
 import pytest
 
-from nc_interface import notebook
+from nc_interface import notebook, upstream
 from nc_interface.config import Settings
 from nc_interface.mirror import MirrorReport
 from nc_interface.search import SearchHit, SearchQuery, SearchResponse
@@ -53,6 +56,7 @@ def _no_notebook_state(monkeypatch):
     """Every test starts without a server or shared service and leaves none behind."""
     monkeypatch.setattr(notebook, "_current", None)
     monkeypatch.setattr(notebook, "_nc", None)
+    monkeypatch.setattr(notebook, "_exported", {})  # what an earlier test handed to shell commands
     yield
     if notebook._current is not None:
         notebook._current.stop()
@@ -207,6 +211,110 @@ def test_start_hands_its_release_to_shell_commands(nc, launch, monkeypatch, no_c
     monkeypatch.setenv("NC_LOCAL_RELEASE", "/elsewhere/release")
     launch(nc)
     assert "NC_LOCAL_RELEASE" not in os.environ
+
+
+#: Another release of the same publisher (synthetic; nothing is fetched from it).
+OTHER_RELEASE = "https://releases.example/neuron-communities/2026-01-01-0000000/"
+
+
+def _opened(services: list[Communities], **settings) -> Communities:
+    """``open_communities(**settings)``, remembered so that the test closes what the notebook replaced."""
+    services.append(notebook.open_communities(**settings))
+    return services[-1]
+
+
+@pytest.mark.parametrize(
+    "back", [{"local": None}, {"local_release": None}, {"release_url": None}, {"release_url": ""}]
+)
+def test_local_none_is_goodfires_release_again_after_a_release_url(back, monkeypatch, no_colab):
+    # Before: the NC_RELEASE_URL the notebook had handed to shell commands was read back by every later call,
+    # so local=None ("Goodfire's release") and release_url=None kept serving the release named once.
+    services: list[Communities] = []
+    try:
+        assert _opened(services, release_url=OTHER_RELEASE).settings.release_url == OTHER_RELEASE
+        assert os.environ["NC_RELEASE_URL"] == OTHER_RELEASE
+        assert (
+            _opened(services, offline=True).settings.release_url == OTHER_RELEASE
+        )  # a call naming none keeps it
+        again = _opened(services, **back)
+        assert (
+            again.settings.release_url is None and not again.is_local
+        )  # the latest release, as at the start
+        assert "NC_RELEASE_URL" not in os.environ and "NC_LOCAL_RELEASE" not in os.environ
+        assert Settings.from_env().release_url is None  # what `!communities ...` reads
+        assert _opened(services, offline=True).settings.release_url is None
+    finally:
+        for service in services[:-1]:
+            service.close()
+
+
+def test_local_none_keeps_a_release_url_of_your_own(monkeypatch, no_colab):
+    monkeypatch.setenv("NC_RELEASE_URL", fr.RELEASE_URL)  # set before the notebook ran, e.g. with %env
+    services: list[Communities] = []
+    try:
+        assert _opened(services).settings.release_url == fr.RELEASE_URL
+        assert _opened(services, local=None).settings.release_url == fr.RELEASE_URL
+        assert _opened(services, release_url=None).settings.release_url == fr.RELEASE_URL
+        assert os.environ["NC_RELEASE_URL"] == fr.RELEASE_URL
+        # A release a call names replaces it for shell commands, too, until a call goes back to Goodfire's.
+        assert _opened(services, release_url=OTHER_RELEASE).settings.release_url == OTHER_RELEASE
+        assert os.environ["NC_RELEASE_URL"] == OTHER_RELEASE
+    finally:
+        for service in services[:-1]:
+            service.close()
+
+
+def test_start_with_a_service_refuses_another_release_and_keeps_the_running_server(nc, launch, no_colab):
+    # Before: start(nc, release_url=URL) wrote URL into nc.settings and handed it to shell commands, while the
+    # page and the Python cells went on serving the release nc had loaded.
+    server = launch(nc)
+    for release in ({"release_url": OTHER_RELEASE}, {"local": "/elsewhere/release"}):
+        with pytest.raises(ValueError, match=r"leave out nc.*keeps serving the release it has"):
+            launch(nc, **release)
+    assert notebook._current is server and server.running  # a refused call changes nothing
+    assert nc.settings.release_url == fr.RELEASE_URL == os.environ["NC_RELEASE_URL"]
+
+
+def test_shell_commands_get_the_release_the_service_serves(nc, launch, no_colab):
+    # Settings changed on a service after it was opened do not change what it serves; the shell gets the latter.
+    nc.settings = nc.settings.with_overrides(release_url=OTHER_RELEASE)
+    launch(nc)
+    assert os.environ["NC_RELEASE_URL"] == fr.RELEASE_URL == nc.source.settings.release_url
+
+
+def test_a_data_dir_named_later_reaches_shell_commands_too(fake_colab, monkeypatch, tmp_path):
+    # Before: in Colab the first call set NC_DATA_DIR to the session disk, and a later data_dir= stayed with
+    # Python: `!communities ...` went on reading the first mirror.
+    monkeypatch.setenv("NC_RELEASE_URL", fr.RELEASE_URL)
+    services: list[Communities] = []
+    try:
+        _opened(services)
+        assert os.environ["NC_DATA_DIR"] == str(fake_colab.data_dir)
+        drive = tmp_path / "drive-mirror"
+        assert _opened(services, data_dir=drive).settings.data_dir == drive
+        assert os.environ["NC_DATA_DIR"] == str(drive) and Settings.from_env().data_dir == drive
+        assert _opened(services, offline=True).settings.data_dir == drive  # later services keep it, too
+        # A mirror of your own (NC_DATA_DIR set by you) stays yours.
+        mine = tmp_path / "mine"
+        monkeypatch.setenv("NC_DATA_DIR", str(mine))
+        assert _opened(services, offline=True).settings.data_dir == mine
+        assert os.environ["NC_DATA_DIR"] == str(mine)
+    finally:
+        for service in services[:-1]:
+            service.close()
+
+
+def test_outside_colab_a_named_data_dir_reaches_shell_commands(monkeypatch, tmp_path, no_colab):
+    monkeypatch.setenv("NC_RELEASE_URL", fr.RELEASE_URL)
+    services: list[Communities] = []
+    try:
+        _opened(services)
+        assert "NC_DATA_DIR" not in os.environ  # the default place: nothing to hand on
+        assert _opened(services, data_dir=tmp_path / "elsewhere").settings.data_dir == tmp_path / "elsewhere"
+        assert Settings.from_env().data_dir == tmp_path / "elsewhere"
+    finally:
+        for service in services[:-1]:
+            service.close()
 
 
 def test_open_communities_is_shared_until_settings_are_given(monkeypatch, no_colab):
@@ -373,6 +481,41 @@ def test_backup_to_a_file_name(mirrored, tmp_path):
     assert again == archive and archive_names(again) == archive_names(archive)
 
 
+@pytest.mark.parametrize("how", ["permissions", "simulated"])
+def test_a_mirror_on_a_read_only_mount_can_be_backed_up(mirrored, data_dir, tmp_path, monkeypatch, how):
+    # Before: backup() built its archive in a temporary directory inside the data directory: PermissionError.
+    if how == "simulated":  # root may write a directory without write permission
+        real = tempfile.TemporaryDirectory
+
+        def refused(*args, dir=None, **kwargs):  # noqa: A002 - the name tempfile uses
+            if dir is not None and Path(dir) == data_dir:
+                raise PermissionError(errno.EACCES, "Permission denied", str(dir))
+            return real(*args, dir=dir, **kwargs)
+
+        monkeypatch.setattr(tempfile, "TemporaryDirectory", refused)
+    else:
+        _write_protect(data_dir, writable=False)
+        try:
+            (data_dir / "probe").write_text("x")
+        except PermissionError:
+            pass
+        else:
+            _write_protect(data_dir, writable=True)
+            pytest.skip("this user may write a read-only directory (root with CAP_DAC_OVERRIDE)")
+    try:
+        archive = notebook.backup(tmp_path / "drive", nc=mirrored)
+    finally:
+        _write_protect(data_dir, writable=True)
+    assert f"{fr.RELEASE_ID}/files/communities/{fr.BIG}.json.gz" in archive_names(archive)
+    assert not list(data_dir.glob(".backup-*")) and not list(archive.parent.glob("*.part"))
+
+
+def _write_protect(root: Path, writable: bool) -> None:
+    for path in [root, *root.rglob("*")]:
+        mode = path.stat().st_mode
+        path.chmod(mode | 0o200 if writable else mode & ~0o222)
+
+
 def test_restore_updates_the_notebooks_open_service(mirrored, tmp_path):
     archive = notebook.backup(tmp_path / "a.tar", nc=mirrored)
     shared = Communities(make_settings(tmp_path / "other", offline=True))
@@ -509,6 +652,58 @@ def test_neuron_and_overlap_rows_name_the_main_span_and_the_whole_community(mirr
     assert notebook.table(mirrored.neuron("L31:1")) == list(notebook._WHOLE_COLUMNS)  # empty, same columns
 
 
+def _columns_of(data=None, columns=None):
+    """A stand-in for pandas.DataFrame that answers with the columns of the table."""
+    return list(columns) if data is None else list(data[0])
+
+
+def test_rows_of_a_neuron_search_and_of_neighbours_name_the_whole_community(mirrored, monkeypatch):
+    # Before: rows(nc.search("L12:50")) gave 300101 as "neurons 10, span L0–L3", a span without the neuron's
+    # layer; rows(ov.neighbours) gave the main span's "neurons" next to a "shared" count of all of it.
+    found = notebook.rows(mirrored.search("L12:50"))
+    assert list(found[0]) == [*notebook._WHOLE_COLUMNS[:-1], "score", "mirrored"]
+    assert (found[0]["main span"], found[0]["all neurons"], found[0]["all layers"]) == ("L0–L3", 12, "L0–L12")
+    ov = mirrored.overlap(fr.INNER)
+    for listed in (ov.neighbours, ov.neighbours[:1], ov.neighbours[0], iter(ov.neighbours)):
+        shown = notebook.rows(listed)
+        assert shown and all({"main span", "all neurons", "all layers", "shared"} <= set(r) for r in shown)
+        assert "neurons" not in shown[0] and "span" not in shown[0]
+    report = mirrored.neuron("L12:50")
+    assert "neurons" in notebook.rows(report.communities)[0]  # a plain list does not say where it came from
+    asked = notebook.rows(report.communities, whole=True)[0]
+    assert (asked["span neurons"], asked["all neurons"], asked["all layers"]) == (10, 12, "L0–L12")
+    assert set(notebook.rows(report, whole=False)[0]) == set(notebook._COLUMNS)
+    monkeypatch.setitem(sys.modules, "pandas", types.SimpleNamespace(DataFrame=_columns_of))
+    assert notebook.table(mirrored.search("L31:1")) == list(notebook._WHOLE_COLUMNS)  # no hits, same columns
+    assert notebook.table(iter(ov.neighbours)) == [
+        *notebook._WHOLE_COLUMNS[:-1],
+        "shared",
+        "jaccard",
+        "containment",
+        "mirrored",
+    ]
+    assert notebook.table(report.communities, whole=True) == list(notebook._WHOLE_COLUMNS)
+
+
+def test_a_table_shows_control_and_bidi_characters_as_escapes(mirrored, monkeypatch):
+    # Before: table() put the name into the DataFrame as it was, and pandas kept U+202E and ESC in its HTML and
+    # its text, so that a crafted name turned its cell around; show_search() showed ⟨U+202E⟩.
+    crafted = mirrored.summary(fr.CAFE).model_copy(
+        update={"name": "Plural \u202egnirts \x1b]0;T\x07 \x9b", "class_id": "x\u2066y"}
+    )
+    made = []
+    fake = types.ModuleType("pandas")
+    fake.DataFrame = lambda data=None, columns=None: made.append(data) or "frame"
+    monkeypatch.setitem(sys.modules, "pandas", fake)
+    assert notebook.table([crafted]) == "frame"
+    row = made[-1][0]
+    assert row["name"] == "Plural ⟨U+202E⟩gnirts ⟨U+001B⟩]0;T⟨U+0007⟩ ⟨U+009B⟩"
+    assert row["class"] == "x⟨U+2066⟩y" and row["id"] == fr.CAFE
+    assert notebook.rows([crafted])[0]["name"] == crafted.name  # the rows keep the text exactly
+    monkeypatch.setitem(sys.modules, "pandas", None)
+    assert notebook.table([crafted]) == notebook.rows([crafted])  # without pandas: the rows themselves
+
+
 def test_table_is_a_dataframe_with_pandas_and_rows_without(mirrored, monkeypatch):
     res = mirrored.search("collective nouns")
     monkeypatch.setitem(sys.modules, "pandas", None)
@@ -592,6 +787,25 @@ def test_mirror_offline_fetches_nothing(nc, settings, release, capsys):
         report = notebook.mirror(MirrorRequest(ids=[fr.CAPITALS]), nc=offline)
     assert report.requested == 1 and report.fetched == 0
     assert "Offline" in capsys.readouterr().out
+    assert release.count(f"communities/{fr.CAPITALS}.json") == 0
+
+
+def test_mirror_on_a_read_only_mount_fetches_nothing(nc, settings, release, monkeypatch, capsys):
+    # Before: a mirror the runtime may not write was downloaded into anyway, and every file failed to be kept.
+    nc.catalog  # noqa: B018 - loads index.json
+    nc.close()
+    prepare = upstream.Store._prepare
+
+    def read_only_disk(db: sqlite3.Connection) -> None:  # what SQLite says on a read-only mount
+        if db.execute("PRAGMA database_list").fetchone()[2]:
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+        prepare(db)
+
+    monkeypatch.setattr(upstream.Store, "_prepare", staticmethod(read_only_disk))
+    with Communities(settings) as read_only:
+        report = notebook.mirror(MirrorRequest(ids=[fr.CAPITALS]), nc=read_only)
+    assert report.requested == 1 and report.fetched == 0
+    assert "read-only: nothing fetched" in capsys.readouterr().out
     assert release.count(f"communities/{fr.CAPITALS}.json") == 0
 
 
@@ -792,21 +1006,34 @@ def install_needs() -> set[str]:
 
 
 def run_install_cell(
-    monkeypatch, installed: str | None, lacks: dict[str, list[str]], broken: frozenset[str] = frozenset()
+    monkeypatch,
+    installed: str | None,
+    lacks: dict[str, list[str]],
+    broken: frozenset[str] = frozenset(),
+    unimportable: dict[str, str] | None = None,
+    done: list[str] | None = None,
 ) -> list[str]:
     """Run the install cell against a fake pip; ``lacks`` maps an installed revision to the names it lacks,
-    ``broken`` names the refs that pip cannot install (a deleted branch, no access).
+    ``broken`` names the refs that pip cannot install (a deleted branch, no access), ``unimportable`` maps a
+    revision to the error its import ends with.
 
-    Returns what was done, in order: ``probe <revision>``, ``install <ref>``, ``uninstall``.
+    Returns what was done, in order: ``probe <revision>``, ``install <ref>``, ``uninstall`` (also in ``done``,
+    for a cell that raises).
     """
     state = {"installed": installed}
-    done: list[str] = []
+    done = [] if done is None else done
 
     def run(args, **kwargs):
         if args[1] == "-c":  # the probe in a fresh process: which of NEEDS the package lacks
             done.append(f"probe {state['installed']}")
+            assert args[3] == str(notebook.NOTEBOOK_API) and set(args[4:]) == install_needs()
             if state["installed"] is None:
                 return subprocess.CompletedProcess(args, 1, "", "ModuleNotFoundError: nc_interface")
+            error = (unimportable or {}).get(state["installed"])
+            if error:
+                return subprocess.CompletedProcess(
+                    args, 1, "", f"Traceback (most recent call last):\n  ...\n{error}\n"
+                )
             return subprocess.CompletedProcess(
                 args, 0, " ".join(lacks.get(state["installed"], [])) + "\n", ""
             )
@@ -892,6 +1119,46 @@ def test_a_failed_install_says_why(monkeypatch, capsys):
         run_install_cell(monkeypatch, None, {}, broken=frozenset({"main", BRANCH}))
     assert f"{BRANCH}: pip/git fehlgeschlagen" in str(unreachable.value)
     assert f"git checkout -q {BRANCH}" in capsys.readouterr().out
+
+
+def install_probe() -> str:
+    """The script the install cell runs in a fresh process to probe the package it installed."""
+    tree = ast.parse(install_cell())
+    missing = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "missing")
+    probe = next(n for n in ast.walk(missing) if isinstance(n, ast.Assign) and n.targets[0].id == "probe")
+    return ast.literal_eval(probe.value)
+
+
+def test_the_install_cell_requires_the_behaviour_the_notebook_relies_on(tmp_path):
+    # Before: the probe checked names only; main's package had them all before this notebook's branch was
+    # merged, so the cell kept it, and its tables and views behaved otherwise than the notebook says.
+    tree = ast.parse(install_cell())
+    api = next(n.value for n in tree.body if isinstance(n, ast.Assign) and n.targets[0].id == "API")
+    assert ast.literal_eval(api) == notebook.NOTEBOOK_API  # raised together with the package's number
+    args = [sys.executable, "-c", install_probe(), str(notebook.NOTEBOOK_API), *sorted(install_needs())]
+    assert subprocess.run(args, capture_output=True, text=True, check=True).stdout.split() == []
+    old = tmp_path / "old" / "nc_interface"  # every name, but from before the marker
+    old.mkdir(parents=True)
+    (old / "__init__.py").write_text("")
+    (old / "notebook.py").write_text("".join(f"{name} = None\n" for name in install_needs()))
+    env = {**os.environ, "PYTHONPATH": str(old.parent)}
+    lacking = subprocess.run(args, capture_output=True, text=True, check=True, env=env).stdout.split()
+    assert lacking == [f"NOTEBOOK_API>={notebook.NOTEBOOK_API}"]
+
+
+def test_a_package_that_installs_but_does_not_import_says_why(monkeypatch, capsys):
+    # Before: any failure of the probe read as "too old, lacks: nc_interface": the package just installed was
+    # uninstalled, the branch tried next, and the error ended with a hint about private repositories; the
+    # ImportError itself was never shown.
+    error = "ImportError: cannot import name 'TypeAdapter' from 'pydantic'"
+    done: list[str] = []
+    with pytest.raises(RuntimeError) as raised:
+        run_install_cell(monkeypatch, None, {}, unimportable={"main": error}, done=done)
+    said = str(raised.value)
+    assert f"installed, but `from nc_interface import notebook` fails: {error}" in said
+    assert "GITHUB_TOKEN" not in said and "lacks" not in said
+    assert error in capsys.readouterr().out
+    assert done == ["install main", "probe main"]  # kept installed; no other version tried (none would help)
 
 
 def test_the_colab_notebook_states_the_rules_and_the_examples():

@@ -3,6 +3,7 @@ import errno
 import io
 import json
 import logging
+import sqlite3
 import sys
 from urllib.parse import parse_qs
 
@@ -11,6 +12,7 @@ from starlette.testclient import TestClient
 
 from nc_interface import __version__, upstream
 from nc_interface import api as api_module
+from nc_interface import deep as deep_module
 from nc_interface.api import create_app
 from nc_interface.gate import MAX_BODY_BYTES, ClientLimiter, RedactKeys, host_name, redact
 from nc_interface.mirror import MirrorJobs
@@ -292,6 +294,42 @@ def test_search_by_post_and_in_batches(client, app_client):
     with app_client(max_batch_size=1) as small:
         r = small.post("/api/v1/search/batch", json={"queries": ["a", "b"]})
         assert error_of(r) == (400, "bad_request", "at most 1 queries per batch")
+
+
+@pytest.mark.parametrize(
+    ("param", "message"),
+    [
+        ("class", "class: no value given (e.g. class=grammar,topic)"),
+        ("exclude_class", "exclude_class: no value given"),
+        ("ids", "ids: no value given"),
+        ("gamma", "gamma: no value given"),
+        ("neuron", "neuron: no value given"),
+        ("scope", "scope: no value given"),
+    ],
+)
+def test_a_list_parameter_that_names_nothing_is_refused(client, param, message):
+    # before, class=, (and every other list of commas) was no filter at all: every community matched
+    everything = client.get("/api/v1/search", params={"limit": 1}).json()["total"]
+    for value in (",", " , ,"):
+        status, error, detail = error_of(client.get("/api/v1/search", params={param: value}))
+        assert (status, error) == (400, "bad_request") and detail.startswith(message), detail
+    # an empty parameter (class=) still counts as not given, as forms send it
+    assert client.get("/api/v1/search", params={param: "", "limit": 1}).json()["total"] == everything
+
+
+@pytest.mark.parametrize("field", ["classes", "exclude_classes", "ids", "neurons", "scopes"])
+def test_a_body_list_of_blank_items_is_refused(client, field):
+    # before: classes [""] matched every community, ids [""] none, neurons [""] gave "not a neuron reference"
+    everything = client.post("/api/v1/search", json={"limit": 1}).json()["total"]
+    for items in ([""], [" ", ""]):
+        status, error, detail = error_of(client.post("/api/v1/search", json={field: items}))
+        assert (status, error) == (400, "bad_request") and detail.startswith(f"{field}: no value given"), (
+            detail
+        )
+    # an empty list counts as not given, and blank items next to real ones are left out
+    assert client.post("/api/v1/search", json={field: [], "limit": 1}).json()["total"] == everything
+    topic = client.post("/api/v1/search", json={"classes": [" Topic ", ""], "limit": 1}).json()
+    assert topic["total"] == 2 and topic["query"]["classes"] == ["topic"]
 
 
 def test_similar_and_random(mclient):
@@ -1291,6 +1329,92 @@ def test_a_finished_mirror_on_a_read_only_mount_is_served(mirrored, settings):
             assert service.source.store.read_only
     finally:
         _write_protect(root, writable=True)
+
+
+def _read_only_mount(root, monkeypatch, how: str) -> None:
+    """Make ``root`` a directory this process may not write; root may write one without write permission, so
+    "simulated" lets SQLite refuse the manifest as it does there."""
+    if how == "simulated":
+        prepare = upstream.Store._prepare
+
+        def read_only_disk(db: sqlite3.Connection) -> None:
+            if db.execute("PRAGMA database_list").fetchone()[2]:  # a file, not a database in memory
+                raise sqlite3.OperationalError("attempt to write a readonly database")
+            prepare(db)
+
+        monkeypatch.setattr(upstream.Store, "_prepare", staticmethod(read_only_disk))
+        return
+    _write_protect(root, writable=False)
+    try:
+        (root / "probe").write_text("x")
+    except PermissionError:
+        return
+    _write_protect(root, writable=True)
+    pytest.skip("this user may write a read-only directory (root with CAP_DAC_OVERRIDE)")
+
+
+@pytest.mark.parametrize("how", ["permissions", "simulated"])
+def test_a_partial_mirror_on_a_read_only_mount_fetches_nothing(mirrored, settings, release, monkeypatch, how):
+    # Before: every request for a community that was not mirrored downloaded its file, could not keep it and
+    # answered 503 storage, and the next request downloaded it again; /api/v1/mirror said allowed:true, and
+    # plans and jobs were accepted, downloaded and failed with the absolute path of the data directory.
+    mirrored.source.store.forget(BIG_FILE)
+    mirrored.deep.save()
+    mirrored.close()
+    _read_only_mount(settings.data_dir, monkeypatch, how)
+    fetched = release.count(BIG_FILE)
+    with Communities(settings) as service, serve(service) as c:
+        for _ in range(2):
+            status, error, detail = error_of(c.get(f"/api/v1/communities/{fr.BIG}"))
+            assert (status, error) == (409, "not_mirrored") and upstream.READ_ONLY_REASON in detail
+        assert service.source.read_only and not service.source.can_fetch()
+        assert c.get(f"/api/v1/communities/{fr.INNER}").json()["id"] == fr.INNER  # the mirror is served
+        mirror = c.get("/api/v1/mirror").json()
+        assert mirror["allowed"] is False and "read-only" in mirror["refusal"]
+        info = c.get("/api/v1/info").json()
+        assert info["remote_fetch"] is False and info["mirror"]["refusal"] == mirror["refusal"]
+        for path in ("/api/v1/mirror/plan", "/api/v1/mirror"):
+            status, error, detail = error_of(c.post(path, json={"ids": [fr.BIG]}))
+            assert (status, error, detail) == (403, "forbidden", mirror["refusal"]), path
+        assert c.get("/healthz").json()["ok"] is True
+    _write_protect(settings.data_dir, writable=True)
+    assert release.count(BIG_FILE) == fetched  # not one request for it
+
+
+def test_a_mirror_job_says_why_a_file_could_not_be_stored_without_its_path(
+    client, release, monkeypatch, caplog
+):
+    # Before: "could not store the file: [Errno 13] Permission denied: '/abs/data/dir/…tmp'" reached every
+    # API and MCP client that asked for the job.
+    def write(self, relpath, raw):
+        raise PermissionError(errno.EACCES, "Permission denied", f"/secret/data/{relpath}.gz.tmp")
+
+    monkeypatch.setattr(upstream.Store, "write", write)
+    job = client.post("/api/v1/mirror", json={"ids": [fr.BIG]}).json()
+    url = f"/api/v1/mirror/jobs/{job['id']}"
+    with caplog.at_level(logging.ERROR, logger="nc_interface"):
+        wait_for(lambda: client.get(url).json()["state"] in ("done", "failed"), what="the mirror job")
+    r = client.get(url)
+    assert "/secret" not in r.text and "/secret/data" in caplog.text  # the operator finds the path in the log
+    assert r.json()["report"]["errors"] == [f"{BIG_FILE}: could not store the file (Permission denied)"]
+
+
+def test_healthz_fails_while_the_rest_of_the_release_cannot_be_loaded(offline, monkeypatch):
+    # Before: /healthz failed only when the index did not load.  A release whose index loaded while the rest
+    # of the warm-up failed on its storage (here the mirrored details: a manifest SQLite refuses to write)
+    # answered every data route with 503 storage, and /healthz with 200.
+    def refuse(self, *args, **kwargs):
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    monkeypatch.setattr(deep_module.DeepIndex, "load", refuse)
+    with serve(offline) as c:
+        assert offline.catalog_loaded and not offline.warmed
+        assert error_of(c.get("/api/v1/neurons/L1:77"))[:2] == (503, "storage")
+        health = c.get("/healthz")
+        assert health.status_code == 503 and health.json()["error"] == "storage"
+    monkeypatch.undo()
+    with serve(offline) as c:  # loaded at last: healthy again
+        assert offline.warmed and c.get("/healthz").json()["ok"] is True
 
 
 def test_mirror_job_labels_are_one_short_line(client):

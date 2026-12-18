@@ -127,7 +127,8 @@ def describe():
                 ["search"],
                 {
                     "q": "words, ids, neurons and filters, e.g. plural class:grammar layer:0..6 neurons:<=16 "
-                    "(sort random: keep the seed the answer names as seed:N in q while paging)",
+                    "(sort random: keep the seed the answer names as seed:N in q while paging; seed:N with "
+                    "no other sort means random)",
                     "limit": f"hits to return, 1-{LIMIT_MAX} (default {LIMIT_DEFAULT})",
                     "offset": "hits to skip",
                     "sort": "relevance | prompts | neurons | layers | layer | nec | suff | gamma | name | id | random",
@@ -232,6 +233,18 @@ def _get(path, query=None, note=False):
                 "the interface cannot read or write its data directory or local release (not a mistake in "
                 "this call); tell the operator"
             ) from None
+        # The interface runs; the server of the release it reads through (Goodfire's) did not answer as it
+        # should, or asked for a pause.  A gateway's own 502 or 503 says neither and keeps the generic words.
+        if exc.code == 502 and error == "upstream":
+            raise Unavailable(
+                "the release server (Goodfire's) cannot be read right now (the interface runs; not a mistake "
+                "in this call); try again later" + (f": {detail}" if detail else "")
+            ) from None
+        if exc.code == 503 and error == "upstream_busy":
+            raise Unavailable(
+                "the release server (Goodfire's) asks to wait (the interface runs; not a mistake in this "
+                "call); try again in about a minute"
+            ) from None
         if exc.code in (429, 503):
             raise Unavailable(f"the interface is busy (HTTP {exc.code}); try again in a minute") from None
         if 300 <= exc.code < 400:
@@ -241,6 +254,13 @@ def _get(path, query=None, note=False):
             ) from None
         raise Unavailable(
             f"the interface answered HTTP {exc.code}" + (f": {detail}" if detail else "")
+        ) from None
+    except TimeoutError:
+        # Connected, but no answer in time (a connection that never opens is a URLError: unreachable).  The
+        # interface may be reading a file through from the release server, retrying a while if that fails.
+        raise Unavailable(
+            f"the interface did not answer within {TIMEOUT:g} s (it may be waiting for the release server; "
+            "not a mistake in this call); try again in a minute"
         ) from None
     except (OSError, ValueError, http.client.HTTPException) as exc:
         # The address stays in the hive's log (without a password in it): configuration, never passed to minds.
@@ -446,13 +466,20 @@ def _community_item(hit, release):
         "status": "retrieved",
         "origin": release.origin or GOODFIRE,
     }
+    # The main span's layers and neurons, each followed by the whole community's where it differs:
+    # "L17-L26 (whole L11-L29) | 34 neurons (whole 49)".
+    span = hit.get("span")
+    if span and hit.get("span_whole"):
+        span = f"{span} (whole {hit['span_whole']})"
+    neurons = f"{hit.get('neurons')} neurons"
+    if hit.get("neurons_whole") is not None:
+        neurons += f" (whole {hit['neurons_whole']})"
     text = " | ".join(
         str(x)
         for x in (
             hit.get("class"),
-            hit.get("span"),
-            f"{hit.get('neurons')} neurons"
-            + (f" (whole: {hit['span_whole']})" if hit.get("span_whole") else ""),
+            span,
+            neurons,
             f"{hit.get('prompts')} prompts",
             f"nec {hit.get('nec')} suff {hit.get('suff')}",
             hit.get("snippet"),

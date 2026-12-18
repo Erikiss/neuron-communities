@@ -30,7 +30,7 @@ import threading
 import time
 import zlib
 from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from email.utils import parsedate_to_datetime
@@ -134,6 +134,9 @@ class Cancelled(CommunitiesError):
 OFFLINE_REASON = "offline mode is on (NC_OFFLINE=1 / --offline): nothing is downloaded"
 NO_REMOTE_FETCH_REASON = "fetching files on demand is switched off on this server (NC_ALLOW_REMOTE_FETCH=0)"
 MIRROR_ONLY_REASON = "this request reads only the local mirror (it downloads nothing)"
+#: A finished mirror on a read-only mount (see :attr:`Store.read_only`): a download could not be kept, so none
+#: is made (it would be repeated on every request).  Names no path; the log does.
+READ_ONLY_REASON = "the data directory is read-only for this server: nothing fetched could be kept"
 
 
 class NotMirrored(CommunitiesError):
@@ -225,7 +228,10 @@ class Store:
 
     A directory this process may not write (a finished mirror on a read-only mount) is read through a copy
     of its manifest in memory (``read_only``): what the process learns stays in memory, and storing a file
-    fails as the directory says.
+    fails as the directory says (:class:`CommunitySource` therefore fetches nothing for it).  That is decided
+    before the manifest is opened, from the permissions of the directory and of the manifest's files, and
+    again whenever SQLite refuses a write as read-only (a manifest whose -wal and -shm files were left
+    behind reads fine and fails only at its first write).
     """
 
     def __init__(self, root: Path):
@@ -238,8 +244,26 @@ class Store:
         self._adopting: dict[str, threading.Lock] = {}
         self._db = self._open_manifest()
 
+    def _writable(self, path: Path) -> bool:
+        """Whether this process may write the manifest ``path``: its directory (where SQLite keeps the -wal and
+        -shm files of a manifest in WAL mode) and those of its files that exist."""
+        if not os.access(self.root, os.W_OK):
+            return False
+        return all(
+            os.access(p, os.W_OK)
+            for p in (Path(f"{path}{suffix}") for suffix in ("", "-wal", "-shm"))
+            if p.exists()
+        )
+
     def _open_manifest(self) -> sqlite3.Connection:
         path = self.root / "manifest.sqlite"
+        if not self._writable(path):
+            # Decided before SQLite opens it: a manifest whose -wal and -shm files were left behind (a copy of
+            # a mirror that was in use, a volume another container writes) opens and reads fine and fails only
+            # at the first write, in the middle of a request.
+            return self._manifest_in_memory(
+                path, "the directory or the manifest is read-only for this process"
+            )
         try:
             db = sqlite3.connect(path, check_same_thread=False, timeout=30)
         except sqlite3.OperationalError as exc:  # there is none, and it cannot be made here
@@ -270,24 +294,46 @@ class Store:
         self._prepare(db)
         return db
 
-    def _manifest_in_memory(self, path: Path, why: Exception) -> sqlite3.Connection:
+    def _manifest_in_memory(
+        self, path: Path, why: object, current: sqlite3.Connection | None = None
+    ) -> sqlite3.Connection:
         """A copy in memory of the manifest of a directory this process may not write.
 
-        The file is read as immutable (SQLite would otherwise have to write next to a manifest in WAL mode,
-        just to read it); without a usable one the copy starts empty and the files are adopted on demand.
+        Copied from ``current`` (the connection that was just refused a write: it reads the -wal file too), or
+        else read from the file: read-only first, which takes in what a -wal file left behind holds (it needs
+        the -shm file next to it), then as immutable, which SQLite reads without writing anything next to the
+        file but without the -wal file.  Without a usable manifest the copy starts empty and the files are
+        adopted on demand.
         """
-        db = sqlite3.connect(":memory:", check_same_thread=False)
-        try:
-            if path.exists():
-                source = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+        sources: list[Callable[[], sqlite3.Connection]] = []
+        if current is not None:
+            sources.append(lambda: current)
+        if path.exists():
+            uri = path.resolve().as_uri()
+            sources += [
+                lambda: sqlite3.connect(f"{uri}?mode=ro", uri=True),
+                lambda: sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True),
+            ]
+        db = None
+        for opened in sources:
+            copy = sqlite3.connect(":memory:", check_same_thread=False)
+            try:
+                source = opened()
                 try:
-                    source.backup(db)
+                    source.backup(copy)
                 finally:
-                    source.close()
-            self._prepare(db)
-        except sqlite3.DatabaseError as exc:
-            _log.warning("the manifest %s cannot be read (%s): its files are adopted again", path, exc)
-            db.close()
+                    if source is not current:
+                        source.close()
+                self._prepare(copy)
+            except sqlite3.DatabaseError as exc:  # unreadable this way (CANTOPEN without -shm), or damaged
+                _log.warning("the manifest %s cannot be copied this way (%s)", path, exc)
+                copy.close()
+                continue
+            db = copy
+            break
+        if db is None:
+            if sources:
+                _log.warning("the manifest %s cannot be read: its files are adopted again", path)
             db = sqlite3.connect(":memory:", check_same_thread=False)
             self._prepare(db)
         _log.warning(
@@ -299,6 +345,30 @@ class Store:
         )
         self.read_only = True
         return db
+
+    def _commit_write(self, sql: str, args: Sequence[Any]) -> sqlite3.Cursor:
+        """Run one writing statement on the manifest and commit it (the caller holds ``_lock``).
+
+        A manifest that SQLite turns out unable to write (read-only, also one that opened fine because its
+        -wal and -shm files were there) gives way to a copy in memory, once, and the statement runs there:
+        the request goes on as on a read-only mount, instead of failing on bookkeeping.
+        """
+        try:
+            cursor = self._db.execute(sql, args)
+            self._db.commit()
+            return cursor
+        except sqlite3.OperationalError as exc:
+            if self.read_only or not _read_only(exc):
+                raise
+            with contextlib.suppress(sqlite3.Error):
+                self._db.rollback()
+            current = self._db
+            self._db = self._manifest_in_memory(self.root / "manifest.sqlite", exc, current)
+            with contextlib.suppress(sqlite3.Error):
+                current.close()
+        cursor = self._db.execute(sql, args)
+        self._db.commit()
+        return cursor
 
     @staticmethod
     def _prepare(db: sqlite3.Connection) -> None:
@@ -381,11 +451,10 @@ class Store:
     def complete(self, relpath: str, raw: bytes) -> None:
         """Fill in the raw size and checksum of an adopted file once its content has been read."""
         with self._lock:
-            self._db.execute(
+            self._commit_write(
                 "UPDATE files SET raw_bytes=?, sha256=? WHERE relpath=? AND status=? AND sha256=''",
                 (len(raw), hashlib.sha256(raw).hexdigest(), relpath, PRESENT),
             )
-            self._db.commit()
 
     def record_damage(self, info: FileInfo) -> bool:
         """The file behind the present row ``info`` is damaged (another size than recorded, cut short,
@@ -395,11 +464,10 @@ class Store:
         meanwhile stays present (and False is returned).  The file stays until a fresh copy replaces it.
         """
         with self._lock:
-            cursor = self._db.execute(
+            cursor = self._commit_write(
                 "UPDATE files SET status=? WHERE relpath=? AND status=? AND stored_bytes=? AND sha256=?",
                 (DAMAGED, info.relpath, PRESENT, info.stored_bytes, info.sha256),
             )
-            self._db.commit()
             return cursor.rowcount > 0
 
     def info(self, relpath: str) -> FileInfo:
@@ -544,17 +612,15 @@ class Store:
             self._record(FileInfo(relpath, DAMAGED, fetched_at=time.time()))
             return True
         with self._lock:
-            cursor = self._db.execute(
+            cursor = self._commit_write(
                 "UPDATE files SET status=? WHERE relpath=? AND status=? AND sha256=?",
                 (DAMAGED, relpath, PRESENT, sha256),
             )
-            self._db.commit()
             return cursor.rowcount > 0
 
     def _drop_row(self, relpath: str) -> None:
         with self._lock:
-            self._db.execute("DELETE FROM files WHERE relpath=?", (relpath,))
-            self._db.commit()
+            self._commit_write("DELETE FROM files WHERE relpath=?", (relpath,))
 
     def forget(self, relpath: str) -> None:
         """Remove the row and the file."""
@@ -563,12 +629,11 @@ class Store:
 
     def _record(self, info: FileInfo) -> None:
         with self._lock:
-            self._db.execute(
+            self._commit_write(
                 "INSERT OR REPLACE INTO files(relpath,status,raw_bytes,stored_bytes,sha256,fetched_at) "
                 "VALUES(?,?,?,?,?,?)",
                 (info.relpath, info.status, info.raw_bytes, info.stored_bytes, info.sha256, info.fetched_at),
             )
-            self._db.commit()
 
     def list(self, prefix: str = "", status: str | None = PRESENT) -> list[FileInfo]:
         sql = "SELECT relpath,status,raw_bytes,stored_bytes,sha256,fetched_at FROM files WHERE relpath LIKE ? ESCAPE '\\'"
@@ -614,6 +679,12 @@ _FATAL_DISK = frozenset(
     for code in (errno.ENOSPC, errno.EROFS, errno.EACCES, errno.EPERM, getattr(errno, "EDQUOT", None))
     if code
 )
+
+
+def _os_error(exc: OSError) -> str:
+    """An error of the operating system without the path it names (``Permission denied``, ``No space left on
+    device``): what a client of the server may read; the whole error goes to the log."""
+    return exc.strerror or type(exc).__name__
 
 
 def _wait(seconds: float, stop: threading.Event | None) -> None:
@@ -885,16 +956,38 @@ class CommunitySource:
         """``present`` / ``absent`` / ``unknown`` in the local mirror (no network)."""
         return self.store.status(relpath)
 
+    @property
+    def read_only(self) -> bool:
+        """The mirror of this release cannot be written (a finished mirror on a read-only mount): nothing is
+        fetched for it, since nothing fetched could be kept (it would be fetched again on every request)."""
+        return self.store.read_only
+
     def can_fetch(self, remote: bool | None = None) -> bool:
         if self.settings.offline:
             return False
-        return self.settings.allow_remote_fetch if remote is None else remote
+        allowed = self.settings.allow_remote_fetch if remote is None else remote
+        return allowed and not self.read_only
 
     def no_fetch_reason(self, remote: bool | None = None) -> str:
         """Why :meth:`can_fetch` says no for ``remote`` (completes :class:`NotMirrored` messages)."""
         if self.settings.offline:
             return OFFLINE_REASON
-        return NO_REMOTE_FETCH_REASON if remote is None else MIRROR_ONLY_REASON
+        if remote is False:
+            return MIRROR_ONLY_REASON
+        if remote is None and not self.settings.allow_remote_fetch:
+            return NO_REMOTE_FETCH_REASON
+        return READ_ONLY_REASON if self.read_only else NO_REMOTE_FETCH_REASON
+
+    def _damaged(self, relpath: str, remote: bool | None) -> DamagedFile:
+        """A damaged stored copy that cannot be replaced now: say why (offline keeps the familiar wording)."""
+        reason = self.no_fetch_reason(remote)
+        if reason == OFFLINE_REASON:
+            return DamagedFile(relpath)
+        return DamagedFile(
+            relpath,
+            f"{relpath} is damaged in the local mirror (cut off or unreadable) and cannot be fetched again "
+            f"now: {reason}",
+        )
 
     def get_bytes(
         self,
@@ -920,7 +1013,7 @@ class CommunitySource:
                 return raw
         if not self.can_fetch(remote):
             if state == DAMAGED:
-                raise DamagedFile(relpath)
+                raise self._damaged(relpath, remote)
             raise NotMirrored(relpath, self.no_fetch_reason(remote))
         self._check_unparseable(relpath)
         with self._inflight_guard(relpath):
@@ -996,7 +1089,7 @@ class CommunitySource:
                     raise UpstreamError(f"{relpath} is not valid JSON: {exc}") from exc
                 if marked or attempt:
                     if not self.can_fetch(remote):
-                        raise DamagedFile(relpath) from exc
+                        raise self._damaged(relpath, remote) from exc
                     return self.get_json(relpath, remote=remote, refresh=True)  # one fresh copy
                 # not marked: the copy that was read is no longer the stored one; read the stored one
         self._unparseable.pop(relpath, None)
@@ -1053,6 +1146,11 @@ class CommunitySource:
         lock = threading.Lock()
         state: dict[str, Any] = {"failures": 0, "reason": ""}
         online = self.can_fetch(remote=True)
+        not_fetched = (
+            "offline mode: not fetched"
+            if online or self.settings.offline
+            else f"not fetched: {self.no_fetch_reason(remote=True)}"
+        )
 
         def halt(reason: str) -> None:
             with lock:
@@ -1068,7 +1166,7 @@ class CommunitySource:
             if before in (PRESENT, ABSENT) and not refresh:
                 return FetchResult(relpath, before)  # a damaged copy is fetched again below
             if not online:
-                return FetchResult(relpath, "error", error="offline mode: not fetched")
+                return FetchResult(relpath, "error", error=not_fetched)
             if not stop.is_set() and should_stop and should_stop():
                 stop.set()
             if stop.is_set():
@@ -1083,9 +1181,11 @@ class CommunitySource:
             except CommunitiesError as exc:
                 failure = str(exc)
             except OSError as exc:
-                failure = f"could not store the file: {exc}"
+                # The client reads why (a job's errors reach API and MCP clients); the path goes to the log.
+                _log.error("could not store %s: %s", relpath, exc)
+                failure = f"could not store the file ({_os_error(exc)})"
                 if exc.errno in _FATAL_DISK:
-                    halt(f"the local disk refuses new files ({exc.strerror or exc})")
+                    halt(f"the local disk refuses new files ({_os_error(exc)})")
             except Exception as exc:  # noqa: BLE001 - one odd file must not end the run
                 failure = f"{type(exc).__name__}: {exc}"
             else:

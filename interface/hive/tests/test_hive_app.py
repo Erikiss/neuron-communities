@@ -401,8 +401,22 @@ STORAGE_DETAIL = "the server cannot read or write its data directory or local re
         (401, {"detail": "missing API key"}, "refused the API key (check NEURON_COMMUNITIES_API_KEY"),
         (421, {"detail": "host"}, "NC_ALLOWED_HOSTS"),
         (429, {"detail": "slow down"}, "busy"),
-        (503, {"error": "upstream_busy", "detail": "upstream busy"}, "busy"),
-        (503, {"detail": "busy"}, "busy"),
+        # Goodfire's server, not the interface: the interface runs and says so (before: "the interface is busy",
+        # and for a 502 the same words as a gateway's own 502).
+        (
+            503,
+            {"error": "upstream_busy", "detail": "upstream asked for a pause; try again in 60 s"},
+            "the release server (Goodfire's) asks to wait (the interface runs; not a mistake in this call); "
+            "try again in about a minute",
+        ),
+        (
+            502,
+            {"error": "upstream", "detail": "communities/7.json failed after 1 attempts (ConnectError)"},
+            "the release server (Goodfire's) cannot be read right now (the interface runs; not a mistake in "
+            "this call); try again later: communities/7.json failed after 1 attempts (ConnectError)",
+        ),
+        (502, {"detail": "Bad Gateway"}, "unavailable: the interface answered HTTP 502: Bad Gateway"),
+        (503, {"detail": "busy"}, "unavailable: the interface is busy (HTTP 503)"),
         (
             503,
             {"error": "damaged", "detail": "communities/7.json is damaged: not JSON"},
@@ -480,6 +494,22 @@ def test_one_deadline_covers_every_request_of_an_action(monkeypatch, fake_server
     assert out["status"] == "error" and "did not answer within 0.45 s" in out["message"], out
     monkeypatch.setattr(program, "DEADLINE", 5.0)
     assert act(program, MIND, "search", {"q": "x"})["status"] == "done"
+
+
+def test_an_answer_that_takes_too_long_is_not_called_unreachable(monkeypatch, fake_server):
+    # Before: a request that got no answer within TIMEOUT (the interface still reading a file through from
+    # Goodfire's server, retrying) was "unreachable (TimeoutError); ask the operator", the words for an
+    # interface that does not run.
+    fake_server.answer("/api/v1/info", body={"release_id": "r1", "release_url": RELEASE_URL})
+    fake_server.answer("/api/v1/communities/7", raw=_slow({"id": "7"}, 0.6))
+    program = load_program(monkeypatch, fake_server.url)
+    monkeypatch.setattr(program, "TIMEOUT", 0.2)
+    out = act(program, MIND, "community", {"id": "7"})
+    assert out["status"] == "error", out
+    assert "did not answer within 0.2 s (it may be waiting for the release server" in out["message"]
+    assert "unreachable" not in out["message"] and "operator" not in out["message"]
+    closed = load_program(monkeypatch, closed_url())
+    assert "unreachable" in act(closed, MIND, "community", {"id": "7"})["message"]  # nothing listens there
 
 
 HOSTILE = (
@@ -656,6 +686,11 @@ def test_the_whole_community_span_is_named_where_it_reaches_further(monkeypatch,
     hits = act(program, MIND, "neuron", {"neuron": "L6:887"})["detail"]["communities"]
     assert (hits[0]["span"], hits[0]["span_whole"], hits[0]["neurons_whole"]) == ("L0-L3", "L0-L21", 77)
     assert hits[1]["span"] == "L29" and "span_whole" not in hits[1] and "span_whole" not in hits[2]
+    # A person's graph says the same: each whole value right after the main span's (before: "L0-L3 | 10 neurons
+    # (whole: L0-L21)", as if the 10 neurons spanned L0-L21, and without the whole community's 77).
+    items = {i["id"]: i for i in act(program, PERSON, "neuron", {"neuron": "L6:887"})["graph"]["items"]}
+    assert items["c-1"]["text"].startswith("L0-L3 (whole L0-L21) | 10 neurons (whole 77) | ")
+    assert items["c-2"]["text"].startswith("L29 | ") and "whole" not in items["c-2"]["text"]
 
 
 def test_a_random_order_names_its_seed(monkeypatch, fake_server):

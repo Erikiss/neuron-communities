@@ -205,6 +205,24 @@ def test_neuron_and_overlap_views_show_all_of_each_community(cli):
     assert "all neurons" in overlap.stdout and "main span" in overlap.stdout and "L0-L12" in overlap.stdout
 
 
+def test_a_search_by_a_neuron_shows_all_of_each_community(cli):
+    # Before: `search L12:50` listed 300101 as "10 neurons, span L0-L3", a span without the neuron's layer,
+    # while `neuron L12:50` showed all of the community (12 neurons, L0-L12).
+    cli("mirror", "--all")
+    found = cli("search", "L12:50")
+    for text in ("span neurons", "main span", "all neurons", "all layers"):
+        assert text in found.stdout, text
+    row = next(line for line in found.stdout.splitlines() if line.lstrip("│ ").startswith(fr.BIG))
+    assert "L0-L3" in row and "L0-L12" in row and " 12 " in row
+    narrow = cli("search", "L12:50", columns=80).stdout
+    assert "L0-L12" in narrow and "all layers" in narrow
+    md = cli("search", "L12:50", "--md").stdout
+    assert "L0–L3 (main span; whole community: 12 neurons · L0–L12)" in md
+    # a search that names no neuron keeps its columns
+    plain = cli("search", "castles").stdout
+    assert "all layers" not in plain and "main span" not in plain
+
+
 @pytest.mark.parametrize("columns", [118, 125, 135, 145, 155, 200])
 def test_neuron_and_overlap_views_never_cut_an_id_or_squeeze_the_name(cli, columns):
     # Before: from 118 columns on, these views were tables of up to 14 columns whatever the terminal's width,
@@ -406,6 +424,28 @@ def test_a_mirror_where_some_files_fail_says_so_in_its_exit_status(cli, release)
     again = cli("mirror", fr.BIG, fr.INNER)  # the failed file is fetched, the other one is not
     assert again.exit_code == 0 and "fetched 1 files" in again.stdout
     assert release.count(f"communities/{fr.INNER}.json") == 1
+
+
+def test_a_mirror_that_cannot_be_written_is_refused_before_any_download(cli, release, data_dir, monkeypatch):
+    # Before: `mirror` downloaded the file on a read-only mirror, could not keep it, and asked to run the
+    # same command again later, which could never succeed; `status` said jobs were allowed.
+    assert cli("mirror", fr.INNER).exit_code == 0
+    prepare = upstream.Store._prepare
+
+    def read_only_disk(db: sqlite3.Connection) -> None:  # what SQLite says on a read-only mount
+        if db.execute("PRAGMA database_list").fetchone()[2]:
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+        prepare(db)
+
+    monkeypatch.setattr(upstream.Store, "_prepare", staticmethod(read_only_disk))
+    result = cli("mirror", fr.BIG)
+    failed(
+        result, f"the mirror in {data_dir} is read-only for this process: nothing downloaded could be kept"
+    )
+    assert "again later" not in result.output and release.count(f"communities/{fr.BIG}.json") == 0
+    assert cli("mirror", fr.INNER).exit_code == 0  # nothing to download: fine
+    jobs = " ".join(cli("status").stdout.split())
+    assert "API/MCP jobs: none: the data directory of this server is read-only" in jobs
 
 
 def test_mirror_options_are_checked_like_every_other_option(cli, release):
@@ -666,6 +706,7 @@ def test_status_says_what_api_and_mcp_jobs_may_do(cli):
     text = " ".join(cli("status").stdout.split())
     assert "API/MCP jobs: at most 200 communities per job" in text and "max_per_job" not in text
     off = " ".join(cli("status", NC_ALLOW_MIRROR="0").stdout.split())
-    assert "API/MCP jobs: none (NC_ALLOW_MIRROR=0, or offline)" in off
+    assert "API/MCP jobs: none: mirror jobs are switched off on this server (NC_ALLOW_MIRROR=0)" in off
+    assert "refusal" not in off  # said in the jobs line, not as a line of its own
     data = json.loads(cli("status", "--json").stdout)
     assert (data["max_per_job"], data["allowed"]) == (200, True)

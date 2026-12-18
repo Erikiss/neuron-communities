@@ -47,7 +47,8 @@ with one line: back it up by copying the directory.
 Shell commands in the notebook (``!communities ...``) are processes of their own
 that read the ``NC_*`` variables, so :func:`open_communities` and :func:`start`
 hand them the release they serve: ``NC_LOCAL_RELEASE`` names a local release (and
-is removed for Goodfire's), and in Colab ``NC_DATA_DIR`` names the mirror.
+is removed for Goodfire's), ``NC_RELEASE_URL`` a release URL given to them, and
+``NC_DATA_DIR`` a ``data_dir`` given to them (in Colab also the session disk).
 
 IPython and ``google.colab`` are imported only when needed, so this module also
 imports in plain Python (and in the tests).
@@ -91,6 +92,7 @@ __all__ = [
     "COLAB_DATA_DIR",
     "DRIVE_DIR",
     "INSTALL_SPEC",
+    "NOTEBOOK_API",
     "Exported",
     "NotebookServer",
     "backup",
@@ -113,6 +115,12 @@ __all__ = [
     "table",
 ]
 
+#: What the Colab notebook may rely on beyond the names it uses: raised whenever the notebook comes to need a
+#: new behaviour of these helpers (its install cell requires at least its own number, so that it does not keep
+#: an older package that has every name but behaves otherwise).  4: tables of a neuron, an overlap and a
+#: neuron search name the main span and the whole community; tables and views show control characters as
+#: escapes; a read-only mirror is said to be one.
+NOTEBOOK_API = 4
 #: Where Colab keeps the mirror unless NC_DATA_DIR says otherwise (the local disk of the session).
 COLAB_DATA_DIR = Path("/content/neuron-communities")
 #: Folder on Google Drive (mounted at /content/drive) that the Colab notebook keeps its backup archive in.
@@ -172,15 +180,28 @@ def in_colab() -> bool:
         return False
 
 
+#: What this notebook put into the environment for shell commands (variable -> value).  A variable that still
+#: holds that value is the notebook's own, not the user's: a later call may change or drop it.
+_exported: dict[str, str] = {}
+
+
+def _ours(key: str) -> bool:
+    """The environment variable ``key`` holds what this notebook put there itself."""
+    value = os.environ.get(key)
+    return value is not None and _exported.get(key) == value
+
+
 def settings_for_notebook(**overrides: Any) -> Settings:
     """Settings from the environment, with a data directory that suits the notebook host.
 
     In Colab the mirror lives on the session's own disk (:data:`COLAB_DATA_DIR`)
     unless ``NC_DATA_DIR`` names another place.  ``local=DIR`` (or
     ``local_release=DIR``) serves the local release in that directory, and
-    ``local=None`` Goodfire's release even when ``NC_LOCAL_RELEASE`` names one;
-    so does ``release_url=URL``.  The release a call names wins over the one in
-    the environment, where an earlier call left its own for shell commands.
+    ``release_url=URL`` Goodfire's release at that address.  ``local=None`` (or
+    ``release_url=None``) is Goodfire's release as you set it up: the one your own
+    ``NC_RELEASE_URL`` names, else the current one (as without settings); a release an
+    earlier call left in the environment for shell commands counts no more then.  The release a call names
+    wins over the one in the environment; a call that names none keeps it.
     """
     if "local" in overrides:
         overrides["local_release"] = overrides.pop("local")
@@ -191,8 +212,12 @@ def settings_for_notebook(**overrides: Any) -> Settings:
             "local= and release_url= name two releases, and one process serves one: give only one of them "
             "(local=None: Goodfire's release)"
         )
-    settings = Settings.from_env(local_release="local_release" not in overrides and not url)
-    if local and settings.release_url:  # a release URL of the environment gives way to the local release
+    named = bool({"local_release", "release_url"} & overrides.keys())
+    settings = Settings.from_env(local_release=not named)
+    goodfires = named and not local and not url  # local=None, release_url=None or "": Goodfire's release
+    if settings.release_url and (local or (goodfires and _ours("NC_RELEASE_URL"))):
+        # A release URL of the environment gives way to a local release; the one this notebook left there
+        # for shell commands also gives way to Goodfire's release as set up (local=None).
         settings = replace(settings, release_url=None)
     if in_colab() and not os.environ.get("NC_DATA_DIR", "").strip():
         settings = settings.with_overrides(data_dir=COLAB_DATA_DIR)
@@ -269,32 +294,49 @@ def open_communities(**settings: Any) -> Communities:
     of Goodfire's (read-only; nothing is downloaded).
 
     Shell commands in the notebook (``!communities search ...``) get the same
-    release: ``NC_LOCAL_RELEASE`` is set for this process to a local release and
-    removed for Goodfire's, and ``NC_RELEASE_URL`` names a release URL given
-    here (so later services, too, keep the release until ``local=`` or
-    ``release_url=`` names another; ``local=None`` is Goodfire's).  In Colab,
-    ``NC_DATA_DIR`` is also set when it is unset, so that they use the same mirror.
+    release and mirror: ``NC_LOCAL_RELEASE`` is set for this process to a local
+    release and removed for Goodfire's, ``NC_RELEASE_URL`` names a release URL
+    given here, and ``NC_DATA_DIR`` a ``data_dir`` given here (in Colab also the
+    session disk, unless you set ``NC_DATA_DIR`` yourself).  Later services, too,
+    keep them until a call names another (``local=None``: Goodfire's release).
     """
     global _nc
     if _nc is None or settings:
         _nc = Communities(settings_for_notebook(**settings))
-        _hand_to_shell(_nc.settings)
+        _hand_to_shell(_nc.source.settings, data_dir=settings.get("data_dir") is not None)
     return _nc
 
 
-def _hand_to_shell(settings: Settings) -> None:
-    """Shell commands read the environment: name the release (and in Colab the mirror) this notebook serves."""
-    if in_colab() and not os.environ.get("NC_DATA_DIR", "").strip():
-        os.environ["NC_DATA_DIR"] = str(settings.data_dir)
+def _export(key: str, value: str) -> None:
+    """Hand ``value`` to shell commands; a variable that already holds it stays as it is (perhaps the user's)."""
+    if os.environ.get(key) != value:
+        os.environ[key] = value
+        _exported[key] = value
+
+
+def _unexport(key: str) -> None:
+    os.environ.pop(key, None)
+    _exported.pop(key, None)
+
+
+def _hand_to_shell(settings: Settings, *, data_dir: bool = False) -> None:
+    """Shell commands read the environment: name the release and the mirror this notebook serves.
+
+    ``NC_DATA_DIR`` is set when the call named ``data_dir``, and in Colab also when it
+    is unset or still holds what this notebook set; a value of your own stays otherwise.
+    """
+    current = os.environ.get("NC_DATA_DIR", "").strip()
+    if data_dir or (in_colab() and (not current or _ours("NC_DATA_DIR"))):
+        _export("NC_DATA_DIR", str(settings.data_dir))
     if settings.local_release is not None:
-        os.environ["NC_LOCAL_RELEASE"] = str(settings.local_release)
-        os.environ.pop("NC_RELEASE_URL", None)  # a local release excludes a release URL
+        _export("NC_LOCAL_RELEASE", str(settings.local_release))
+        _unexport("NC_RELEASE_URL")  # a local release excludes a release URL
     else:
-        os.environ.pop("NC_LOCAL_RELEASE", None)
+        _unexport("NC_LOCAL_RELEASE")
         if settings.release_url:  # as `communities serve` hands on --release-url
-            os.environ["NC_RELEASE_URL"] = settings.release_url
+            _export("NC_RELEASE_URL", settings.release_url)
         else:
-            os.environ.pop("NC_RELEASE_URL", None)
+            _unexport("NC_RELEASE_URL")
 
 
 def _service(nc: Communities | None) -> Communities:
@@ -379,7 +421,8 @@ def start(
     ``public_url`` is the address your browser reaches the server under, when it is
     neither Colab's proxy nor this machine.  Calling ``start()`` again stops the
     previous server first.  ``start(local=DIR)`` serves the local release in ``DIR``
-    (a new service; not together with ``nc``).
+    and ``start(release_url=URL)`` the release at that address (a new service each;
+    not together with ``nc``, which keeps serving the release it has).
     """
     global _current
     import logging
@@ -388,14 +431,16 @@ def start(
 
     from .api import create_app
 
+    release = sorted({"local", "local_release", "release_url"} & set(settings))
+    if nc is not None and release:  # refused before anything changes (a running server keeps running)
+        raise ValueError(
+            f"start({release[0]}=...) opens a service of its own: leave out nc, or open it with "
+            f"open_communities({release[0]}=...); a service passed in keeps serving the release it has"
+        )
     if _current is not None:
         _current.stop()
         _current = None
     colab = in_colab()
-    if nc is not None and ({"local", "local_release"} & set(settings)):
-        raise ValueError(
-            "start(local=DIR) opens a service of its own: leave out nc, or open it with local=DIR"
-        )
     if nc is None:
         nc = open_communities(**settings)
     elif settings:
@@ -403,7 +448,9 @@ def start(
     if colab and "*" not in nc.settings.allowed_hosts:
         # Reached only through Colab's authenticated proxy, under internal host names (see the module docstring).
         nc.settings = nc.settings.with_overrides(allowed_hosts=(*nc.settings.allowed_hosts, "*"))
-    _hand_to_shell(nc.settings)  # shell commands in the notebook see the release the page shows
+    # Shell commands in the notebook see the release and the mirror the page shows: those of the service's
+    # source (settings given here for a service passed in reach only the server).
+    _hand_to_shell(nc.source.settings)
 
     # Library chatter at INFO level (the MCP session manager, every HTTP request) is only noise in a notebook.
     for name in ("mcp", "httpx", "httpcore"):
@@ -529,7 +576,11 @@ def backup(target: str | Path, nc: Communities | None = None) -> Path:
     path = target / f"{ARCHIVE_PREFIX}{release}.tar" if target.is_dir() or not target.suffix else target
     path.parent.mkdir(parents=True, exist_ok=True)
     files = sorted(p for p in store.files_dir.rglob("*.gz") if p.is_file() and not p.name.startswith("."))
-    with tempfile.TemporaryDirectory(dir=data_dir, prefix=".backup-") as tmp:
+    try:
+        work = tempfile.TemporaryDirectory(dir=data_dir, prefix=".backup-")
+    except OSError:  # a mirror on a read-only mount: the archive is built in the default temporary directory
+        work = tempfile.TemporaryDirectory(prefix="nc-backup-")
+    with work as tmp:
         local = Path(tmp) / path.name
         with tarfile.open(local, "w") as tar:
             for f in files:
@@ -756,7 +807,7 @@ def _items(result: Any) -> list[Any]:
     return list(result)
 
 
-def rows(result: Any) -> list[dict[str, Any]]:
+def rows(result: Any, *, whole: bool | None = None) -> list[dict[str, Any]]:
     """One flat row per community, for tables.
 
     ``result`` is what the service answers: a search (or its hits), similar
@@ -769,12 +820,23 @@ def rows(result: Any) -> list[dict[str, Any]]:
     A neuron or overlap report counts every neuron of a community, also those outside its main span: its
     rows name the main span's columns ``span neurons`` and ``main span`` and add ``all neurons`` and
     ``all layers`` (the whole community), so that a row never seems to leave out the neuron asked about.
+    So do the rows of a search whose query names neurons (``L22:13659``) and of overlapping communities
+    however they come (``ov.neighbours``, one of them).  ``whole=True`` asks for these columns for any
+    rows (``rows(report.communities, whole=True)``: a plain list does not say where it came from),
+    ``whole=False`` for the plain ones.
     """
+    return _rows(result, whole)[0]
+
+
+def _rows(result: Any, whole: bool | None) -> tuple[list[dict[str, Any]], bool]:
+    """:func:`rows`, and whether they have the whole community's columns."""
     from .render import span_text
 
-    whole = _whole(result)
+    items = _items(result)
+    if whole is None:
+        whole = _whole(result, items)
     out: list[dict[str, Any]] = []
-    for item in _items(result):
+    for item in items:
         extra: dict[str, Any] = {}
         c = item
         if isinstance(item, (SearchHit, SimilarHit)):
@@ -811,23 +873,45 @@ def rows(result: Any) -> list[dict[str, Any]]:
                 "mirrored": c.mirrored,
             }
         )
-    return out
+    return out, whole
 
 
-def _whole(result: Any) -> bool:
-    """Whether ``result`` counts every neuron of its communities (a neuron or overlap report)."""
-    return isinstance(result, (NeuronReport, OverlapReport, Neighbour))
+def _whole(result: Any, items: list[Any]) -> bool:
+    """Whether the rows of ``result`` (its ``items``) count every neuron of their communities: those of a
+    neuron or overlap report, of a search whose query names neurons, and overlapping communities
+    (:class:`Neighbour`) also in a list of their own."""
+    if isinstance(result, (NeuronReport, OverlapReport)):
+        return True
+    if isinstance(result, SearchResponse):
+        return bool(result.query.neurons)
+    return any(isinstance(item, Neighbour) for item in items)
 
 
-def table(result: Any) -> Any:
-    """:func:`rows` as a pandas DataFrame (Colab has pandas); without pandas, the rows themselves."""
-    data = rows(result)
+#: The text columns of a table that come from the release (shown, not acted on: see :func:`table`).
+_TEXT_COLUMNS = ("name", "class")
+
+
+def table(result: Any, *, whole: bool | None = None) -> Any:
+    """:func:`rows` as a pandas DataFrame (Colab has pandas); without pandas, the rows themselves.
+
+    A table is for reading: control and bidi characters in a name show as ``⟨U+202E⟩`` (as in
+    :func:`show_search`), where pandas would hand them to the page or the terminal as they are.
+    :func:`rows` keeps the text exactly.
+    """
+    from .render import show_controls
+
+    data, whole = _rows(result, whole)
     try:
         import pandas as pd
     except ImportError:
         return data
-    columns = _WHOLE_COLUMNS if _whole(result) else _COLUMNS
-    return pd.DataFrame(data) if data else pd.DataFrame(columns=list(columns))
+    if not data:
+        return pd.DataFrame(columns=list(_WHOLE_COLUMNS if whole else _COLUMNS))
+    shown = [
+        {k: show_controls(v) if k in _TEXT_COLUMNS and isinstance(v, str) else v for k, v in r.items()}
+        for r in data
+    ]
+    return pd.DataFrame(shown)
 
 
 # --------------------------------------------------------------------------- mirror, export, download
@@ -867,7 +951,13 @@ def mirror(request: MirrorRequest, *, nc: Communities | None = None, progress: b
         nc.index_mirrored(plan.communities)
         return MirrorReport()
     if not nc.source.can_fetch(remote=True):
-        print("Offline (NC_OFFLINE=1): nichts geladen · nothing fetched")
+        if nc.settings.offline:
+            print("Offline (NC_OFFLINE=1): nichts geladen · nothing fetched")
+        else:  # a mirror this runtime may not write: nothing downloaded could be kept
+            print(
+                f"Der Spiegel in {nc.settings.data_dir} ist schreibgeschützt: nichts geladen · "
+                f"the mirror in {nc.settings.data_dir} is read-only: nothing fetched"
+            )
         return MirrorReport(requested=est["files_to_fetch"])
     rate = nc.source.settings.requests_per_second
     limit = nc.settings.max_mirror_communities

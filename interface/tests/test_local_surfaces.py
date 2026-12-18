@@ -433,6 +433,7 @@ def no_notebook_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """No server or shared service of the notebook before the test, and none left behind."""
     monkeypatch.setattr(notebook, "_current", None)
     monkeypatch.setattr(notebook, "_nc", None)
+    monkeypatch.setattr(notebook, "_exported", {})
     yield
     if notebook._current is not None:
         notebook._current.stop()
@@ -513,6 +514,9 @@ def test_a_release_url_after_a_local_release_is_goodfires_release(
     again = notebook.open_communities(local=built)
     assert again.is_local and "NC_RELEASE_URL" not in os.environ
     assert notebook.open_communities(local=None).settings.release_url is None
+    assert notebook.open_communities(local=built).is_local
+    goodfires = notebook.open_communities(release_url=None)  # names Goodfire's release, as local=None does
+    assert not goodfires.is_local and "NC_LOCAL_RELEASE" not in os.environ
     with pytest.raises(ValueError, match=r"local=None: Goodfire's release"):
         notebook.open_communities(local=built, release_url=url)
 

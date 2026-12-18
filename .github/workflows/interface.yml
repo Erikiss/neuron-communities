@@ -40,16 +40,12 @@ jobs:
         run: ruff check .
       - name: ruff format
         run: ruff format --check .
-      # The page is plain ES modules, served as they are: a syntax error in one would ship a blank page.
-      # (Node comes with the runner image.)
-      - name: Syntax of the web page's modules
-        run: |
-          for f in src/nc_interface/web/app.js src/nc_interface/web/js/*.js; do
-            node --input-type=module --check < "$f" || { echo "::error file=interface/$f::not a valid ES module"; exit 1; }
-          done
-      # Linked as a browser links them before it runs any (nothing is run here): an import of a file that is
-      # not there, or of a name its module does not export, leaves the page without its scripts as well.
-      - name: The web page's modules link
+      # The page's scripts are served as they are, with no build step: a syntax error in one would ship a blank
+      # page.  Checked as the pages load them, and nothing is run (Node comes with the runner image): every
+      # script a page names is there, a classic script (js/boot.js) parses as one, and the ES modules parse and
+      # link as a browser links them before it runs any (an import of a file that is not there, or of a name
+      # its module does not export, leaves the page without its scripts as well).
+      - name: The web page's scripts parse and link
         run: node --experimental-vm-modules --no-warnings tests/web_modules.mjs
 
   test:
@@ -80,8 +76,9 @@ jobs:
       # world written by the tests), nbformat for the check of the Colab notebook and cmarkgfm for the check
       # of the Markdown that GitHub-flavoured views show; pyproject's addopts deselect the tests marked live
       # (they would talk to static.goodfire.ai) and slow (they run the pipeline's smoke test, which needs
-      # torch).  The contract tests of the hive and of PeTTa need checkouts of those projects
-      # (OMEGAHIVE_SRC, OMEGA_SRC, PETTA_PATH) and are skipped here.
+      # torch).  Node (on the runner image) runs the page's own translation of every note wording of the
+      # service (tests/test_web_notes.py with tests/web_notes.mjs).  The contract tests of the hive and of
+      # PeTTa need checkouts of those projects (OMEGAHIVE_SRC, OMEGA_SRC, PETTA_PATH) and are skipped here.
       - name: Test
         run: python -m pytest
 

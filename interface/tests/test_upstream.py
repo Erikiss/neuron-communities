@@ -1,6 +1,7 @@
 import dataclasses
 import gzip
 import json
+import shutil
 import sqlite3
 import threading
 import time
@@ -317,6 +318,101 @@ def test_a_finished_mirror_in_a_directory_it_may_not_write_is_read_through_a_cop
             Store(root)
     again = Store(root)  # the file itself was never changed
     assert not again.read_only and again.status("communities/9.json") == UNKNOWN
+    again.close()
+
+
+def _copy_of_an_open_mirror(tmp_path):
+    """A copy of a mirror taken while its manifest was open (a server that crashed, or still runs): the rows
+    are in manifest.sqlite-wal, the -shm file is next to it, and one stored file has no row at all."""
+    root = tmp_path / "rel"
+    store = Store(root)
+    store.write("communities/7.json", b'{"id": "7"}')
+    store.mark_absent("communities/8.json")
+    other = Store(tmp_path / "other")
+    other.write("communities/9.json", b'{"id": "9"}')
+    other.close()
+    (tmp_path / "other" / "files" / "communities" / "9.json.gz").replace(
+        root / "files" / "communities" / "9.json.gz"
+    )
+    copy = tmp_path / "copy"
+    shutil.copytree(root, copy)
+    store.close()
+    assert (copy / "manifest.sqlite-wal").stat().st_size > 0 and (copy / "manifest.sqlite-shm").is_file()
+    return copy
+
+
+def _write_protect(root, writable: bool) -> None:
+    for path in [root, *root.rglob("*")]:
+        mode = path.stat().st_mode
+        path.chmod(mode | 0o200 if writable else mode & ~0o222)
+
+
+@pytest.mark.parametrize("how", ["permissions", "simulated"])
+def test_a_manifest_left_with_its_wal_in_a_read_only_directory_is_read_with_the_wal(
+    tmp_path, monkeypatch, how
+):
+    # Before: such a manifest opened fine (SQLite needs to write nothing to open it with its -wal and -shm) and
+    # failed at its first write, here adopting the file without a row: the release did not load, every data
+    # route answered 503 storage.  The copy in memory was made as immutable, which leaves the -wal file out.
+    copy = _copy_of_an_open_mirror(tmp_path)
+    if how == "simulated":  # root may write a directory without write permission
+        monkeypatch.setattr(Store, "_writable", lambda self, path: False)
+    else:
+        _write_protect(copy, writable=False)
+        try:
+            (copy / "probe").write_text("x")
+        except PermissionError:
+            pass
+        else:
+            _write_protect(copy, writable=True)
+            pytest.skip("this user may write a read-only directory (root with CAP_DAC_OVERRIDE)")
+    try:
+        store = Store(copy)
+        assert store.read_only
+        assert store.status("communities/7.json") == PRESENT  # rows of the -wal file are kept
+        assert store.status("communities/8.json") == ABSENT
+        assert store.status("communities/9.json") == PRESENT  # adopted, in memory
+        assert store.read("communities/9.json") == b'{"id": "9"}'
+        store.close()
+        if how == "permissions":
+            # without the -shm file SQLite cannot read the -wal file read-only: the manifest itself is read
+            _write_protect(copy, writable=True)
+            (copy / "manifest.sqlite-shm").unlink()
+            _write_protect(copy, writable=False)
+            bare = Store(copy)
+            assert bare.read_only and bare.status("communities/9.json") == PRESENT
+            bare.close()
+    finally:
+        _write_protect(copy, writable=True)
+
+
+def test_a_manifest_that_turns_out_read_only_at_a_write_goes_on_in_memory(tmp_path):
+    # The permissions said yes, SQLite says no at the first write (a read-only mount the permissions do not
+    # show): the copy in memory takes over there, instead of the request failing on bookkeeping.
+    root = tmp_path / "rel"
+    first = Store(root)
+    first.write("communities/7.json", b'{"id": "7"}')
+    first.close()
+    store = Store(root)
+    real = store._db
+
+    class Refusing:  # a connection that reads, but whose every write SQLite refuses
+        def execute(self, sql, args=()):
+            if not sql.lstrip().upper().startswith("SELECT"):
+                raise sqlite3.OperationalError("attempt to write a readonly database")
+            return real.execute(sql, args)
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+    store._db = Refusing()
+    assert not store.read_only
+    store.mark_absent("communities/8.json")
+    assert store.read_only and store.status("communities/8.json") == ABSENT
+    assert store.status("communities/7.json") == PRESENT  # copied from the refused connection
+    store.close()
+    again = Store(root)  # the file was never changed
+    assert not again.read_only and again.status("communities/8.json") == UNKNOWN
     again.close()
 
 

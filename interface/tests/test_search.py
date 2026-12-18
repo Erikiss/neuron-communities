@@ -387,7 +387,13 @@ def test_inline_ranges_narrow_the_structured_ones(mirrored):
         ("suff:>0.1 suff:<=0.1", r"suff:<=0.1 has nothing in common .* \(>0.1\)"),
         ("nec:>1.5 nec:<3 nec:>=4", r"nec:>=4 has nothing in common .* \(>1.5 <3\)"),
         ("nec:>=0.25 nec:<=0.75 nec:>1", r"nec:>1 has nothing in common .* \(0.25..0.75\)"),
-        ("neurons:>5 neurons:<6", r"neurons:<6 has nothing in common .* \(>=6\)"),
+        ("neurons:>5 neurons:<6", r"neurons:<6 has nothing in common .* \(>5\)"),
+        # as written also where the float next to the bound is written as long, and at zero (before: "<-0",
+        # ">=1e-323")
+        ("nec:<0 nec:>0", r"nec:>0 has nothing in common .* \(<0\)"),
+        ("suff:<-0 suff:>0", r"suff:>0 has nothing in common .* \(<-0\)"),
+        ("nec:>5e-324 nec:<1e-323", r"nec:<1e-323 has nothing in common .* \(>5e-324\)"),
+        ("nec:4..4 nec:>5", r"nec:>5 has nothing in common .* \(4\)"),
         ("span:0..5 span:10..20", r"span:10..20 has nothing in common .* \(0..5\)"),
         (
             "layer:0..2 layer:10..12",
@@ -402,6 +408,9 @@ def test_bounds_that_cannot_both_hold_are_errors(mirrored, query, message):
         mirrored.search(query)
     with pytest.raises(ValueError, match="nothing in common"):
         mirrored.search(SearchQuery(q="neurons:<=3", min_neurons=4))
+    # a bound of a parameter is written anew, -0.0 as 0
+    with pytest.raises(ValueError, match=r"nec:>0.5 has nothing in common .* \(<=0\);"):
+        mirrored.search(SearchQuery(q="nec:>0.5", max_nec=-0.0))
 
 
 def test_prompt_and_kl_filters(mirrored):
@@ -612,6 +621,31 @@ def test_random_order_without_a_seed_draws_one_and_names_it(monkeypatch):
     assert (seeded.query.seed, seeded.notes) == (9, [])
     assert parse_query(SearchQuery(sort="random", seed=0)).query.seed == 0  # 0 is a seed too
     assert parse_query(SearchQuery(q="plural")).query.seed is None  # other orders draw none
+
+
+def test_a_seed_without_another_order_goes_on_in_the_random_order(mirrored):
+    # Before: "add seed:N to the query" (every surface's hint) gave the relevance order with no word once the
+    # next page left out the sort parameter of the first: seed: was echoed and ignored.
+    first = mirrored.search(SearchQuery(q="", sort="random", limit=4))
+    seed = first.query.seed
+    following = mirrored.search(SearchQuery(q=f"seed:{seed}", offset=4, limit=50))
+    assert following.query.sort == "random" and following.notes == []
+    assert [h.community.id for h in first.hits + following.hits] == ids(
+        mirrored, "", sort="random", seed=seed
+    )
+    assert parse_query(SearchQuery(seed=5)).query.sort == "random"  # a structured seed alike
+    # another order, named as a parameter or in the query (also relevance, written out): the seed does nothing,
+    # and the answer says so
+    for query, order in (
+        (SearchQuery(q="seed:5", sort="prompts"), "prompts"),
+        (SearchQuery(q="sort:relevance seed:5"), "relevance"),
+    ):
+        parsed = parse_query(query)
+        assert parsed.query.sort == order and parsed.notes == [
+            f"seed:5 orders only sort:random; this answer is sorted by {order} (leave out the other sort, or "
+            "add sort:random, to page through the random order)"
+        ]
+    assert parse_query(SearchQuery(q="sort:random seed:5")).notes == []
 
 
 def test_a_drawn_seed_repeats_its_order(mirrored):

@@ -307,6 +307,7 @@ const S = {
   'c.unlabelledName': ['Community {id} ohne Label', 'unlabelled community {id}'],
   'c.similarNoLabel': ['Diese Community hat kein Label: Es gibt keinen Text, mit dem sich andere vergleichen ließen.', 'This community has no label: there is no text to compare others with.'],
   'c.overlapNoneLocal': ['Keine andere Community teilt Neuronen mit dieser.', 'No other community shares neurons with this one.'],
+  'c.overlapNonePartialLocal': ['Keine andere Community, deren Detaildatei sich in diesem lokalen Release lesen lässt, teilt Neuronen mit dieser.', 'No other community whose detail file can be read in this local release shares neurons with this one.'],
   'c.noDetailLocal': ['Keine lesbare Detaildatei in der lokalen Welt', 'No readable detail file in the local world'],
   'c.noDetailLocalText': ['Der Index der lokalen Welt führt diese Community, ihr Verzeichnis enthält aber keine lesbare Detaildatei für sie. Gezeigt wird der Indexeintrag. Abhilfe: die Welt neu bauen (communities local build … --force) und danach den Server neu starten.', "The local world's index lists this community, but its directory holds no readable detail file for it. Shown is the index entry. To fix it, build the world again (communities local build … --force), then restart the server."],
   'c.noDetail': ['Detaildatei nicht verfügbar', 'Detail file not available'],
@@ -420,7 +421,7 @@ const S = {
   'n.communities': [['{n} Community enthält dieses Neuron', '{n} Communities enthalten dieses Neuron'], ['{n} community contains this neuron', '{n} communities contain this neuron']],
   'n.none': ['Keine Community enthält dieses Neuron.', 'No community contains this neuron.'],
   'n.nonePartial': ['Keine der gespiegelten Communities enthält dieses Neuron.', 'None of the mirrored communities contains this neuron.'],
-  'n.nonePartialLocal': ['Keine der Communities, deren Detaildatei im Verzeichnis der lokalen Welt liegt, enthält dieses Neuron.', "None of the communities whose detail file is in the local world's directory contains this neuron."],
+  'n.nonePartialLocal': ['Keine der Communities, deren Detaildatei sich in diesem lokalen Release lesen lässt, enthält dieses Neuron.', 'None of the communities whose detail file can be read in this local release contains this neuron.'],
   'n.noneHub': ['Als Always-on-Hub gehört es zu keiner Community.', 'As an always-on hub it belongs to no community.'],
   'n.wholeNote': ['Gezählt über alle Neuronen jeder Community, nicht nur über die ihres Hauptbereichs.', 'Counted over all neurons of each community, not only those of its main span.'],
   // the server's coverage notes (serverNote below), in parts
@@ -430,12 +431,13 @@ const S = {
   'note.partialAdvice': ['Eine vollständige Antwort braucht die Detaildateien aller Communities; sie alle zu spiegeln, entscheidet der Betreiber (auf der Kommandozeile), und es braucht Goodfires Zustimmung.', "A complete answer needs the detail files of all communities; mirroring all of them is the operator's decision (on the command line) and needs Goodfire's consent."],
   'note.partialLocal': [['Berücksichtigt ist nur {n} von {total} Communities, die einzige, deren Detaildatei sich in diesem lokalen Release lesen lässt ({what}).', 'Berücksichtigt sind nur die {n} von {total} Communities, deren Detaildateien sich in diesem lokalen Release lesen lassen ({what}).'], ['Only {n} of {total} communities is covered, the only one whose detail file can be read in this local release ({what}).', 'Only the {n} of {total} communities whose detail files can be read in this local release are covered ({what}).']],
   'note.partialLocalNone': ['In diesem lokalen Release lässt sich keine Detaildatei lesen: Berücksichtigt ist keine der {total} Communities ({what}).', 'No detail file can be read in this local release: none of the {total} communities is covered ({what}).'],
-  'note.partialLocalAdvice': ['Die übrigen brauchen einen neuen Build des Releases (`communities local build`).', 'The others need the release built again (`communities local build`).'],
+  'note.partialLocalAdvice': ['Die übrigen brauchen einen neuen Build des Releases (communities local build).', 'The others need the release built again (communities local build).'],
   'note.overlaps': ['Überlappungen', 'overlaps'],
   'note.neurons': ['Neuron-Abfrage', 'neuron look-up'],
   'note.neuronFilters': ['Neuron-Filter', 'neuron filters'],
   'note.prompts': ['Prompt-Suche', 'prompt search'],
   'note.seed': ['Zufällige Reihenfolge mit dem Startwert {seed}; mit seed:{seed} in der Suche bleibt sie beim Blättern erhalten und lässt sich wiederholen.', 'Random order, seed {seed}; add seed:{seed} to the query to page through or repeat this order.'],
+  'note.seedOtherSort': ['seed:{seed} bestimmt nur die Reihenfolge von sort:random; diese Antwort ist nach sort:{sort} sortiert (die andere Sortierung weglassen oder sort:random ergänzen, um in der zufälligen Reihenfolge zu blättern).', 'seed:{seed} orders only sort:random; this answer is sorted by {sort} (leave out the other sort, or add sort:random, to page through the random order).'],
   // why the list of similar communities is empty (the server's X-NC-Note; serverNote below)
   'similar.noWords': ['Community {id} hat weder Label noch Beschreibung, die sich vergleichen ließen (die Ähnlichkeit vergleicht ihre Wörter).', 'Community {id} has no label or description to compare (similarity compares their words).'],
   'similar.noShared': ['Keine andere Community hat in Label oder Beschreibung ein Wort mit denen von Community {id} gemeinsam.', "No other community's label or description shares a word with those of community {id}."],
@@ -453,6 +455,11 @@ const S = {
   'frame.openOwn': ['Die Adresse kopieren und in einem eigenen Tab öffnen:', 'Copy the address and open it in a tab of its own:'],
   'frame.address': ['Adresse', 'Address'],
   'frame.copy': ['Adresse kopieren', 'Copy address'],
+  'frame.titleTab': ['Neuer Tab', 'New tab'],
+  'frame.titlePrint': ['Drucken', 'Print'],
+  'frame.titleReady': ['Dokument geladen', 'Document loaded'],
+  'frame.ready': ['Das Dokument ist da, hat aber zu lange gebraucht: Einen neuen Tab öffnet der Browser nur gleich nach einem Klick.', 'The document is here, but it took too long: the browser opens a new tab only right after a click.'],
+  'frame.openDoc': ['Dokument öffnen', 'Open document'],
 
   // ---------------------------------------------------------------- mirror
   'mirror.loading': ['Spiegel-Status wird geladen …', 'Loading the mirror status…'],
@@ -540,6 +547,8 @@ const NUM = '(\\d{1,3}(?:,\\d{3})+|\\d+)';
 const NOTE_GOODFIRE = new RegExp(`^(.+?) covers? only the ${NUM} of ${NUM} communities whose detail files are mirrored(?: \\(${NUM} more have no detail file in the release\\))?; a complete answer needs the detail files of all communities, and mirroring all of them is the operator's decision \\(on the command line\\) and needs Goodfire's consent\\.?$`);
 const NOTE_LOCAL = new RegExp(`^(.+?) covers? only the ${NUM} of ${NUM} communities whose detail files can be read in this local release; the others need the release built again \\(\`communities local build\`\\)\\.?$`);
 const SEED_RE = /^random order, seed (\d{1,15}); add seed:\1 to (?:the query to page through or repeat this order|repeat it)\.?$/i;
+// seed:N next to another order (search.py, parse_query): the seed orders only sort:random
+const SEED_OTHER_SORT_RE = /^seed:(\d{1,15}) orders only sort:random; this answer is sorted by ([a-z]+) \(leave out the other sort, or add sort:random, to page through the random order\)\.?$/;
 // Why a list of similar communities is empty (X-NC-Note of api/v1/similar; service.py,
 // similar_with_note), with the remark of a release without labels at its end, or not.
 const SIMILAR_NOTES = [
@@ -555,13 +564,16 @@ const NOTE_WHAT = {
 
 /**
  * A note of the server (English) in the interface language, where its wording is known (the seed of a
- * random order, why no community is similar, the coverage notes above, each whole); the server's own
+ * random order or a seed next to another order, why no community is similar, the coverage notes above,
+ * each whole); the server's own
  * words otherwise: never a sentence half in German, half in English, and nothing of it left out.
  */
 export function serverNote(text) {
   const s = String(text || '');
   const seed = SEED_RE.exec(s);
   if (seed) return t('note.seed', { seed: seed[1] }); // a string: a seed is not written as 650,704
+  const otherSort = SEED_OTHER_SORT_RE.exec(s);
+  if (otherSort) return t('note.seedOtherSort', { seed: otherSort[1], sort: otherSort[2] });
   const bare = s.endsWith(UNLABELLED_RELEASE) ? s.slice(0, -UNLABELLED_RELEASE.length) : s;
   for (const [re, key] of SIMILAR_NOTES) {
     const sim = re.exec(bare);

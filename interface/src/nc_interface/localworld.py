@@ -592,7 +592,8 @@ def load_tokenizer(path: str | os.PathLike[str]) -> Decoder:
     except ImportError:
         raise BuildError(
             "--tokenizer needs the package 'tokenizers': pip install 'neuron-communities-interface[local]' "
-            "(or pip install tokenizers); without --tokenizer the prompts show token ids"
+            "(or pip install 'tokenizers>=0.15,<1': tokenizers 1.0 has another API); without --tokenizer the "
+            "prompts show token ids"
         ) from None
     try:
         tok = Tokenizer.from_file(str(file))
@@ -669,16 +670,22 @@ def _decode_after(tail: list[int], ids: list[int], decode: Callable[[list[int]],
 
     Decoded on their own, tokenizers of the SentencePiece kind (Llama-2, Mistral: Metaspace and a decoder
     that strips a leading space) drop the space of a word-start token, so ``▁the`` would read ``the``;
-    decoded after the context it keeps it.  Where the context ends inside a character (byte-level BPE, as
-    Llama-3's, splits one into several tokens) or its text is no prefix of the longer text, the ids are
-    decoded on their own: ``�`` for a piece of a character, as in Goodfire's release, never an empty text
-    (which every surface shows as the end of the document).
+    decoded after the context it keeps it, also after a ``�`` that the text itself has.  Where the context
+    ends inside a character (byte-level BPE, as Llama-3's, splits one into several tokens: the ids then
+    continue it, and decoded alone they start with ``�``) or its text is no prefix of the longer text, the
+    ids are decoded on their own: ``�`` for a piece of a character, as in Goodfire's release, never an empty
+    text (which every surface shows as the end of the document).
     """
     base = decode(tail)
     whole = decode(tail + ids)
-    if base.endswith("\ufffd") or not whole.startswith(base):
-        return decode(ids)
-    return whole[len(base) :] or decode(ids)
+    if whole.startswith(base) and len(whole) > len(base):
+        if base.endswith("\ufffd"):
+            # The context's last "�" is the text's own, or the start of a character the ids go on with
+            alone = decode(ids)
+            if alone.startswith("\ufffd"):
+                return alone
+        return whole[len(base) :]
+    return decode(ids)
 
 
 # --------------------------------------------------------------------------- geometry
@@ -1074,6 +1081,9 @@ def _required(world: Path, spanlocal: Path) -> None:
 
 #: What a local release directory holds: ``--force`` replaces that and nothing else.
 _RELEASE_ENTRIES = frozenset({"index.json", "communities", MANIFEST_FILE})
+#: Files an operating system writes into a folder it shows (Finder, Explorer): they go with a previous release
+#: like its own files and never stop a build (opening --out while the build runs would otherwise do that).
+_OS_METADATA = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
 _DETAIL_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.json")
 
 
@@ -1096,16 +1106,11 @@ def _check_out(out: Path, force: bool, inputs: Sequence[tuple[str, Path | None]]
         return
     if not out.is_dir():
         raise BuildError(f"--out {out} is a file")
-    if not any(out.iterdir()):
+    if not _holds_anything(out):
         return
     if not force:
         raise BuildError(f"--out {out} is not empty; give --force to replace the local release in it")
-    manifest = out / MANIFEST_FILE
-    try:
-        ok = manifest.is_file() and _read_json(manifest).get("format") == LOCAL_FORMAT
-    except (BuildError, AttributeError):
-        ok = False
-    if not ok:
+    if not _is_local_release(out):
         raise BuildError(
             f"--out {out} holds files that are no local release; --force replaces only a local release "
             f"(a directory with {MANIFEST_FILE})"
@@ -1119,19 +1124,74 @@ def _check_out(out: Path, force: bool, inputs: Sequence[tuple[str, Path | None]]
         )
 
 
+def _holds_anything(out: Path) -> bool:
+    """Whether the directory ``out`` holds more than an operating system's own files (:data:`_OS_METADATA`)."""
+    return any(p.name not in _OS_METADATA for p in out.iterdir())
+
+
+def _is_local_release(out: Path) -> bool:
+    manifest = out / MANIFEST_FILE
+    try:
+        return manifest.is_file() and _read_json(manifest).get("format") == LOCAL_FORMAT
+    except (BuildError, AttributeError):
+        return False
+
+
 def _not_of_a_release(out: Path) -> list[str]:
     """What the directory ``out`` holds besides the files of a local release (names relative to ``out``)."""
     extra = sorted(
-        p.name + ("/" if p.is_dir() else "") for p in out.iterdir() if p.name not in _RELEASE_ENTRIES
+        p.name + ("/" if p.is_dir() else "")
+        for p in out.iterdir()
+        if p.name not in _RELEASE_ENTRIES and p.name not in _OS_METADATA
     )
     details = out / "communities"
     if details.is_dir() and not details.is_symlink():
         extra += sorted(
             f"communities/{p.name}"
             for p in details.iterdir()
-            if not (p.is_file() and not p.is_symlink() and _DETAIL_FILE.fullmatch(p.name))
+            if p.name not in _OS_METADATA
+            and not (p.is_file() and not p.is_symlink() and _DETAIL_FILE.fullmatch(p.name))
         )
     return extra
+
+
+def _swap_problem(out: Path, force: bool) -> str | None:
+    """Why the release just built may not replace what ``out`` holds now: :func:`_check_out` again, because
+    something (a file saved there, another build) may have written into ``out`` while this build ran."""
+    if not out.exists():
+        return None
+    if not out.is_dir():
+        return f"--out {out} became a file while the release was built"
+    extra = _not_of_a_release(out)
+    if extra:
+        return (
+            f"--out {out} changed while the release was built: it now holds {_shown(extra)}, which replacing "
+            "it would delete; move them out of --out"
+        )
+    if not _holds_anything(out):
+        return None
+    if not force:
+        return (
+            f"--out {out} is not empty any more (another build wrote into it while this one ran); give --force "
+            "to replace the local release in it"
+        )
+    if not _is_local_release(out):
+        return (
+            f"--out {out} changed while the release was built: it holds files that are no local release; "
+            f"--force replaces only a local release (a directory with {MANIFEST_FILE})"
+        )
+    return None
+
+
+def _keep_aside(staging: Path, out: Path) -> Path:
+    """Move the release built in ``staging`` next to ``out`` under a name of its own, and return that path."""
+    kept = out.parent / f"{out.name}.built-{os.getpid()}"
+    n = 1
+    while kept.exists() or kept.is_symlink():
+        n += 1
+        kept = out.parent / f"{out.name}.built-{os.getpid()}-{n}"
+    os.rename(staging, kept)
+    return kept
 
 
 def _shown(names: list[str]) -> str:
@@ -1787,7 +1847,7 @@ def build(
         "caps": caps,
         "stats_note": STATS_NOTE.format(n_live=n_live),
     }
-    _write_release(out_p, index, details, manifest_doc, progress)
+    _write_release(out_p, index, details, manifest_doc, progress, force=force)
     return BuildResult(
         out=out_p,
         name=release_name,
@@ -1817,8 +1877,15 @@ def _write_release(
     details: Sequence[dict[str, Any]],
     manifest: dict[str, Any],
     progress: Progress | None,
+    *,
+    force: bool = False,
 ) -> None:
-    """Write next to ``out``, check the result, then move it into place (replacing a previous release)."""
+    """Write next to ``out``, check the result, then move it into place (replacing a previous release).
+
+    Should ``out`` have changed meanwhile so that the release may not replace what it holds (see
+    :func:`_swap_problem`), the release stays whole next to ``out`` (``<out>.built-<pid>``) and the error
+    names it: a long build need not run again.
+    """
     out.parent.mkdir(parents=True, exist_ok=True)
     staging = out.parent / f".{out.name}.building-{os.getpid()}"
     if staging.exists():
@@ -1839,14 +1906,26 @@ def _write_release(
             raise BuildError(
                 "the release that was built does not pass its check: " + "; ".join(report["problems"][:5])
             )
+        # Checked again: a file saved into --out while the build ran would go with the previous release, and a
+        # release another build wrote there needs --force as it would have at the start.
+        problem = _swap_problem(out, force)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            shutil.rmtree(staging)
+        raise
+    if problem is not None:
+        try:
+            kept = _keep_aside(staging, out)
+        except OSError:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(staging)
+            raise BuildError(f"{problem}; then build again") from None
+        raise BuildError(
+            f"{problem}; the release that was built is kept, checked and whole, in {kept}: move its files into "
+            "--out by hand, or build again"
+        )
+    try:
         if out.exists():
-            # Checked again: a file saved into --out while the build ran would go with the previous release.
-            extra = _not_of_a_release(out)
-            if extra:
-                raise BuildError(
-                    f"--out {out} changed while the release was built: it now holds {_shown(extra)}, which "
-                    "replacing it would delete; move them out of --out and build again"
-                )
             _move_into(staging, out)
             staging.rmdir()
         else:

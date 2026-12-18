@@ -19,7 +19,7 @@ from nc_interface.mcp_server import (
     _sections,
     _size,
 )
-from nc_interface.service import Communities
+from nc_interface.service import Communities, MirrorRequest
 from nc_interface.upstream import STORAGE_TROUBLE
 
 from . import fakerelease as fr
@@ -213,8 +213,11 @@ def test_search_communities(mcp):
         "suff",
         "mirrored",
         "url",
+        "all_neurons",  # 300101 reaches beyond its main span (L0-L3): all of it is named too
+        "all_layers",
     }
     assert (big["layers"], big["neurons"], big["prompts"]) == ("L0-L3", 10, 19000) and "snippet" not in big
+    assert (big["all_neurons"], big["all_layers"]) == (12, "L0-L12") and "all_layers" not in hits[fr.INNER]
     assert hits[fr.POSSESSIVE]["snippet"].endswith("never the «plural» s.")
     assert "notes" not in res
     page = ok(mcp, "search_communities", query="", limit=2, offset=12)
@@ -316,6 +319,35 @@ def test_a_hit_too_long_for_any_page_is_named_and_skipped(bare, monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("limit", [10, 1])
+def test_a_first_hit_alone_keeps_the_coverage_notes_that_fit(nc, limit):
+    # Before: with three notes (the drawn seed's, and the coverage notes of a neuron filter and of in:prompts),
+    # a page cut down to its first hit dropped all three although they fitted in short: "total": 2 then looked
+    # complete, and only "3 note(s) of the search left out" was left.  A page of one hit said "the first of
+    # the 1 hits".
+    nc.mirror(MirrorRequest(ids=[fr.BIG, fr.INNER]))
+    query = "L1:77 sort:random in:prompts"
+    with serve(nc) as client:
+        text = call(client, "search_communities", query=query, limit=limit, max_chars=1000)[1]
+    page = json.loads(text)
+    assert len(text) <= 1000 and page["total"] == 2 and len(page["hits"]) == 1 and page["next_offset"] == 1
+    *kept, said = page["notes"]
+    shown = [n for n in kept if "left out" not in n]
+    assert shown[0].startswith(
+        "neuron filters cover only the 2 of 14 communities"
+    )  # the coverage notes first
+    assert shown[1].startswith("prompt search covers only the 2 of 14 communities")
+    left_out = 3 - len(shown)  # the seed's note may not fit next to a long hit: then it alone is counted
+    assert kept[len(shown) :] == (
+        [f"{left_out} note(s) of the search left out; raise max_chars"] if left_out else []
+    )
+    step = f"continue with offset=1 and seed:{page['seed']} in the query"
+    if limit == 1:
+        assert said == f"the only hit on this page fits max_chars=1000 only in short; {step}"
+    else:
+        assert said == f"only the first of the 2 hits on this page fits max_chars=1000, in short; {step}"
+
+
 def test_a_random_order_pages_through_with_the_seed_it_names(mcp):
     first = ok(mcp, "search_communities", query="", sort="random", limit=5)
     seed = first["seed"]
@@ -392,6 +424,30 @@ def test_agents_read_the_text_of_the_release_without_word_joiners(nc, release):
         assert "https://www.example.org/plural" in several and "\u2060" not in several
         quoted = ok(mcp, "search_communities", query='"https://www.example.org/plural"')
         assert [h["id"] for h in quoted["hits"]] == [fr.BIG]
+
+
+def test_a_phrase_quoted_from_the_markdown_of_an_answer_finds_its_community(nc, release):
+    # Markdown escapes its special characters in the data with a backslash (\& \$ \_ \|), so that a label
+    # cannot format the answer.  Before, a phrase quoted from such an answer found nothing.
+    name = "Frankel, Jeffrey A & Rose: deck|er, V_ld|a"
+    prompt = "Let $n \\ge 3$ be a prime number and $a_{1} < a_{2}$; see a \\\\ b"
+    index, detail = fr.index(), fr.detail(fr.BY_ID[fr.BIG])
+    next(c for c in index["communities"] if c["id"] == fr.BIG)["name"] = detail["name"] = name
+    detail["prompts"][0]["t"] = prompt
+    release.put("index.json", index)
+    release.put(f"communities/{fr.BIG}.json", detail)
+    with serve(nc) as mcp:
+        doc = ok(mcp, "get_community", id=fr.BIG, max_prompts=1)
+        title = doc.splitlines()[0].removeprefix("# ")
+        assert title == "Frankel, Jeffrey A \\& Rose: deck\\|er, V\\_ld\\|a"  # as the Markdown writes it
+        assert "$a\\_{1} \\< a\\_{2}$" not in doc and "\\$a\\_{1} \\< a\\_{2}\\$" in doc
+        for query in (f'"{title}"', f'"{name}"', "deck\\|er", "V\\_ld\\|a"):
+            found = ok(mcp, "search_communities", query=query)
+            assert [h["id"] for h in found["hits"]] == [fr.BIG], query
+        for piece in ("\\$a\\_{1} \\< a\\_{2}\\$", "$a_{1} < a_{2}$", "a \\\\ b", "a \\\\\\\\ b"):
+            # as the Markdown writes it, and as the data has it (a backslash of its own matches as written)
+            found = ok(mcp, "search_communities", query=f'"{piece}" in:prompts')
+            assert [h["id"] for h in found["hits"]] == [fr.BIG], piece
 
 
 def test_get_community_mistakes(mcp):
@@ -493,6 +549,20 @@ def test_communities_for_neuron(mcp):
     assert (outside["all_neurons"], outside["all_layers"]) == (12, "L0-L12")
     near = ok(mcp, "overlapping_communities", id=fr.INNER)
     assert near["neighbours"][0]["all_neurons"] == 12 and near["community"]["all_layers"]
+
+
+def test_a_search_hit_names_the_whole_community_where_it_reaches_further(mcp):
+    # Before: a search for L12:50 gave 300101 as "neurons 10, layers L0-L3", a span without the neuron's layer,
+    # while communities_for_neuron said all of it (12, L0-L12).
+    hit = ok(mcp, "search_communities", query="L12:50")["hits"][0]
+    assert hit["id"] == fr.BIG and (hit["neurons"], hit["layers"]) == (10, "L0-L3")
+    assert (hit["all_neurons"], hit["all_layers"]) == (12, "L0-L12")
+    batch = ok(mcp, "batch_search", queries=["L12:50", "castles"])["results"]
+    assert (batch[0]["hits"][0]["all_neurons"], batch[0]["hits"][0]["all_layers"]) == (12, "L0-L12")
+    # a community that is all in its main span (300301: 4 neurons, L20-L23) keeps the short form
+    assert batch[1]["hits"][0]["id"] == fr.CASTLES and "all_neurons" not in batch[1]["hits"][0]
+    inner = ok(mcp, "search_communities", query="L1:77")["hits"]
+    assert [("all_layers" in h) for h in inner] == [True, False]  # 300101 reaches L12; 300102 does not
 
 
 def test_shortened_lists_say_what_was_left_out(mcp):
@@ -862,6 +932,30 @@ def test_mirror_progress_stays_within_max_chars_and_frames_labels(nc, bare):
     assert "of 30 jobs to fit max_chars=2000; ask for one with job_id" in small["notes"][-1]
     one = ok(bare, "mirror_progress", job_id=jobs[-1].id)
     assert len(one["job"]["report"]["errors"]) == 12 and one["notice"] == JOB_NOTICE
+
+
+def test_a_failed_job_says_why_even_at_the_smallest_budget(nc, bare):
+    # Before: a job asked for by its id lost its fields from the end of its dict at max_chars=1000, and "error",
+    # why a failed job failed, came last: "showing 7 of 11 fields of the job" without it, ~300 characters unused.
+    from nc_interface.service import MirrorRequest
+
+    job = nc.mirror_in_background(MirrorRequest(ids=[fr.BIG]), label="nightly mirror")
+    wait_for(lambda: job.state in ("done", "failed"), what="a mirror job")
+    job.state = "failed"
+    job.error = (
+        "12 files in a row failed, the last with: https://example.invalid/neuron-communities/2099-01-01-testrel/"
+        "files/communities/300101.json.gz failed after 1 attempts (ConnectError: [Errno 111] Connection refused)"
+    )
+    job.report.errors = [f"communities/{i}.json: " + "connection refused " * 8 for i in range(20)]
+    text = call(bare, "mirror_progress", job_id=job.id, max_chars=1000)[1]
+    assert len(text) <= 1000
+    shown = json.loads(text)["job"]
+    assert list(shown)[:5] == ["id", "state", "error", "label", "progress"]
+    assert shown["state"] == "failed" and shown["error"].startswith(
+        "12 files in a row failed, the last with:"
+    )
+    roomy = ok(bare, "mirror_progress", job_id=job.id, max_chars=20_000)["job"]  # all of it, in that order
+    assert list(roomy)[:5] == list(shown)[:5] and {"report", "created_at", "finished_at"} <= set(roomy)
 
 
 def test_mirror_progress_names_every_job_it_lists_by_id_even_at_the_smallest_budget(nc, bare):

@@ -456,6 +456,21 @@ def test_a_tokenizers_version_without_decode_is_one_line_before_any_data_is_read
     assert "pip install 'tokenizers>=0.15,<1'" in " ".join(result.stderr.split())
 
 
+def test_without_tokenizers_the_hint_names_a_version_with_the_api_of_0x(
+    world, fixture_root, tmp_path, monkeypatch
+):
+    # Before: "(or pip install tokenizers)", which gives tokenizers 1.0 on Python 3.11 and later, and the next
+    # build stops at once asking for 'tokenizers>=0.15,<1'; the help of --tokenizer did not say 0.x either.
+    monkeypatch.setitem(sys.modules, "tokenizers", None)  # not installed
+    with pytest.raises(lw.BuildError) as raised:
+        build(world, tmp_path / "out", tokenizer=fixture_root / "tokenizer.json")
+    said = str(raised.value)
+    assert "pip install 'neuron-communities-interface[local]'" in said
+    assert "(or pip install 'tokenizers>=0.15,<1'" in said and "pip install tokenizers)" not in said
+    shown = " ".join(runner.invoke(app, ["local", "build", "--help"], env={"COLUMNS": "200"}).output.split())
+    assert "needs the package tokenizers 0.x (pip install 'tokenizers>=0.15,<1')" in shown
+
+
 def test_every_extra_keeps_tokenizers_below_1():
     # tokenizers 1.0 has another API; "tokenizers>=0.15" alone let pip pick it on Python 3.11 and later
     pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text("utf-8")
@@ -617,12 +632,60 @@ def test_a_file_saved_into_out_during_the_build_is_never_deleted(world, tmp_path
             out.mkdir(exist_ok=True)
             (out / "NOTES.md").write_text("mine")
 
-    with pytest.raises(lw.BuildError, match=r"changed while the release was built: it now holds NOTES\.md"):
+    with pytest.raises(
+        lw.BuildError, match=r"changed while the release was built: it now holds NOTES\.md"
+    ) as raised:
         build(world, out, force=True, progress=save_notes)
     assert (out / "NOTES.md").read_text() == "mine"
     assert not [p for p in tmp_path.iterdir() if p.name.startswith(".out.")]  # no staging left behind
     if start == "a release":
         assert load(out)[2]["format"] == lw.LOCAL_FORMAT  # the previous release is still there
+    # Before: the finished release was deleted with the staging, and the build had to run again.
+    kept = tmp_path / f"out.built-{os.getpid()}"
+    assert f"the release that was built is kept, checked and whole, in {kept}:" in str(raised.value)
+    assert lw.check_release(kept)["ok"] and load(kept)[2]["format"] == lw.LOCAL_FORMAT
+
+
+def test_a_release_another_build_wrote_meanwhile_needs_force_as_at_the_start(world, tmp_path):
+    # Before: a build without --force into an empty --out replaced a release that another build wrote there
+    # while it ran; the same command started a moment later refused with "give --force".
+    out = tmp_path / "out"
+    out.mkdir()
+    build(world, tmp_path / "other", name="first")
+
+    def other_build(stage: str, done: int, total: int) -> None:  # another process's build finishes meanwhile
+        if stage == "writing" and not (out / lw.MANIFEST_FILE).exists():
+            shutil.copytree(tmp_path / "other", out, dirs_exist_ok=True)
+
+    with pytest.raises(lw.BuildError, match=r"is not empty any more \(another build wrote into it") as raised:
+        build(world, out, name="second", progress=other_build)
+    assert "give --force to replace the local release in it" in str(raised.value)
+    assert load(out)[2]["name"] == "first"  # the other build's release stays
+    kept = tmp_path / f"out.built-{os.getpid()}"
+    assert load(kept)[2]["name"] == "second" and str(kept) in str(raised.value)
+    with pytest.raises(lw.BuildError, match="is not empty; give --force"):
+        build(world, out, name="third")
+    build(world, out, name="third", force=True)  # with --force, as asked
+    assert load(out)[2]["name"] == "third"
+
+
+def test_files_an_operating_system_writes_into_out_never_stop_a_build(world, tmp_path):
+    # Opening --out in Finder while the build runs writes a .DS_Store there: before, that stopped the build at
+    # the swap and deleted the finished release.
+    out = tmp_path / "out"
+    build(world, out)
+
+    def finder(stage: str, done: int, total: int) -> None:
+        (out / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
+        (out / "communities" / "Thumbs.db").write_bytes(b"x")
+
+    build(world, out, name="again", force=True, progress=finder)
+    assert load(out)[2]["name"] == "again" and lw.check_release(out)["ok"]
+    assert not [p for p in tmp_path.iterdir() if p.name != "out"]  # nothing left beside --out
+    (out.parent / "fresh").mkdir()
+    (out.parent / "fresh" / ".DS_Store").write_bytes(b"x")  # an "empty" folder Finder has shown
+    build(world, out.parent / "fresh", name="fresh")
+    assert load(out.parent / "fresh")[2]["name"] == "fresh"
 
 
 def test_the_next_token_is_kept_without_a_continuation(world, tmp_path):
@@ -707,6 +770,42 @@ def test_a_byte_level_tokenizer_splitting_a_character(tmp_path):
         tail, nxt = ids[: t + 1], ids[t + 1 : t + 2]
         assert lw._decode_after(tail, nxt, decoder.decode) == "\ufffd", t
         assert lw._decode_after(tail, ids[t + 1 :], decoder.decode).startswith("\ufffd"), t
+
+
+def test_a_replacement_character_of_the_text_keeps_the_next_word_start_space():
+    # Before: a context that ended in a "�" of its own (mojibake, common in web text) was taken for a split
+    # character, so the next tokens were decoded alone, and a SentencePiece word start lost its space ("the").
+    pieces = ["▁ratio", "▁\ufffd", "▁the", "▁cat"]
+
+    def sp(ids: list[int]) -> str:  # the SentencePiece kind: Metaspace, and the leading space stripped
+        return "".join(pieces[i] for i in ids).replace("▁", " ").removeprefix(" ")
+
+    assert lw._decode_after([0, 1], [2], sp) == " the" and lw._decode_after([0, 1], [2, 3], sp) == " the cat"
+    # Byte level: the same "�" (EF BF BD) split between context and target is still a piece of a character
+    # ("�" for each piece, as in Goodfire's release); after all of it, the target is the text that follows.
+    data = list("ratio \ufffd the".encode())
+    start = data.index(0xEF)
+    assert lw._decode_after(data[: start + 1], data[start + 1 :], _byte_decode) == "\ufffd\ufffd the"
+    assert lw._decode_after(data[: start + 2], data[start + 2 :], _byte_decode) == "\ufffd the"
+    assert lw._decode_after(data[: start + 3], data[start + 3 :], _byte_decode) == " the"
+
+
+def test_a_llama2_style_tokenizer_after_a_replacement_character_of_the_text(tmp_path):
+    tokenizers = pytest.importorskip("tokenizers")
+    from tokenizers import decoders, models
+
+    vocab = {"<unk>": 0, "▁ratio": 1, "▁\ufffd": 2, "▁the": 3, "▁cat": 4, "<0xE2>": 5}
+    tok = tokenizers.Tokenizer(models.BPE(vocab, [], unk_token="<unk>", byte_fallback=True))
+    # Llama-2's decoder chain: "▁" to a space, bytes back to text, the leading space of the text stripped
+    tok.decoder = decoders.Sequence(
+        [decoders.Replace("▁", " "), decoders.ByteFallback(), decoders.Fuse(), decoders.Strip(" ", 1, 0)]
+    )
+    tok.save(str(tmp_path / "tokenizer.json"))
+    decoder = lw.load_tokenizer(tmp_path / "tokenizer.json")
+    ids = [1, 2, 3, 4]
+    assert decoder.decode(ids) == "ratio \ufffd the cat" and decoder.decode([3]) == "the"
+    assert lw._decode_after(ids[:2], ids[2:3], decoder.decode) == " the"
+    assert lw._decode_after(ids[:2], ids[2:], decoder.decode) == " the cat"
 
 
 def test_a_failed_build_leaves_the_previous_release(world, tmp_path, monkeypatch):
