@@ -1395,10 +1395,31 @@ kbd {
   cursor: pointer;
 }
 
-/* a message that stays until closed (a frame that does not let the page open a tab or print) */
+/* a message that stays until closed (a frame that does not let the page open a tab or print).  Its place in the page
+   is right after the control the reader is at (ui.js stickyNote): it takes none of the text styles of that place
+   (a monospaced detail, a line that does not wrap, a hidden box) */
 .toast-sticky {
   cursor: default;
   align-items: flex-start;
+  font-family: var(--font);
+  font-style: normal;
+  font-weight: 400;
+  line-height: 1.5;
+  letter-spacing: normal;
+  word-spacing: normal;
+  text-align: start;
+  text-indent: 0;
+  text-transform: none;
+  white-space: normal;
+  visibility: visible;
+}
+
+/* ... shown in the top layer (a popover): none of the browser's own style for a popover; ui.js sets left and top */
+.toast-sticky[popover] {
+  inset: auto;
+  margin: 0;
+  border: 0;
+  overflow: visible;
 }
 
 /* ... right at the link or button it is about, or at the top of the part of the view in sight (ui.js stickyNote

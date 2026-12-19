@@ -1050,12 +1050,14 @@ class CommunitySource:
     def read_only_now(self) -> bool:
         """:attr:`read_only` as far as it shows without opening the mirror, which may first ask upstream which
         release is current: the open mirror's own answer; for a release known without asking (named in the
-        settings, remembered, or offline) the mirror's own checks on its directory (:meth:`Store.could_store`:
-        also files/ or a directory in it that is read-only); else whether this process may not write the data
-        directory (or, while there is none, the nearest directory above it that it would be made in)."""
+        settings, remembered, or offline) or else the release remembered however long ago (the one this server
+        served last, which it serves again unless upstream names another, and falls back to when it cannot ask)
+        the mirror's own checks on its directory (:meth:`Store.could_store`: also files/ or a directory in it
+        that is read-only); with no release remembered, whether this process may not write the data directory
+        (or, while there is none, the nearest directory above it that it would be made in)."""
         if self._store is not None:
             return self.read_only
-        known = self._release_without_asking()
+        known = self._release_without_asking() or self._remembered_release()[0]
         if known is not None:
             return not Store.could_store(self.settings.data_dir / release_id(known))
         path = Path(self.settings.data_dir)

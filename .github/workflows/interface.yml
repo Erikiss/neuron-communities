@@ -80,10 +80,11 @@ jobs:
       # service (tests/test_web_notes.py with tests/web_notes.mjs), the note js/boot.js shows when the
       # page's scripts failed or hang (tests/test_web_boot.py with tests/web_boot.mjs), the decisions of
       # js/ui.js about its messages in a frame (tests/test_web_ui.py with tests/web_ui.mjs), that its code
-      # calls each of them (tests/test_web_ui_calls.py with tests/web_ui_calls.mjs) and the search request
-      # of the list (tests/test_web_state.py with tests/web_state.mjs).  The contract
-      # tests of the hive and of PeTTa need checkouts of those projects (OMEGAHIVE_SRC, OMEGA_SRC, PETTA_PATH)
-      # and are skipped here.
+      # calls each of them (tests/test_web_ui_calls.py with tests/web_ui_calls.mjs), what that code and the
+      # mirror offer of js/community.js do on a small DOM (tests/test_web_ui.py with tests/web_ui_dom.mjs
+      # and tests/web_dom.mjs) and the search request of the list (tests/test_web_state.py with
+      # tests/web_state.mjs).  The contract tests of the hive and of PeTTa need checkouts of those projects
+      # (OMEGAHIVE_SRC, OMEGA_SRC, PETTA_PATH) and are skipped here.
       - name: Test
         run: python -m pytest
 

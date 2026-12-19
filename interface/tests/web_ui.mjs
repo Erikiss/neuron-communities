@@ -1,12 +1,14 @@
 // The decisions of the page's messages about frames (js/ui.js), checked without a browser: where a message
 // shows (at the control it is about while that is in sight, else at the top of the part of the frame that the
 // window shows, or in the corner of the window), where it goes when that part has no room below the control,
-// whether it waits for a modal dialog, whether it takes the focus, where the focus goes back when it closes,
+// whether it is wholly in sight, whether it waits for a modal dialog, whether it takes the focus, where the focus
+// goes back when it closes,
 // whether a click still lets the page open a window, how a document that needs the API key opens, and whether a
 // tab opened in front where window.open gave no handle on it.
 // Each is a pure function of what the browser says, and the code of ui.js calls each of them (checked below),
-// so that a wrong edit to one of these decisions fails here, not only in a browser.  tests/test_web_ui.py runs
-// this on the page and on copies with such an edit, which it must refuse.
+// so that a wrong edit to one of these decisions fails here, not only in a browser.  What the code hands them and
+// does with their answers, tests/web_ui_dom.mjs checks on a small DOM.  tests/test_web_ui.py runs both on the page
+// and on copies with such an edit, which it must refuse.
 //
 //   node tests/web_ui.mjs [WEB_DIR]    (default: src/nc_interface/web)
 
@@ -39,7 +41,7 @@ function check(what, got, want) {
   }
 }
 
-const DECISIONS = ['inViewRect', 'placeNear', 'topSpot', 'noteSpot', 'waitsForModals', 'takesFocus', 'focusBack', 'clickStillCounts', 'keyedOpen', 'tabOpened'];
+const DECISIONS = ['inViewRect', 'placeNear', 'topSpot', 'inSightRect', 'noteSpot', 'waitsForModals', 'takesFocus', 'focusBack', 'clickStillCounts', 'keyedOpen', 'tabOpened'];
 const missing = DECISIONS.filter((name) => typeof ui[name] !== 'function');
 if (missing.length) {
   console.log(`ui.js exports no ${missing.join(', ')}`);
@@ -101,6 +103,26 @@ check('topSpot: 8 px below the top of the view', ui.topSpot(0), 8);
 check('topSpot: 8 px below the top of the part of the frame in sight', ui.topSpot(0, 860), 868);
 check('topSpot: 8 px below the top of a dialog', ui.topSpot(120, 0), 128);
 check('topSpot: in a dialog whose top is out of sight, 8 px below the top of the part in sight', ui.topSpot(120, 300), 308);
+// a message 96 px tall in a frame's view of 900 px: where the window shows only the frame's end, the message ends
+// 8 px above the frame's lower edge (wholly in the frame, not cut off by it), never above the box it shows in
+const tall = { height: 96, innerHeight: 900 };
+check('topSpot: where the window shows only the end of the frame, wholly in the frame', ui.topSpot(0, 860, tall), 796);
+check('topSpot: just where it fits, 8 px below the top of the part in sight', ui.topSpot(0, 796 - 8, tall), 796);
+check('topSpot: the top of the part in sight with room below it', ui.topSpot(0, 300, tall), 308);
+check('topSpot: the top of the view where the whole view is in sight', ui.topSpot(0, 0, tall), 8);
+check('topSpot: in a dialog whose top is out of sight, with room below', ui.topSpot(120, 300, tall), 308);
+check('topSpot: never above the box it shows in, even in a short view', ui.topSpot(120, 300, { height: 96, innerHeight: 150 }), 128);
+
+// ------------------------------------------------------------------ inSightRect: wholly in the part in sight
+const seen = { clientWidth: 1240, seenTop: 300, seenBottom: 900 };
+check('inSightRect: a message in the part in sight', ui.inSightRect(box(308, 96, 904, 320), seen), true);
+check('inSightRect: a message in the part in sight but for a rounding pixel', ui.inSightRect(box(299.5, 96, 904, 320.5), seen), true);
+check('inSightRect: a message above the part in sight (the notebook was scrolled on)', ui.inSightRect(box(8, 96, 904, 320), seen), false);
+check('inSightRect: a message reaching above the part in sight', ui.inSightRect(box(250, 96, 904, 320), seen), false);
+check('inSightRect: a message reaching below the part in sight', ui.inSightRect(box(850, 96, 904, 320), seen), false);
+check('inSightRect: a message cut off by the right side of the view', ui.inSightRect(box(308, 96, 1000, 320), seen), false);
+check('inSightRect: a message cut off by the left side of the view', ui.inSightRect(box(308, 96, -20, 320), seen), false);
+check('inSightRect: a message at the end of a frame of which the window shows the last 40 px', ui.inSightRect(box(796, 96, 904, 320), { ...seen, seenTop: 860 }), false);
 
 // ------------------------------------------------------------------ noteSpot: where a message that stays shows
 const anchor = { name: 'anchor' };
@@ -123,12 +145,16 @@ check('waitsForModals: a message in the open dialog shows', ui.waitsForModals({ 
 check('waitsForModals: no dialog open', ui.waitsForModals({ modals: 0, inDialog: false }), false);
 
 // ------------------------------------------------------------------ takesFocus: no key of the reader's is taken
-const takes = (o) => ui.takesFocus({ hasFocus: true, onAnchor: false, onControl: false, ...o });
+const takes = (o) => ui.takesFocus({ hasFocus: true, onAnchor: false, onControl: false, inSight: true, ...o });
 check('takesFocus: the reader is still at the link the message is about', takes({ onAnchor: true, onControl: true }), true);
 check('takesFocus: the focus is on no control (the page, <main>)', takes({}), true);
 check('takesFocus: the reader is on another control (typing a new search)', takes({ onControl: true }), false);
 check('takesFocus: the reader is outside the page (the notebook around the frame)', takes({ hasFocus: false, onAnchor: true, onControl: true }), false);
 check('takesFocus: outside the page, the focus of the page on nothing', takes({ hasFocus: false }), false);
+// the notebook around the frame was scrolled on: the focus is still on the link, but the message is out of sight,
+// and Space (the key that scrolls) would open a document from it
+check('takesFocus: the message is not wholly in sight, the reader still at the link', takes({ onAnchor: true, onControl: true, inSight: false }), false);
+check('takesFocus: the message is not wholly in sight, the focus on no control', takes({ inSight: false }), false);
 
 // ------------------------------------------------------------------ focusBack: through a closed popover
 const onPage = (...here) => (x) => here.includes(x);

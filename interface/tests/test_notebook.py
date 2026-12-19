@@ -27,6 +27,7 @@ import tarfile
 import tempfile
 import types
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -345,6 +346,37 @@ def test_start_without_a_service_refuses_before_the_running_server_stops(nc, lau
         assert http.get("api/v1/info").json()["release_id"] == fr.RELEASE_ID
 
 
+def test_start_with_a_port_it_cannot_use_refuses_before_the_running_server_stops(nc, launch, no_colab):
+    # Before: the running server stopped first and the port was looked at only then: start(port=70000) raised
+    # "no free port between 70000 and 70049", start(port="8001") a TypeError, and the notebook had no server
+    # left (port=-5 took any free port).
+    server = launch(nc)
+    for port in (70000, 65536, -5, "8001", True, 8001.0, None):
+        with pytest.raises(
+            ValueError, match=r"port must be a whole number from 0 to 65535 \(0: any free port\)"
+        ):
+            launch(nc, port=port)
+        assert notebook._current is server and server.running, port
+    with local(server) as http:
+        assert http.get("healthz").status_code == 200
+    again = launch(nc, port=server.port)  # the port of the running server is free once it stops
+    assert again.port == server.port and again.running and not server.running
+
+
+def test_the_port_of_a_stopped_server_is_free_only_while_no_other_program_took_it(nc, launch, no_colab):
+    # Before: start() counted the port of the server it had started last as free also after server.stop() (the
+    # call the module docstring shows): a program that bound the port meanwhile (`!communities serve`, also on
+    # 8000) made the next start() fail ("the server stopped while starting on port ...").
+    server = launch(nc)
+    server.stop()
+    with socket.socket() as other:
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        other.bind(("127.0.0.1", server.port))
+        other.listen()
+        again = launch(nc, port=server.port)
+        assert again.running and again.port != server.port and notebook._current is again
+
+
 def test_shell_commands_get_the_release_the_service_serves(nc, launch, no_colab):
     # Settings changed on a service after it was opened do not change what it serves; the shell gets the latter.
     nc.settings = nc.settings.with_overrides(release_url=OTHER_RELEASE)
@@ -658,6 +690,32 @@ def test_a_damaged_archive_gives_the_files_before_the_damage_and_says_how_many(m
     assert notebook.restore(archive) == len(fr.PUBLISHED) + 1 - 3  # the rest, from the whole archive
 
 
+def test_an_archive_that_stops_at_a_header_is_damaged_too(mirrored, tmp_path):
+    # Before: tarfile ends the list of members without an error where an archive is cut off right before a
+    # header (a copy cut at a block boundary) or where a header after the first is damaged: restore() took the
+    # files before that point and said nothing (the drive cell printed its usual count, and the next backup kept
+    # only those), while a cut inside a file's data raised DamagedArchive.
+    archive = notebook.backup(tmp_path / "a.tar", nc=mirrored)
+    whole = archive.read_bytes()
+    with tarfile.open(archive) as tar:
+        members = tar.getmembers()
+    assert all(m.name != "release.json" for m in members)  # each member is a file restore() counts
+    flipped = bytearray(whole)
+    flipped[members[2].offset] ^= 1  # one bit of the name of the third member: its header's checksum fails
+    last = members[-1]
+    for damaged, taken in (
+        (whole[: members[5].offset], 5),  # cut right before the header of the sixth member
+        (bytes(flipped), 2),
+        (whole[: last.offset_data + -(-last.size // tarfile.BLOCKSIZE) * tarfile.BLOCKSIZE], len(members)),
+    ):
+        (tmp_path / "damaged.tar").write_bytes(damaged)
+        with pytest.raises(notebook.DamagedArchive) as raised:
+            notebook.restore(tmp_path / "damaged.tar", tmp_path / f"took-{taken}")
+        assert raised.value.count == taken
+        assert str(raised.value).startswith(f"{taken} files taken over; the rest of the archive is damaged")
+    assert notebook.restore(archive, tmp_path / "whole") == len(members)  # a whole archive: no error
+
+
 def test_a_backup_never_drops_what_the_archive_it_replaces_holds(mirrored, tmp_path, monkeypatch):
     # Before: backup() wrote the session's mirror alone over the archive: a session with fewer files (one that
     # could not restore the archive) lost every file the earlier sessions had saved.
@@ -674,22 +732,213 @@ def test_a_backup_never_drops_what_the_archive_it_replaces_holds(mirrored, tmp_p
         assert archive_names(notebook.backup(archive, nc=empty)) == {f"{fr.RELEASE_ID}/files/index.json.gz"}
         # One that cannot be read now (an I/O error of a Drive mount) stays as it is, and nothing is written.
         before = notebook.backup(archive, nc=mirrored).read_bytes()
-        real_copy = shutil.copyfile
-
-        def unreadable(src, dst, *args, **kwargs):
-            if Path(src) == archive:
-                raise OSError(errno.EIO, "Input/output error")
-            return real_copy(src, dst, *args, **kwargs)
-
-        monkeypatch.setattr(shutil, "copyfile", unreadable)
+        _reads_fail(monkeypatch, lambda path: path == archive)
         with pytest.raises(
             OSError, match=r"could not be read \(Input/output error\); it is kept as it is"
         ) as raised:
             notebook.backup(archive, nc=empty)
+        monkeypatch.undo()
         assert raised.value.errno == errno.EIO and archive.read_bytes() == before
         assert not list(archive.parent.glob("*.part"))
     finally:
         empty.close()
+
+
+def test_a_damaged_file_of_the_mirror_never_takes_the_place_of_the_archives_good_copy(mirrored, tmp_path):
+    # Before: backup() packed every file of the mirror as it was, and a file it packed was not carried over
+    # from the archive: a damaged one (cut on disk, an interrupted copy of the data directory) took the place
+    # of the archive's good copy, which restore() then refused, so the archive had lost that file.
+    archive = notebook.backup(tmp_path / "drive" / "a.tar", nc=mirrored)
+    member = f"{fr.RELEASE_ID}/files/communities/{fr.CASTLES}.json.gz"
+    with tarfile.open(archive) as tar:
+        good = tar.extractfile(member).read()
+    cut = mirrored.settings.data_dir / member
+    cut.write_bytes(good[: len(good) // 2])
+    first = notebook.restore(archive, data_dir=tmp_path / "first")
+    again = notebook.backup(archive, nc=mirrored)
+    with tarfile.open(again) as tar:
+        assert tar.extractfile(member).read() == good  # the archive's copy, not the cut one
+    assert (
+        notebook.restore(again, data_dir=tmp_path / "second") == first == len(fr.PUBLISHED) + 1
+    )  # and index
+    assert gzip.decompress((tmp_path / "second" / member).read_bytes()) == gzip.decompress(good)
+
+
+def test_a_file_of_the_mirror_that_is_a_link_goes_into_the_archive_as_a_file(mirrored, tmp_path):
+    # Before: backup() took the header of each member from the file system (gettarinfo) and wrote the file's
+    # bytes after it: for a symbolic link, or the second name of a hard link, that is a link's header, which no
+    # data follows, so every reader of the archive stopped there without an error.  restore() took only the
+    # files before it, and the next backup replaced the archive with those.
+    communities = mirrored.source.store.files_dir / "communities"
+    moved = tmp_path / "annex" / f"{fr.CASTLES}.json.gz"  # a mirror whose files are links (git-annex, DVC)
+    moved.parent.mkdir()
+    (communities / f"{fr.CASTLES}.json.gz").rename(moved)
+    (communities / f"{fr.CASTLES}.json.gz").symlink_to(moved)
+    (communities / f"{fr.TABLES}.json.gz").unlink()
+    os.link(communities / f"{fr.CAFE}.json.gz", communities / f"{fr.TABLES}.json.gz")  # two names, one file
+    archive = notebook.backup(tmp_path / "drive" / "a.tar", nc=mirrored)
+    with tarfile.open(archive) as tar:
+        members = tar.getmembers()
+    assert len(members) == len(fr.PUBLISHED) + 1 and all(m.isreg() for m in members)  # and the index
+    assert notebook.restore(archive, tmp_path / "fresh") == len(fr.PUBLISHED) + 1
+    restored = tmp_path / "fresh" / fr.RELEASE_ID / "files" / "communities"
+    assert gzip.decompress((restored / f"{fr.CASTLES}.json.gz").read_bytes()) == gzip.decompress(
+        moved.read_bytes()
+    )
+
+
+def test_a_copy_to_drive_that_breaks_off_leaves_no_part_behind(mirrored, tmp_path, monkeypatch):
+    # Before: a copy to the .part file that failed (a full Drive, an I/O error of its mount) left the part on
+    # Drive, holding the quota that was short already.
+    archive = notebook.backup(tmp_path / "drive" / "a.tar", nc=mirrored)
+    before = archive.read_bytes()
+    real_copy = shutil.copyfile
+
+    def full(src, dst, *args, **kwargs):
+        if str(dst).endswith(".part"):
+            Path(dst).write_bytes(b"x" * 100)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_copy(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copyfile", full)
+    with pytest.raises(OSError) as raised:
+        notebook.backup(archive, nc=mirrored)
+    assert raised.value.errno == errno.ENOSPC
+    assert sorted(p.name for p in archive.parent.iterdir()) == ["a.tar"] and archive.read_bytes() == before
+
+
+def test_a_local_disk_without_room_for_the_copy_is_named_not_the_archive(mirrored, tmp_path, monkeypatch):
+    # Before: an error writing the local copy of the archive (a full disk of the session, a file size limit)
+    # was reported as the archive's: "the archive … could not be read (No space left on device) … back up
+    # again when it can be read", which sends its owner to look at Drive for nothing.
+    archive = notebook.backup(tmp_path / "drive" / "a.tar", nc=mirrored)
+    before = archive.read_bytes()
+    real_open = Path.open
+
+    class Full:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def write(self, data):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def close(self):
+            self.stream.close()
+
+    def opened(self, mode="r", *args, **kwargs):
+        stream = real_open(self, mode, *args, **kwargs)
+        return Full(stream) if "w" in mode and self.name.startswith("previous-") else stream
+
+    monkeypatch.setattr(Path, "open", opened)
+    with pytest.raises(OSError) as raised:
+        notebook.backup(archive, nc=mirrored)
+    monkeypatch.undo()
+    said = str(raised.value)
+    assert raised.value.errno == errno.ENOSPC and "could not be read" not in said
+    assert f"the archive {archive} could not be copied to {mirrored.settings.data_dir}" in said
+    assert "(No space left on device): a backup needs room there for the new archive and a copy" in said
+    assert archive.read_bytes() == before and not list(archive.parent.glob("*.part"))
+
+
+def test_a_restore_that_meets_a_read_only_release_says_what_it_took(mirrored, tmp_path, monkeypatch):
+    # Before: restore() raised "the mirror in … is read-only: nothing can be restored into it" when the mirror
+    # of a later release of the archive was read-only, after it had stored the files of an earlier one: the
+    # message said nothing was taken, and how much was, was lost (the drive cell said "nicht übernommen").
+    from nc_interface import upstream
+
+    other = "2026-01-01-aaaaaaa"
+    drive = tmp_path / "drive" / "both.tar"
+    drive.parent.mkdir()
+    write_tar(drive, {f"{other}/files/communities/{i}.json.gz": gz({"id": str(i)}) for i in (1, 2)})
+    notebook.backup(drive, nc=mirrored)  # the mirror's files, then those of the other release carried over
+    assert {name.split("/")[0] for name in archive_names(drive)} == {fr.RELEASE_ID, other}
+    fresh = tmp_path / "fresh"
+    access = upstream.os.access
+
+    def read_only(path, mode, *args, **kwargs):  # the mirror of the other release is read-only
+        if mode & os.W_OK and Path(path).is_relative_to(fresh / other):
+            return False
+        return access(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(upstream.os, "access", read_only)
+    with pytest.raises(notebook.ReadOnlyRelease) as raised:
+        notebook.restore(drive, data_dir=fresh)
+    assert isinstance(raised.value, PermissionError) and raised.value.releases == [other]
+    assert raised.value.count == len(fr.PUBLISHED) + 1  # and the index
+    assert str(raised.value) == (
+        f"{len(fr.PUBLISHED) + 1} files taken over; the mirror of release {other} in {fresh} is read-only: its "
+        "files were not restored"
+    )
+    assert sorted(p.name for p in (fresh / fr.RELEASE_ID / "files" / "communities").iterdir()) == sorted(
+        f"{c}.json.gz" for c in fr.PUBLISHED
+    )
+    assert not (fresh / other / "files" / "communities").exists()
+    # nothing taken at all (the only release is read-only): the sentence as before
+    alone = tmp_path / "drive" / "other.tar"
+    write_tar(alone, {f"{other}/files/communities/1.json.gz": gz({"id": "1"})})
+    with pytest.raises(PermissionError, match=r"is read-only: nothing can be restored into it") as raised:
+        notebook.restore(alone, data_dir=fresh)
+    assert not isinstance(raised.value, notebook.ReadOnlyRelease)
+
+
+def test_a_read_only_release_first_in_the_archive_leaves_the_files_after_it_to_be_taken(
+    mirrored, tmp_path, monkeypatch
+):
+    # backup() carries other releases over after the mirror's own files, so in its archives a read-only release
+    # comes last; an archive of another order must give the files that follow the refused release as well.
+    from nc_interface import upstream
+
+    other = "2026-01-01-aaaaaaa"
+    with tarfile.open(notebook.backup(tmp_path / "mine.tar", nc=mirrored)) as tar:
+        mine = {m.name: tar.extractfile(m).read() for m in tar}
+    theirs = {f"{other}/files/communities/{i}.json.gz": gz({"id": str(i)}) for i in (1, 2)}
+    archive = write_tar(tmp_path / "theirs-first.tar", {**theirs, **mine})
+    fresh = tmp_path / "fresh"
+    access = upstream.os.access
+
+    def read_only(path, mode, *args, **kwargs):  # the mirror of the other release is read-only
+        if mode & os.W_OK and Path(path).is_relative_to(fresh / other):
+            return False
+        return access(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(upstream.os, "access", read_only)
+    with pytest.raises(notebook.ReadOnlyRelease) as raised:
+        notebook.restore(archive, data_dir=fresh)
+    assert raised.value.releases == [other] and raised.value.count == len(mine) == len(fr.PUBLISHED) + 1
+    assert sorted(p.name for p in (fresh / fr.RELEASE_ID / "files" / "communities").iterdir()) == sorted(
+        f"{c}.json.gz" for c in fr.PUBLISHED
+    )
+    assert not (fresh / other / "files" / "communities").exists()
+
+
+class _ReadFails:
+    """A file opened for reading whose reads fail, as on a Drive mount that has an I/O error."""
+
+    def __init__(self, stream: Any) -> None:
+        self.stream = stream
+
+    def read(self, *args: Any) -> bytes:
+        raise OSError(errno.EIO, "Input/output error")
+
+    def close(self) -> None:
+        self.stream.close()
+
+    def __enter__(self) -> _ReadFails:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+def _reads_fail(monkeypatch: pytest.MonkeyPatch, failing: Any) -> None:
+    """Reads of the files ``failing(path)`` names, opened with Path.open (as backup() reads an archive), fail."""
+    real_open = Path.open
+
+    def opened(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        stream = real_open(self, mode, *args, **kwargs)
+        return _ReadFails(stream) if "r" in mode and failing(self) else stream
+
+    monkeypatch.setattr(Path, "open", opened)
 
 
 def gz(value: object) -> bytes:
@@ -983,6 +1232,24 @@ def test_mirror_can_be_stopped(nc, monkeypatch, capsys):
     report = notebook.mirror(MirrorRequest(ids=[fr.BIG, fr.CAPITALS]), nc=nc)
     assert report.cancelled and report.fetched == 1
     assert "Angehalten" in capsys.readouterr().out
+
+
+def test_mirror_by_a_query_says_what_its_hits_cover(nc, release, capsys):
+    # Before: mirror() printed its estimate alone.  On a partial mirror the plan of a neuron filter ("0 zu laden ·
+    # to fetch") looked complete although the filter saw only the mirrored communities, and a random order did not
+    # name its seed, while the command line, REST and MCP say both.
+    nc.mirror(MirrorRequest(ids=[fr.BIG]))
+    notebook.mirror(MirrorRequest(query="L1:77"), nc=nc)
+    lines = capsys.readouterr().out.splitlines()
+    assert "· 0 zu laden · to fetch" in lines[0]
+    assert lines[1].startswith(
+        "Hinweis · note: neuron filters cover only the 1 of 14 communities whose detail files are mirrored"
+    )
+    report = notebook.mirror(MirrorRequest(query="sort:random", top=2), nc=nc)
+    seed = re.search(r"\nHinweis · note: random order, seed (\d+);", capsys.readouterr().out)
+    assert seed is not None and report.failed == 0
+    again = nc.plan_mirror(MirrorRequest(query=f"sort:random seed:{seed.group(1)}", top=2))
+    assert again.estimate()["files_to_fetch"] == 0  # the seed it named repeats what it mirrored
 
 
 def test_export_csv_ndjson_and_markdown(mirrored, tmp_path):
@@ -1422,6 +1689,43 @@ def test_the_drive_cell_takes_what_it_can_and_keeps_drive_for_the_backup(
     assert capsys.readouterr().out == "Google Drive nicht verfügbar · not available: mount failed\n"
 
 
+def test_the_drive_cell_says_what_it_took_before_a_read_only_release(mirrored, tmp_path, monkeypatch, capsys):
+    # Before: restore() said "nothing can be restored" after it had taken the files of the first release, and
+    # the cell printed "nicht übernommen · not restored" for an archive whose files were in the mirror.
+    from nc_interface import upstream
+
+    other = "2026-01-01-aaaaaaa"
+    drive_dir = tmp_path / "MyDrive"
+    drive_dir.mkdir()
+    archive = drive_dir / "neuron-communities-both.tar"
+    write_tar(archive, {f"{other}/files/communities/1.json.gz": gz({"id": "1"})})
+    notebook.backup(archive, nc=mirrored)  # this release's files, then the other's carried over
+    session = tmp_path / "session"
+    access = upstream.os.access
+
+    def read_only(path, mode, *args, **kwargs):
+        if mode & os.W_OK and Path(path).is_relative_to(session / other):
+            return False
+        return access(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(upstream.os, "access", read_only)
+    drive = types.ModuleType("google.colab.drive")
+    drive.mount = lambda where: None
+    colab = types.ModuleType("google.colab")
+    colab.drive = drive
+    monkeypatch.setitem(sys.modules, "google.colab", colab)
+    monkeypatch.setitem(sys.modules, "google.colab.drive", drive)
+    monkeypatch.setenv("NC_DATA_DIR", str(session))
+    cell = {"USE_DRIVE": True, "DRIVE_DIR": str(drive_dir), "notebook": notebook}
+    code = cell_text(next(c for c in notebook_json()["cells"] if c["id"] == "drive"))
+    exec(compile(code, "drive", "exec"), cell)  # noqa: S102 - the notebook's own cell
+    assert capsys.readouterr().out == (
+        f"{archive} -> {len(fr.PUBLISHED) + 1} Dateien übernommen; schreibgeschützt, nicht übernommen · files "
+        f"taken over; read-only, not restored: {other}\n"
+    )
+    assert cell["USE_DRIVE"] is True
+
+
 def test_a_drive_that_fails_once_loses_no_file_of_the_backup(mirrored, tmp_path, monkeypatch, capsys):
     # Before: when step 3 could not read a good archive (an I/O error of the Drive mount, which happens now and
     # then), it said "nicht übernommen" and left USE_DRIVE on; step 9 then replaced the archive with one of the
@@ -1452,7 +1756,8 @@ def test_a_drive_that_fails_once_loses_no_file_of_the_backup(mirrored, tmp_path,
         return real_copy(src, dst, *args, **kwargs)
 
     unreadable = False
-    monkeypatch.setattr(shutil, "copyfile", flaky)
+    monkeypatch.setattr(shutil, "copyfile", flaky)  # restore() copies the archive with shutil.copyfile
+    _reads_fail(monkeypatch, lambda path: path.parent == drive_dir and unreadable)  # backup() reads it itself
     cells = {c["id"]: cell_text(c) for c in notebook_json()["cells"]}
     ns = {"USE_DRIVE": True, "DRIVE_DIR": str(drive_dir), "notebook": notebook}
     exec(compile(cells["drive"], "drive", "exec"), ns)  # noqa: S102 - the notebook's own cell
@@ -1463,12 +1768,14 @@ def test_a_drive_that_fails_once_loses_no_file_of_the_backup(mirrored, tmp_path,
     assert archive_names(good) == saved and unmounted == [True]
     assert "Gesichert, Drive getrennt · saved, Drive unmounted" in capsys.readouterr().out
     # Drive cannot be read in step 9 either: the archive stays as it is, and the cell says so.
-    unreadable, before = True, good.read_bytes()
+    before = good.read_bytes()
+    unreadable = True
     notebook._nc.close()
     notebook._nc = None
     shutil.rmtree(tmp_path / "session")
     exec(compile(cells["backup"], "backup", "exec"), ns)  # noqa: S102
     out = capsys.readouterr().out
+    unreadable = False
     assert good.read_bytes() == before and unmounted == [True, True]
     assert out.startswith(f"Nicht gesichert · not saved: [Errno 5] the archive {good} could not be read")
     assert out.endswith("Drive getrennt · Drive unmounted\n")

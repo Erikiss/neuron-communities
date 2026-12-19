@@ -226,7 +226,9 @@ def _names(value: object, setting: str) -> tuple[str, ...]:
     """A setting that lists names (API keys, origins, host names) as a tuple of texts.
 
     Text is a comma-separated list, as in the ``NC_*`` variables (blanks dropped); any other iterable is
-    taken item by item, each of which must be text.
+    taken item by item, each of which must be text (None too is no text: ``[os.getenv("KEY")]`` with the
+    variable unset is refused, not kept).  Items are stripped, as the text form and a presented key are; a
+    blank item is refused: dropped, it could leave an empty list, which asks for no key at all.
     """
     if value is None:
         return ()
@@ -235,12 +237,19 @@ def _names(value: object, setting: str) -> tuple[str, ...]:
     if isinstance(value, (bytes, bytearray)) or not isinstance(value, Iterable):
         raise TypeError(f"{setting} takes text or a list of texts, not {type(value).__name__}")
     items = tuple(value)
-    odd = next((item for item in items if not isinstance(item, str)), None)
-    if odd is not None:
+    odd = [item for item in items if not isinstance(item, str)]
+    if odd:
         raise TypeError(
-            f"{setting} takes text or a list of texts, not a list that holds {type(odd).__name__}"
+            f"{setting} takes text or a list of texts, not a list that holds {type(odd[0]).__name__}"
         )
-    return items
+    names = tuple(item.strip() for item in items)
+    if "" in names:
+        raise ValueError(f"{setting}: a list item is blank (each item names one {_ITEM[setting]})")
+    return names
+
+
+#: What one item of each list setting names (for the message about a blank one).
+_ITEM = {"api_keys": "API key", "cors_origins": "origin", "allowed_hosts": "host name"}
 
 
 def _local_path(value: str | os.PathLike[str] | None) -> Path | None:

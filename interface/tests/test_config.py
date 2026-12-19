@@ -64,6 +64,35 @@ def test_settings_that_list_names_take_text_as_a_comma_separated_list():
             Settings(api_keys=odd)
 
 
+@pytest.mark.parametrize("setting", ["api_keys", "cors_origins", "allowed_hosts"])
+def test_a_list_setting_takes_each_item_as_the_text_form_takes_it(setting):
+    # Before: a None item passed the check for "no text" (next(..., None) could not tell it from "no bad item"):
+    # api_keys=["k1", None] (e.g. [os.getenv("KEY")] with the variable unset) was kept, and the server failed at
+    # its first request with an AttributeError.  Items were also kept as given: [" k1 "] never matched the key
+    # k1 (a presented key is stripped), and [""] asked for a key that nobody can give.
+    with pytest.raises(
+        TypeError, match=f"{setting} takes text or a list of texts, not a list that holds NoneType"
+    ):
+        Settings(**{setting: ["k1", None]})
+    with pytest.raises(TypeError, match="holds NoneType"):
+        Settings().with_overrides(**{setting: [None]})
+    assert getattr(Settings(**{setting: [" k1 ", "k2\t"]}), setting) == ("k1", "k2")  # as " k1 , k2" gives
+    for blank in ([""], ["k1", "  "]):
+        with pytest.raises(ValueError, match=f"{setting}: a list item is blank"):
+            Settings(**{setting: blank})
+
+
+def test_a_key_given_in_a_list_with_spaces_is_the_key(tmp_path):
+    from nc_interface.service import Communities
+
+    from .conftest import serve
+
+    settings = Settings(data_dir=tmp_path / "data", offline=True, api_keys=[" k1 "])
+    with Communities(settings) as nc, serve(nc) as client:
+        assert client.get("/api/v1/glossary", headers={"X-API-Key": "k1"}).status_code == 200
+        assert client.get("/api/v1/glossary", headers={"X-API-Key": "k2"}).status_code == 401
+
+
 def test_a_bad_yes_no_value_names_the_variable(monkeypatch):
     monkeypatch.setenv("NC_OFFLINE", "maybe")
     with pytest.raises(ValueError, match="NC_OFFLINE='maybe' is not a yes/no value"):

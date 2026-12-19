@@ -164,6 +164,9 @@ class _Matched(NamedTuple):
     ordered: list[tuple[CommunitySummary, float | None, list[str]]]
     notes: list[str]
     with_prompts: bool
+    #: The notes of ``notes`` that say which communities the hits could come from at all (neuron filters and
+    #: prompt search see only those whose detail files are mirrored), whatever the order.
+    coverage: list[str]
 
 
 class Matching(NamedTuple):
@@ -602,7 +605,7 @@ class Communities:
         for ref in q.neurons or ():
             # a neuron the model cannot have is a mistake, not a question more mirroring could answer
             self._check_neuron(parse_neuron(ref), ref)
-        notes: list[str] = list(parsed.notes)  # e.g. the seed drawn for sort:random
+        coverage: list[str] = []
         with_prompts = "prompts" in (q.scopes or [])
         index = self._search_index(with_prompts=with_prompts)
         mirrored = self._mirrored_in(catalog)
@@ -611,7 +614,8 @@ class Communities:
             for asked, what in ((q.neurons, "neuron filters cover"), (with_prompts, "prompt search covers")):
                 note = self._coverage_note(len(mirrored), len(catalog), what, absent) if asked else ""
                 if note:
-                    notes.append(note)
+                    coverage.append(note)
+        notes = [*parsed.notes, *coverage]  # e.g. the seed drawn for sort:random, then what the filters see
         candidates = filter_communities(
             catalog,
             q,
@@ -619,7 +623,7 @@ class Communities:
             neuron_members=lambda n: self.deep.members(n.layer, n.index),
         )
         matched = index.run(parsed, candidates, prompts=with_prompts)
-        return _Matched(query, parsed, index, sort_hits(matched, q), notes, with_prompts)
+        return _Matched(query, parsed, index, sort_hits(matched, q), notes, with_prompts, coverage)
 
     def _hit(self, m: _Matched, c: CommunitySummary, score: float | None, fields: list[str]) -> SearchHit:
         hit = SearchHit(
@@ -694,9 +698,7 @@ class Communities:
         """:meth:`matching`, the query as parsed (its inline filters applied: an export's Markdown names the
         whole community of a hit when the query names neurons, as a search's does) and the notes that qualify
         the list, as a search's do (an export that sees only the mirrored communities must say so too)."""
-        if isinstance(query, str):
-            query = SearchQuery(q=query)
-        m = self._match(query.model_copy(update={"offset": 0, "facets": False}), regex_budget)
+        m = self._match_all(query, regex_budget)
         drawn = m.parsed.drawn_seed
         notes = [
             # every hit at once: the drawn seed repeats the order, there are no pages to go through
@@ -708,6 +710,12 @@ class Communities:
         ]
         return Matching([self._with_flag(c) for c, _, _ in m.ordered], m.parsed.query, notes)
 
+    def _match_all(self, query: SearchQuery | str, regex_budget: RegexBudget | None) -> _Matched:
+        """:meth:`_match` of every hit at once (paging and facets aside)."""
+        if isinstance(query, str):
+            query = SearchQuery(q=query)
+        return self._match(query.model_copy(update={"offset": 0, "facets": False}), regex_budget)
+
     def random(
         self, n: int = 5, *, seed: int | None = None, query: SearchQuery | str | None = None
     ) -> list[CommunitySummary]:
@@ -717,22 +725,37 @@ class Communities:
     def draw(
         self, n: int = 5, *, seed: int | None = None, query: SearchQuery | str | None = None
     ) -> tuple[list[CommunitySummary], int]:
-        """``n`` random communities (among the hits of ``query``) and the seed that draws them again.
+        """``n`` random communities (among the hits of ``query``) and the seed that draws them again
+        (:meth:`draw_with_notes` also says what qualifies the hits drawn from)."""
+        picks, used, _notes = self.draw_with_notes(n, seed=seed, query=query)
+        return picks, used
+
+    def draw_with_notes(
+        self, n: int = 5, *, seed: int | None = None, query: SearchQuery | str | None = None
+    ) -> tuple[list[CommunitySummary], int, list[str]]:
+        """``n`` random communities (among the hits of ``query``), the seed that draws them again, and the notes
+        that qualify the hits they are drawn from, as a search's do: neuron filters and in:prompts see only the
+        communities whose detail files are mirrored (on a partial mirror, a draw by a neuron draws from those
+        only, or from nothing).
 
         The draw is made from the hits in id order, whatever the query sorts by (its ``sort:`` and ``seed:``
-        do not matter) and however the mirrored descriptions change the ranking: the same seed and query give
-        the same picks as long as the hits stay the same.  Without a seed one is drawn and returned.
+        do not matter, nor do their notes) and however the mirrored descriptions change the ranking: the same
+        seed and query give the same picks as long as the hits stay the same.  Without a seed one is drawn and
+        returned.
         """
         if seed is None:
             seed = secrets.randbelow(1_000_000)
         pool: list[CommunitySummary]
+        notes: list[str] = []
         if query:
-            pool = self.matching(query)
+            m = self._match_all(query, None)
+            pool = [self._with_flag(c) for c, _, _ in m.ordered]
+            notes = list(m.coverage)
         else:
             pool = [self._with_flag(c) for c in self.catalog]
         pool.sort(key=lambda c: _id_key(c.id))
         rnd = _random.Random(seed)
-        return rnd.sample(pool, min(max(0, n), len(pool))), seed
+        return rnd.sample(pool, min(max(0, n), len(pool))), seed, notes
 
     # ------------------------------------------------------------------ neurons
 
@@ -958,24 +981,37 @@ class Communities:
 
     def select(self, request: MirrorRequest) -> list[str]:
         """Community ids of a mirror request, in order, without repeats."""
+        return self._select(request)[0]
+
+    def _select(self, request: MirrorRequest) -> tuple[list[str], list[str]]:
+        """:meth:`select` and, for a query, the notes of its hits (:meth:`matching_parsed`)."""
+        notes: list[str] = []
         if request.all:
             ids = [c.id for c in self.catalog]
         elif request.ids:
             ids, _missing = self.catalog.resolve_many(request.ids)
         elif request.query:
-            ids = [c.id for c in self.matching(request.query)]
+            found = self.matching_parsed(request.query)
+            ids, notes = [c.id for c in found.found], found.notes
         else:
             raise ValueError("say what to mirror: ids, a query, or all")
         if request.top is not None:
             ids = ids[: request.top]
-        return ids
+        return ids, notes
 
     def plan_mirror(self, request: MirrorRequest) -> MirrorPlan:
         """What a mirror of ``request`` would fetch; a local release has nothing to download
-        (:class:`~nc_interface.upstream.Refused`, :data:`~nc_interface.local.LOCAL_MIRROR_REFUSAL`)."""
+        (:class:`~nc_interface.upstream.Refused`, :data:`~nc_interface.local.LOCAL_MIRROR_REFUSAL`).
+
+        A plan by a query carries the notes of its hits (``plan.notes``): a neuron filter or in:prompts sees only
+        the communities whose detail files are mirrored, so on a partial mirror such a plan holds only those (or
+        none), and the seed sort:random drew for an order that ``top`` cuts."""
         if self.is_local:
             raise Refused(LOCAL_MIRROR_REFUSAL)
-        return make_plan(self.catalog, self.source, self.select(request))
+        ids, notes = self._select(request)
+        plan = make_plan(self.catalog, self.source, ids)
+        plan.notes = notes
+        return plan
 
     def mirror(
         self,
@@ -1044,16 +1080,21 @@ class Communities:
             )
         return plan
 
-    def mirror_in_background(self, request: MirrorRequest, label: str = "") -> MirrorJob:
+    def mirror_in_background(
+        self, request: MirrorRequest, label: str = "", plan: MirrorPlan | None = None
+    ) -> MirrorJob:
         """Queue a mirror job (API / MCP), refused as :meth:`mirror_job_plan` says; a full queue of
         waiting jobs raises :class:`~nc_interface.mirror.QueueFull`.  ``label`` must be one short line
-        (:data:`LABEL_RE`): every agent that asks for the progress of mirror jobs reads it."""
+        (:data:`LABEL_RE`): every agent that asks for the progress of mirror jobs reads it.  ``plan``: the
+        plan :meth:`mirror_job_plan` just made for ``request``, which the job then mirrors (a second plan
+        of ``sort:random`` without a seed would draw other communities than the first one shows)."""
         if not LABEL_RE.fullmatch(label):
             raise ValueError(
                 "label: at most 80 letters, digits, spaces and . : , / ( ) + # - on one line (agents that ask "
                 "for the progress of mirror jobs read it)"
             )
-        plan = self.mirror_job_plan(request)
+        if plan is None:
+            plan = self.mirror_job_plan(request)
         return self.jobs.submit(plan, label or _label(request))
 
     def mirror_status(self) -> dict[str, Any]:
