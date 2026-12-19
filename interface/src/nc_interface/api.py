@@ -200,6 +200,11 @@ class RandomResponse(BaseModel):
         description="the seed of this draw (the one given, or one drawn here): give it as `seed` to draw the "
         "same communities again",
     )
+    notes: list[str] = Field(
+        default_factory=list,
+        description="what qualifies the hits of `q` drawn from, as a search's notes do: a neuron filter or "
+        "in:prompts sees only the communities whose detail files are mirrored",
+    )
 
 
 class LocalReleaseInfo(BaseModel):
@@ -841,8 +846,8 @@ def create_app(
             Query(description="Pick among the hits of this search (its order and `sort:` do not matter)."),
         ] = None,
     ) -> RandomResponse:
-        picks, used = nc.draw(n, seed=seed, query=q or None)
-        return RandomResponse(communities=picks, seed=used)
+        picks, used, notes = nc.draw_with_notes(n, seed=seed, query=q or None)
+        return RandomResponse(communities=picks, seed=used, notes=notes)
 
     # ------------------------------------------------------------------ communities
 
@@ -1095,7 +1100,9 @@ def create_app(
         summary="What a mirror request would download",
         description="Answers like a mirror job would: a request this server would refuse is refused. The answer: "
         "`estimate` (communities of the plan, its files, how many are present, known to be absent or still "
-        "to fetch, and the estimated bytes), `sample` (the first 20 communities of the plan) and, when some "
+        "to fetch, and the estimated bytes), `sample` (the first 20 communities of the plan), for a `query` "
+        "`notes` that qualify its hits as a search's do (a neuron filter or in:prompts sees only the communities "
+        "whose detail files are mirrored, so such a plan holds only those) and, when some "
         "requested ids name no community of this release, `not_in_release` (the first 100 of them, left out "
         f"of the plan; `not_in_release_more` counts the rest). {MIRROR_LIMIT}",
     )
@@ -1103,6 +1110,8 @@ def create_app(
         # The refusals of a job (switched off, offline, too large: 403) come from the same place.
         plan = nc.mirror_job_plan(request)
         out: dict[str, Any] = {"estimate": plan.estimate(), "sample": plan.communities[:20]}
+        if plan.notes:
+            out["notes"] = plan.notes
         unknown = nc.unknown_ids(request)
         if unknown:  # left out of the plan: named rather than planned away without a word
             out["not_in_release"] = unknown[:MAX_UNKNOWN]

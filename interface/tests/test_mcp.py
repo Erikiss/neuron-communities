@@ -1,12 +1,14 @@
 import json
 import os
 import re
+import types
 
 import pytest
 from pydantic import BaseModel, ValidationError
 
 from nc_interface import __version__
 from nc_interface import mcp_server as mcp_module
+from nc_interface import search as search_module
 from nc_interface.mcp_server import (
     _DEFAULT_MAX_CHARS,
     _HARD_MAX_CHARS,
@@ -722,6 +724,20 @@ def test_mirror_report_and_download(bare, release):
     assert "say what to mirror" in fails(bare, "mirror_communities")
 
 
+def test_a_mirror_job_mirrors_the_plan_its_answer_shows(nc, bare, monkeypatch):
+    # Before: download=true planned twice, once for the answer and once for the job.  With sort:random and top,
+    # each plan drew a seed of its own: the answer showed the sample of one seed and named it in its note, while
+    # the job mirrored the communities of another.
+    seeds = iter(range(1, 1000))
+    monkeypatch.setattr(search_module, "secrets", types.SimpleNamespace(randbelow=lambda n: next(seeds)))
+    started = ok(bare, "mirror_communities", query="sort:random", top=3, download=True)
+    assert started["notes"] == ["random order, seed 1; add seed:1 to the query to repeat this order"]
+    job = nc.jobs.get(started["download"]["id"])
+    assert job is not None
+    wait_for(lambda: job.state == "done", what="the mirror job")
+    assert job.plan.communities == started["sample"] and len(started["sample"]) == 3
+
+
 def test_mirror_refusals_are_reported_not_raised(app_client):
     with app_client(allow_mirror=False) as off:
         res = ok(off, "mirror_communities", all=True, download=True)
@@ -999,6 +1015,44 @@ def test_a_read_only_directory_of_files_is_named_before_the_mirror_opens(
             assert not fresh.source.read_only_now()  # a release not mirrored yet, in a directory it may write
     finally:
         files.chmod(0o755)
+
+
+def test_a_read_only_mirror_is_named_when_the_release_it_remembers_is_old(mirrored, settings, monkeypatch):
+    # Before: read_only_now() looked at the mirror of a release only while that release was known without
+    # asking: a server that discovers the current release (the default, docker-compose) and remembers one
+    # checked more than 24 hours ago (after a day down, or a release.json written by root that it cannot
+    # refresh) looked only at whether it may write the data directory, and its mirror tool said "at most 200
+    # communities per job" for as long as it ran, while files/ was read-only and every job was refused.
+    import time
+
+    from nc_interface import upstream
+    from nc_interface.config import Settings
+
+    mirrored.deep.save()
+    mirrored.close()
+    state = settings.data_dir / "release.json"
+    state.write_text(json.dumps({"release_url": fr.RELEASE_URL, "checked_at": time.time() - 48 * 3600}))
+    files = settings.data_dir / fr.RELEASE_ID / "files" / "communities"
+    access = upstream.os.access
+
+    def refused(path, mode, *args, **kwargs):  # files/ is read-only, the data directory is not
+        return False if mode & os.W_OK and os.fspath(path) == os.fspath(files) else access(path, mode)
+
+    monkeypatch.setattr(upstream.os, "access", refused)
+    online = Settings(
+        data_dir=settings.data_dir, requests_per_second=1000.0, max_retries=2, timeout_seconds=5.0
+    )
+    assert online.release_url is None and online.discover_release and not online.offline
+    with Communities(online) as service:
+        assert service.source._release_without_asking() is None  # it would ask upstream first
+        assert service.source.read_only_now() and service.source._store is None
+        with serve(service) as c:
+            described = {t["name"]: t["description"] for t in rpc(c, "tools/list")["result"]["tools"]}
+            text = " ".join(described["mirror_communities"].split())
+            assert text.endswith(
+                f"This server: at most {online.max_mirror_communities:,} communities per job; its data "
+                "directory is read-only, so it runs no mirror jobs."
+            ), text
 
 
 def test_compare_communities_names_what_was_not_compared(mcp):

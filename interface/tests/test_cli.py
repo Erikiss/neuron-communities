@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -764,3 +765,36 @@ def test_status_says_what_api_and_mcp_jobs_may_do(cli):
     assert "refusal" not in off  # said in the jobs line, not as a line of its own
     data = json.loads(cli("status", "--json").stdout)
     assert (data["max_per_job"], data["allowed"]) == (200, True)
+
+
+def test_a_caller_in_the_same_process_gets_its_standard_output_back_as_it_was(
+    data_dir, router, tmp_path, monkeypatch
+):
+    # Before: called in the same process (app([...], standalone_mode=False)), a command whose standard output's
+    # write returns None (a tee written by hand, ipykernel 5's OutStream) raised TypeError after its first write;
+    # and a standard output of the caller's into a file in another encoding than UTF-8 stayed UTF-8 after the
+    # command, so the caller's own later output went into the file in another encoding.
+    monkeypatch.setenv("NC_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("NC_RELEASE_URL", fr.RELEASE_URL)
+
+    class Tee:
+        def __init__(self) -> None:
+            self.parts: list[str] = []
+
+        def write(self, text: str) -> None:
+            self.parts.append(text)
+
+        def flush(self) -> None:
+            pass
+
+    tee = Tee()
+    monkeypatch.setattr(sys, "stdout", tee)
+    app(["search", "plural", "--json"], standalone_mode=False)
+    assert sys.stdout is tee and json.loads("".join(tee.parts))["total"] == 2
+    target = tmp_path / "out.txt"
+    with target.open("w", encoding="cp1252") as own:
+        monkeypatch.setattr(sys, "stdout", own)
+        app(["glossary"], standalone_mode=False)
+        assert sys.stdout is own and (own.encoding, own.errors) == ("cp1252", "strict")
+        own.write("\u00e9")
+    assert target.read_bytes().endswith(b"\xe9")  # é in cp1252

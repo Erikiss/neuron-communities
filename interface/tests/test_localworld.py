@@ -12,6 +12,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -714,6 +715,84 @@ def test_the_commands_a_build_names_keep_a_path_with_a_space_whole(world, tmp_pa
     command = re.search(r"serve it from there \((.+?)\), or put it into --out", str(raised.value))
     assert command and shlex.split(command.group(1)) == ["communities", "--local", str(kept), "serve"]
     assert lw.check_release(kept)["ok"]
+
+
+def test_the_serve_command_of_a_build_is_one_line_to_copy_at_any_width(world, tmp_path):
+    # Before: rich broke "serve it: communities --local <path> serve" at the width of the terminal, 80 columns
+    # in a pipe, a Colab cell or a CI log: in the middle of a long path, or at a space inside its quotes, so
+    # the line copied from there named another directory or left the quote open.
+    out = tmp_path / ("neuron  communities " + "w" * 60) / "my world's release"
+    command = [sys.executable, "-c", "from nc_interface.cli import app; app()", "local", "build"]
+    args = [
+        "--world",
+        str(world),
+        "--out",
+        str(out),
+        "--geometry",
+        GEOMETRY,
+        "--gammas",
+        "all",
+        "--min-prompts",
+        "1",
+    ]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NC_") and k != "COLUMNS"}
+    done = subprocess.run([*command, *args], capture_output=True, text=True, env=env, timeout=300)
+    assert done.returncode == 0, done.stderr
+    lines = [line for line in done.stdout.splitlines() if line.startswith("serve it")]
+    assert len(lines) == 1 and lines[0].startswith("serve it: "), done.stdout
+    assert shlex.split(lines[0].removeprefix("serve it: ")) == ["communities", "--local", str(out), "serve"]
+
+
+def test_a_release_kept_aside_names_its_serve_command_whole(world, tmp_path, monkeypatch):
+    # Before: the message of a release kept aside went through the one-line error text, which turned every run
+    # of white space into one space (the directory "two  spaces" became "two spaces"), and rich broke it at 80
+    # columns: the command in it named a directory that does not exist.
+    out = tmp_path / ("neuron  communities " + "w" * 60) / "two  spaces"
+    monkeypatch.setattr(
+        lw, "_swap_problem", lambda out, force: f"--out {out} changed while the release was built"
+    )
+    args = [
+        "--world",
+        str(world),
+        "--out",
+        str(out),
+        "--geometry",
+        GEOMETRY,
+        "--gammas",
+        "all",
+        "--min-prompts",
+        "1",
+    ]
+    result = runner.invoke(app, ["local", "build", *args], env={"COLUMNS": "80"}, catch_exceptions=False)
+    assert result.exit_code == 1
+    kept = out.with_name(f"{out.name}.built-{os.getpid()}")
+    assert lw.check_release(kept)["ok"]
+    expected = ["communities", "--local", str(kept), "serve"]
+    error, serve = [line for line in result.stderr.splitlines() if line]  # a blank line ends the progress
+    assert error.startswith("error: --out ") and error.endswith("or build again"), result.stderr
+    command = re.search(r"serve it from there \((.+?)\), or put it into --out", error)
+    assert command and shlex.split(command.group(1)) == expected
+    assert serve.startswith("serve it: ") and shlex.split(serve.removeprefix("serve it: ")) == expected
+
+
+def test_the_serve_command_for_windows_keeps_the_path_whole_for_cmd_and_powershell():
+    # Before: subprocess.list2cmdline left a path without a space bare, so cmd.exe cut "C:\Users\R&D\world" at
+    # the "&"; and in "my world$1", which it put in double quotes, PowerShell read $1 as a variable, unsaid.
+    from nc_interface.local import serve_command, serve_command_note
+
+    assert (
+        serve_command(r"C:\Users\R&D\world", windows=True)
+        == r'communities --local "C:\Users\R&D\world" serve'
+    )
+    assert serve_command(r"C:\x^y (copy)", windows=True) == r'communities --local "C:\x^y (copy)" serve'
+    # a backslash at the end is doubled: \" would be a quote inside the path, \\" is a backslash and the end
+    assert serve_command("D:\\worlds\\", windows=True) == 'communities --local "D:\\worlds\\\\" serve'
+    assert serve_command_note(r"C:\Users\R&D\world", windows=True) is None
+    for path in (r"C:\Users\ann\my world$1", r"C:\%TEMP%\w", r"C:\a`b"):
+        note = serve_command_note(path, windows=True)
+        assert note and "PowerShell" in note and "cmd.exe" in note
+        assert serve_command_note(path, windows=False) is None
+    assert serve_command("/x/my world's", windows=False) == "communities --local '/x/my world'\"'\"'s' serve"
 
 
 def test_a_release_of_two_builds_that_agree_in_name_and_class_is_found(world, tmp_path):

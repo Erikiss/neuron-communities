@@ -72,17 +72,34 @@ LOCAL_MIRROR_REFUSAL = (
 LOCAL_NO_FETCH_REASON = "a local release is served from its directory: nothing is downloaded"
 
 
-def serve_command(directory: str | os.PathLike[str]) -> str:
+def serve_command(directory: str | os.PathLike[str], *, windows: bool | None = None) -> str:
     """The command that serves the local release in ``directory``, quoted for this system's shell, so that
-    it can be copied as it is (a path with a space or a quote stays one argument)."""
-    path = os.fspath(directory)
-    if os.name == "nt":
-        import subprocess
+    it can be copied as it is (a path with a space or a quote stays one argument).
 
-        return f"communities --local {subprocess.list2cmdline([path])} serve"
+    On Windows (``windows``, by default this system) the path always stands in double quotes, in which cmd.exe
+    and PowerShell take a space and ``& | < > ^ ( ) ;`` as they are (a backslash at its end is doubled, so it
+    does not escape the closing quote); a path with ``%``, ``$`` or a backtick needs a note
+    (:func:`serve_command_note`)."""
+    path = os.fspath(directory)
+    if os.name == "nt" if windows is None else windows:
+        # a Windows path holds no double quote; the C runtime reads \" as a quote, \\" as \ and the end
+        return 'communities --local "' + re.sub(r"(\\+)$", r"\1\1", path) + '" serve'
     import shlex
 
     return f"communities --local {shlex.quote(path)} serve"
+
+
+def serve_command_note(directory: str | os.PathLike[str], *, windows: bool | None = None) -> str | None:
+    """What :func:`serve_command` cannot quote away on Windows: cmd.exe reads ``%NAME%`` and PowerShell ``$`` and
+    the backtick inside double quotes.  None where nothing needs saying."""
+    if not (os.name == "nt" if windows is None else windows):
+        return None
+    if not re.search(r"[%$`]", os.fspath(directory)):
+        return None
+    return (
+        "the path holds %, $ or `, which cmd.exe (%NAME%) or PowerShell ($, `) still read inside double quotes: "
+        "in PowerShell put the path in single quotes instead, in cmd.exe make sure no %NAME% in it names a variable"
+    )
 
 
 #: Largest files read (a local release of the whole model has an index of a few MB and detail files

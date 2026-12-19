@@ -861,6 +861,67 @@ def test_an_export_that_sees_only_the_mirrored_communities_says_so_on_every_surf
     assert plain.exit_code == 0 and "note:" not in plain.stderr
 
 
+def test_a_random_draw_and_a_mirror_plan_that_see_only_the_mirrored_communities_say_so(nc, capsys):
+    # Before: draw() and plan_mirror() by a query used matching(), which dropped the notes of the hits: on a
+    # partial mirror `random -q L1:77` drew from the mirrored communities alone (or from nothing) and `mirror
+    # --query L1:77 --dry-run` planned them without a word, which reads as "no other community has this
+    # neuron"; GET /api/v1/random, the mirror plan and the MCP tools random_communities and mirror_communities
+    # said nothing either.
+    from typer.testing import CliRunner
+
+    from nc_interface.cli import app
+
+    from .conftest import serve
+    from .test_mcp import ok
+
+    nc.mirror(MirrorRequest(ids=[fr.BIG]))
+    neurons = "neuron filters cover only the 1 of 14 communities whose detail files are mirrored"
+    prompts = "prompt search covers only the 1 of 14 communities whose detail files are mirrored"
+    picks, seed, notes = nc.draw_with_notes(3, seed=1, query="L1:77")
+    assert [c.id for c in picks] == [fr.BIG] and seed == 1
+    assert [n[: len(neurons)] for n in notes] == [neurons]
+    assert nc.draw(3, seed=1, query="L1:77") == (picks, 1)  # draw() answers as before
+    assert [n[: len(prompts)] for n in nc.draw_with_notes(2, seed=1, query="in:prompts plural")[2]] == [
+        prompts
+    ]
+    for plain in (
+        "plural",
+        "sort:random",
+        "seed:5 class:topic",
+        None,
+    ):  # no coverage, and the order is no matter
+        assert nc.draw_with_notes(2, seed=1, query=plain)[2] == [], plain
+    plan = nc.plan_mirror(MirrorRequest(query="L1:77"))
+    assert plan.communities == [fr.BIG] and plan.notes == notes
+    assert nc.plan_mirror(MirrorRequest(query="plural")).notes == []
+    assert nc.plan_mirror(MirrorRequest(ids=[fr.INNER])).notes == []
+    with serve(nc) as client:
+        drawn = client.get("/api/v1/random", params={"q": "L1:77", "n": 3, "seed": 1}).json()
+        assert [c["id"] for c in drawn["communities"]] == [fr.BIG] and drawn["notes"] == notes
+        assert client.get("/api/v1/random", params={"q": "plural", "seed": 1}).json()["notes"] == []
+        planned = client.post("/api/v1/mirror/plan", json={"query": "L1:77"})
+        assert planned.status_code == 200 and planned.json()["notes"] == notes
+        assert "notes" not in client.post("/api/v1/mirror/plan", json={"query": "plural"}).json()
+        tool = ok(client, "random_communities", n=3, seed=1, query="L1:77")
+        assert [c["id"] for c in tool["communities"]] == [fr.BIG] and tool["notes"] == notes
+        assert "notes" not in ok(client, "random_communities", n=3, seed=1, query="plural")
+        assert ok(client, "mirror_communities", query="L1:77")["notes"] == notes
+        assert "notes" not in ok(client, "mirror_communities", query="plural")
+    nc.deep.save()
+    env = {"NC_DATA_DIR": str(nc.settings.data_dir), "NC_RELEASE_URL": fr.RELEASE_URL, "NC_OFFLINE": "1"}
+    for args, note in (
+        (["random", "-q", "L1:77", "--seed", "1"], neurons),
+        (["random", "-q", "in:prompts plural", "--seed", "1", "--json"], prompts),
+        (["mirror", "--query", "L1:77", "--dry-run"], neurons),
+    ):
+        out = CliRunner().invoke(app, args, env=env, catch_exceptions=False)
+        assert out.exit_code == 0, out.output
+        assert f"note: {note}" in " ".join(out.stderr.split()), args  # as a search says it
+    for args in (["random", "-q", "plural", "--seed", "1"], ["mirror", "--query", "plural", "--dry-run"]):
+        out = CliRunner().invoke(app, args, env=env, catch_exceptions=False)
+        assert out.exit_code == 0 and "note:" not in out.stderr, args
+
+
 def test_an_export_names_the_seed_of_its_random_order_to_repeat_it(nc, monkeypatch):
     monkeypatch.setattr(search_module.secrets, "randbelow", lambda _n: 4242)
     # every hit at once: no pages to go through, but the order can be repeated
