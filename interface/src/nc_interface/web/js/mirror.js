@@ -8,7 +8,7 @@
 
 import { api, isAbort } from './api.js';
 import { h, icon, clear, fmtInt, fmtBytes } from './dom.js';
-import { t } from './i18n.js';
+import { t, serverReason } from './i18n.js';
 import { toast, errorTitle, confirmDialog } from './ui.js';
 import { meter } from './charts.js';
 import { isLocal } from './release.js';
@@ -24,8 +24,11 @@ export function onMirrorChange(fn) {
 }
 
 let status = null;
-/** What this server allows API mirror jobs: { max_per_job, allowed } (older servers say nothing). */
-const policy = { max_per_job: null, allowed: null };
+/**
+ * What this server allows API mirror jobs: { max_per_job, allowed, refusal } (older servers say nothing; a
+ * server that runs none says why in `refusal`: switched off, offline, a read-only data directory).
+ */
+const policy = { max_per_job: null, allowed: null, refusal: null };
 let offline = false;
 let local = false; // a local release: no mirror, its detail files are in its directory
 let job = null; // the job the footer shows and polls
@@ -40,7 +43,22 @@ let epoch = 0; // counts the job-list requests (see resumeJob)
 function takePolicy(mirror) {
   if (!mirror) return;
   if (Number.isInteger(mirror.max_per_job)) policy.max_per_job = mirror.max_per_job;
-  if (typeof mirror.allowed === 'boolean') policy.allowed = mirror.allowed;
+  if (typeof mirror.allowed === 'boolean') {
+    policy.allowed = mirror.allowed;
+    policy.refusal = !mirror.allowed && typeof mirror.refusal === 'string' && mirror.refusal.trim() ? mirror.refusal.trim() : null;
+  }
+}
+
+/**
+ * Why this server runs no mirror job, in the interface language where the page knows the server's reason, in
+ * the server's own words otherwise (never a setting the server did not name); null where it runs them.  A
+ * server that gives no reason (older ones) refused jobs only when switched off (NC_ALLOW_MIRROR=0) or offline.
+ */
+export function mirrorRefusal() {
+  if (offline) return t('mirror.offline');
+  if (policy.allowed !== false) return null;
+  if (!policy.refusal) return t('mirror.notAllowed');
+  return serverReason(policy.refusal) ?? `${t('mirror.forbidden')}: ${policy.refusal}`;
 }
 
 /** The footer block.  `info` is GET api/v1/info (its `offline` flag and the mirror numbers). */
@@ -129,12 +147,9 @@ function render() {
     host.appendChild(h('p', { class: 'mirror-note ok-text small' }, icon('check', 14), t('mirror.complete')));
     return;
   }
-  if (offline) {
-    host.appendChild(h('p', { class: 'mirror-note muted small' }, t('mirror.offline')));
-    return;
-  }
-  if (policy.allowed === false) {
-    host.appendChild(h('p', { class: 'mirror-note muted small' }, t('mirror.notAllowed')));
+  const refused = mirrorRefusal(); // offline, switched off, a read-only data directory...
+  if (refused) {
+    host.appendChild(h('p', { class: 'mirror-note muted small' }, refused));
     return;
   }
   if (refusal) {
@@ -166,7 +181,10 @@ function explain(err) {
   return err.detail ? `${lead}: ${err.detail}` : lead;
 }
 
-/** Refused for good (403: over the per-job limit, switched off, offline; 400: a request it does not take). */
+/**
+ * Refused for good (403: over the per-job limit, switched off, offline, a read-only data directory; 400: a
+ * request it does not take).
+ */
 const refused = (err) => err && (err.status === 403 || err.status === 400);
 
 async function startAll(ev) {
@@ -305,7 +323,7 @@ async function finish(done) {
 /**
  * Mirror some communities now (the detail page's button).  Resolves to the finished job (its
  * state and report say what came of it); rejects with the ApiError of the start request (403
- * offline or switched off, 429 queue full...).
+ * offline, switched off or a read-only data directory, 429 queue full...).
  */
 export async function mirrorIds(ids) {
   const started = await api('api/v1/mirror', { method: 'POST', body: { ids }, params: { label: `web: ${ids.join(',')}`.slice(0, 200) } });
@@ -325,7 +343,7 @@ export function isOffline() {
   return offline;
 }
 
-/** False when the server said that API mirror jobs are switched off (older servers: unknown, true). */
+/** False when the server said that it runs no API mirror jobs (mirrorRefusal says why; older servers: unknown, true). */
 export function mirrorAllowed() {
   return !offline && policy.allowed !== false;
 }

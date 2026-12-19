@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -579,6 +580,43 @@ def test_an_export_redirected_into_a_file_keeps_every_byte(built, tmp_path, fmt,
         assert [json.loads(line) for line in piped.stdout.splitlines()] == [
             json.loads(line) for line in exported.read_text(encoding="utf-8").splitlines()
         ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="/dev/stdout and a socket as stdout are POSIX")
+@pytest.mark.parametrize("name", ["-", "/dev/stdout"])
+def test_an_export_to_stdout_by_name_goes_where_stdout_goes(built, tmp_path, name):
+    # Before: -o /dev/stdout opened the file behind stdout anew (Linux, with O_TRUNC and an offset of its own):
+    # `>> log` lost what the log held, with `> f 2>&1` the closing "wrote ..." line overwrote the start of the
+    # export, and a socket as stdout (a service's journal, a program that runs this one) ended in a traceback.
+    release = crafted(built, tmp_path)  # control codes stay as they are (exact bytes)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NC_")}
+    env.update(NC_DATA_DIR=str(tmp_path / "data"), NC_LOCAL_RELEASE=str(release), NC_OFFLINE="1")
+    run = [sys.executable, "-c", "from nc_interface.cli import app; app()", "export", "Plural", "-f", "csv"]
+    reference = tmp_path / "reference.csv"
+    done = subprocess.run([*run, "-o", str(reference)], capture_output=True, env=env, timeout=120)
+    assert done.returncode == 0, done.stderr
+    expected = reference.read_bytes()
+    assert ESCAPES.encode() in expected
+    log = tmp_path / "log.csv"  # >> log
+    log.write_bytes(b"what the log held\n")
+    with log.open("ab") as out:
+        done = subprocess.run([*run, "-o", name], stdout=out, stderr=subprocess.PIPE, env=env, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert log.read_bytes() == b"what the log held\n" + expected
+    both = tmp_path / "both.csv"  # > both 2>&1
+    with both.open("wb") as out:
+        done = subprocess.run([*run, "-o", name], stdout=out, stderr=subprocess.STDOUT, env=env, timeout=120)
+    assert done.returncode == 0 and both.read_bytes() == expected
+    ours, theirs = socket.socketpair()  # a socket
+    with ours:
+        with theirs:
+            child = subprocess.Popen([*run, "-o", name], stdout=theirs, stderr=subprocess.PIPE, env=env)
+        received = b""
+        while chunk := ours.recv(1 << 16):
+            received += chunk
+        _, errors = child.communicate(timeout=120)
+    assert child.returncode == 0, errors
+    assert received == expected
 
 
 def test_a_manifest_with_control_codes_is_refused(built, tmp_path, no_http):

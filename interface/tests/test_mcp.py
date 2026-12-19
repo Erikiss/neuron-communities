@@ -1,4 +1,5 @@
 import json
+import re
 
 import pytest
 from pydantic import BaseModel, ValidationError
@@ -24,6 +25,7 @@ from nc_interface.upstream import STORAGE_TROUBLE
 
 from . import fakerelease as fr
 from .conftest import serve, wait_for
+from .test_api import _read_only_mount, _write_protect
 
 HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 TOOLS = {
@@ -127,12 +129,15 @@ def test_trouble_on_the_server_side_is_not_called_a_mistake(bare, release):
     text = fails(bare, "get_community", id=fr.BIG)
     assert "the release server could not be read (not a mistake in this call; try again later)" in text
     assert "HTTP 500" in text
-    release.fail(f"communities/{fr.INNER}.json", fr.server_error(429, retry_after="3600"))
-    assert "the release server asks to wait (not a mistake in this call" in fails(
-        bare, "get_community", id=fr.INNER
-    )
     release.put(f"communities/{fr.CAFE}.json", ["not", "a", "community"])
     assert "(not a mistake in this call" in fails(bare, "get_community", id=fr.CAFE)
+    release.fail(f"communities/{fr.INNER}.json", fr.server_error(429, retry_after="3600"))
+    busy = fails(bare, "get_community", id=fr.INNER)
+    assert "the release server asks to wait (not a mistake in this call): " in busy
+    # The text names the wait, and nothing next to it says otherwise ("try again in a minute").
+    assert "wait 3600 s" in busy and "minute" not in busy
+    during = fails(bare, "get_community", id=fr.CASTLES)  # the pause runs for every file
+    assert re.search(r"asks to wait \(not a mistake in this call\): .*try again in \d{4} s$", during), during
 
 
 def test_a_damaged_file_is_not_called_a_mistake(nc, settings):
@@ -367,6 +372,12 @@ def test_a_random_order_pages_through_with_the_seed_it_names(mcp):
         f"continue with offset={cut['next_offset']} and seed:{cut['seed']} in the query"
     )
     assert "seed" not in ok(mcp, "search_communities", query="plural")  # only a random order has one
+    # Before: sort="relevance" was the tool's default and could not be told from no sort, so seed:N in the
+    # query turned an order asked for random without a word
+    kept = ok(mcp, "search_communities", query=f"seed:{seed}", limit=14)
+    assert kept["seed"] == seed and [h["id"] for h in kept["hits"]] == ids
+    asked = ok(mcp, "search_communities", query=f"seed:{seed}", sort="relevance")
+    assert "seed" not in asked and asked["notes"][0].startswith(f"seed:{seed} orders only sort:random")
 
 
 def test_batch_search(mcp, settings):
@@ -767,10 +778,27 @@ def test_error_messages_for_the_model():
 
 
 def test_section_lists():
-    assert _sections("") is None and _sections("all") is None and _sections(" ALL ") is None
-    assert _sections("Overview, tests,") == ["overview", "tests"]
+    assert _sections("all", "overview") is None and _sections(" ALL ", "overview") is None
+    assert _sections("Overview, tests,", "overview") == ["overview", "tests"]
+    # a blank value is none given: the tool's own default, as an empty parameter is in the REST API
+    assert _sections("", "overview,tests") == _sections(None, "overview,tests") == ["overview", "tests"]
     with pytest.raises(ValueError, match="unknown section"):
-        _sections("overview,bogus")
+        _sections("overview,bogus", "overview")
+    for nothing in (",", " , ", ",,"):  # separators alone name nothing
+        with pytest.raises(ValueError, match=r"sections: no value given \(e\.g\. overview,prompts or all\)"):
+            _sections(nothing, "overview")
+
+
+def test_sections_that_name_nothing_are_refused_as_in_the_rest_api(mcp):
+    # Before: sections="," was read as every section (get_communities: more than its default, overview), while
+    # REST refuses sections=, with 400
+    for tool, arguments in (("get_community", {"id": fr.BIG}), ("get_communities", {"ids": [fr.BIG]})):
+        assert "sections: no value given" in fails(mcp, tool, sections=",", **arguments), tool
+    default = ok(mcp, "get_community", id=fr.BIG)
+    assert (
+        ok(mcp, "get_community", id=fr.BIG, sections="") == default and "## Sub-span coverage" not in default
+    )
+    assert "## Sub-span coverage" in ok(mcp, "get_community", id=fr.BIG, sections="all")
 
 
 def test_clip_leaves_short_texts_alone():
@@ -857,6 +885,33 @@ def test_mirror_refusals_are_the_ones_the_rest_api_gives(app_client, settings):
         note = ok(small, "mirror_communities", all=True)["note"]
         detail = small.post("/api/v1/mirror/plan", json={"all": True}).json()["detail"]
         assert note == f"a download would be refused: {detail}"
+
+
+@pytest.mark.parametrize("how", ["permissions", "simulated"])
+def test_a_read_only_data_directory_is_named_in_the_mirror_tool(mirrored, settings, monkeypatch, how):
+    # Before: the description said "This server: at most 200 communities per job." while every job was refused
+    # (the other two servers that run no jobs, switched off and offline, said so).
+    mirrored.deep.save()
+    mirrored.close()
+    _read_only_mount(settings.data_dir, monkeypatch, how)
+    try:
+        with Communities(settings) as service:
+            if (
+                how == "simulated"
+            ):  # root may write the directory: SQLite refuses the manifest as it does there
+                assert service.source.read_only
+            with serve(service) as c:
+                described = {t["name"]: t["description"] for t in rpc(c, "tools/list")["result"]["tools"]}
+                text = " ".join(described["mirror_communities"].split())
+                limit = settings.max_mirror_communities
+                assert text.endswith(
+                    f"This server: at most {limit:,} communities per job; its data directory is read-only, so it "
+                    "runs no mirror jobs."
+                ), text
+                refused = ok(c, "mirror_communities", ids=[fr.BIG], download=True)["download"]
+                assert refused.startswith("refused: the data directory of this server is read-only")
+    finally:
+        _write_protect(settings.data_dir, writable=True)
 
 
 def test_compare_communities_names_what_was_not_compared(mcp):

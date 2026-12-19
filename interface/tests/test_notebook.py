@@ -57,6 +57,7 @@ def _no_notebook_state(monkeypatch):
     monkeypatch.setattr(notebook, "_current", None)
     monkeypatch.setattr(notebook, "_nc", None)
     monkeypatch.setattr(notebook, "_exported", {})  # what an earlier test handed to shell commands
+    monkeypatch.setattr(notebook, "_users", {})  # and the values of the user's own it replaced
     yield
     if notebook._current is not None:
         notebook._current.stop()
@@ -213,8 +214,9 @@ def test_start_hands_its_release_to_shell_commands(nc, launch, monkeypatch, no_c
     assert "NC_LOCAL_RELEASE" not in os.environ
 
 
-#: Another release of the same publisher (synthetic; nothing is fetched from it).
+#: Other releases of the same publisher (synthetic; nothing is fetched from them).
 OTHER_RELEASE = "https://releases.example/neuron-communities/2026-01-01-0000000/"
+THIRD_RELEASE = "https://releases.example/neuron-communities/2026-02-02-1111111/"
 
 
 def _opened(services: list[Communities], **settings) -> Communities:
@@ -259,6 +261,18 @@ def test_local_none_keeps_a_release_url_of_your_own(monkeypatch, no_colab):
         # A release a call names replaces it for shell commands, too, until a call goes back to Goodfire's.
         assert _opened(services, release_url=OTHER_RELEASE).settings.release_url == OTHER_RELEASE
         assert os.environ["NC_RELEASE_URL"] == OTHER_RELEASE
+        # Back to Goodfire's release as set up: yours again, for the cells and for shell commands (before: the
+        # current release, and the variable was gone).  After a local release: tests/test_local_surfaces.py.
+        for back in ({"local": None}, {"release_url": None}):
+            assert _opened(services, **back).settings.release_url == fr.RELEASE_URL
+            assert os.environ["NC_RELEASE_URL"] == fr.RELEASE_URL and not notebook._ours("NC_RELEASE_URL")
+            assert Settings.from_env().release_url == fr.RELEASE_URL  # what `!communities ...` reads
+            _opened(services, release_url=OTHER_RELEASE)
+        # A value you set later is yours, too.
+        monkeypatch.setenv("NC_RELEASE_URL", THIRD_RELEASE)
+        _opened(services, release_url=OTHER_RELEASE)
+        assert _opened(services, release_url="").settings.release_url == THIRD_RELEASE
+        assert os.environ["NC_RELEASE_URL"] == THIRD_RELEASE and not notebook._ours("NC_RELEASE_URL")
     finally:
         for service in services[:-1]:
             service.close()
@@ -273,6 +287,41 @@ def test_start_with_a_service_refuses_another_release_and_keeps_the_running_serv
             launch(nc, **release)
     assert notebook._current is server and server.running  # a refused call changes nothing
     assert nc.settings.release_url == fr.RELEASE_URL == os.environ["NC_RELEASE_URL"]
+
+
+def test_start_with_a_service_refuses_what_its_source_reads(nc, launch, no_colab, release, tmp_path):
+    # Before: start(nc, offline=True) wrote offline into nc.settings only, while nc.source kept its own:
+    # /api/v1/info said offline and remote_fetch true together, mirror jobs were refused as "offline", and opening
+    # a community that was not mirrored still downloaded it.  start(nc, data_dir=X) sent restore() into X while
+    # the page and the cells went on serving the old mirror.
+    server = launch(nc)
+    for setting in (
+        {"offline": True},
+        {"data_dir": tmp_path / "other"},
+        {"allow_remote_fetch": False},
+        {"requests_per_second": 1.0},
+        {"timeout_seconds": 5.0},
+    ):
+        name = next(iter(setting))
+        with pytest.raises(
+            ValueError, match=rf"open it with open_communities\({name}=\.\.\.\) and pass that"
+        ):
+            launch(nc, **setting)
+    with pytest.raises(TypeError):  # a name that is no setting at all, also before anything changes
+        launch(nc, no_such_setting=1)
+    assert notebook._current is server and server.running  # a refused call changes nothing
+    assert nc.settings == nc.source.settings and not nc.settings.offline
+    # The server's own settings still reach a service passed in, and nothing it says is false.
+    again = launch(nc, api_keys=("s3cret",), allow_mirror=False, offline=None)
+    with local(again) as http:
+        assert http.get("api/v1/info").status_code == 401
+        info = http.get("api/v1/info", headers={"X-API-Key": "s3cret"}).json()
+        assert (
+            info["offline"] is False and info["remote_fetch"] is True and info["mirror"]["allowed"] is False
+        )
+        fetched = release.count(f"communities/{fr.CASTLES}.json")
+        got = http.get(f"api/v1/communities/{fr.CASTLES}", headers={"X-API-Key": "s3cret"})
+        assert got.status_code == 200 and release.count(f"communities/{fr.CASTLES}.json") == fetched + 1
 
 
 def test_shell_commands_get_the_release_the_service_serves(nc, launch, no_colab):
@@ -508,6 +557,39 @@ def test_a_mirror_on_a_read_only_mount_can_be_backed_up(mirrored, data_dir, tmp_
         _write_protect(data_dir, writable=True)
     assert f"{fr.RELEASE_ID}/files/communities/{fr.BIG}.json.gz" in archive_names(archive)
     assert not list(data_dir.glob(".backup-*")) and not list(archive.parent.glob("*.part"))
+
+
+@pytest.mark.parametrize("how", ["permissions", "simulated", "files"])
+def test_restore_into_a_read_only_mirror_says_so_and_writes_nothing(
+    mirrored, data_dir, tmp_path, monkeypatch, how
+):
+    # Before: a raw PermissionError that named a temporary directory the user never made (<data>/.restore-…),
+    # while mirror() said "the mirror in … is read-only" and backup() worked.
+    archive = notebook.backup(tmp_path / "a.tar", nc=mirrored)
+    mirrored.close()
+    if how == "simulated":  # root may write a directory without write permission
+        real = os.access
+        monkeypatch.setattr(
+            os, "access", lambda path, mode, **kw: Path(path) != data_dir and real(path, mode, **kw)
+        )
+    elif how == "files":  # only the files of the mirror are read-only for this process (made by root)
+        monkeypatch.setattr(upstream.Store, "_files_writable", lambda self: False)
+    else:
+        _write_protect(data_dir, writable=False)
+        try:
+            (data_dir / "probe").write_text("x")
+        except PermissionError:
+            pass
+        else:
+            _write_protect(data_dir, writable=True)
+            pytest.skip("this user may write a read-only directory (root with CAP_DAC_OVERRIDE)")
+    try:
+        with pytest.raises(PermissionError) as raised:
+            notebook.restore(archive, data_dir)
+    finally:
+        _write_protect(data_dir, writable=True)
+    assert str(raised.value) == f"the mirror in {data_dir} is read-only: nothing can be restored into it"
+    assert not list(data_dir.glob(".restore-*"))
 
 
 def _write_protect(root: Path, writable: bool) -> None:
@@ -836,6 +918,9 @@ def test_export_csv_ndjson_and_markdown(mirrored, tmp_path):
     text = md.path.read_text("utf-8")
     assert text.startswith("# Neuron communities export") and "Café" in text
     assert not list(tmp_path.glob("*.part"))
+    # a hit found through a neuron outside its main span names the whole community, as show_search does
+    by_neuron = notebook.export("L12:50", tmp_path / "n.md", nc=mirrored).path.read_text("utf-8")
+    assert "L0–L3 (main span; whole community: 12 neurons · L0–L12)" in by_neuron
 
 
 def test_export_csv_keeps_spreadsheets_from_computing_labels(nc, release, tmp_path):
@@ -1184,6 +1269,44 @@ def test_the_colab_notebook_states_the_rules_and_the_examples():
     steps = [cells[i].split(".")[0] for i in ("drive-md", "mirror-md", "backup-md")]
     assert steps == ["## 3", "## 6", "## 9"]
     assert "notebook.status(nc)" in cells["start"] and "open_communities(local=" in cells["start"]
+
+
+def test_the_drive_cell_takes_what_it_can_and_keeps_drive_for_the_backup(
+    mirrored, tmp_path, monkeypatch, capsys
+):
+    # Before: one `except Exception` around the mount and every restore: a damaged archive read as "Google Drive
+    # nicht verfügbar" and switched USE_DRIVE off, so step 9 skipped the backup that would have replaced it.
+    drive_dir = tmp_path / "MyDrive"
+    good = notebook.backup(drive_dir / "neuron-communities-a.tar", nc=mirrored)
+    damaged = drive_dir / "neuron-communities-b.tar"
+    damaged.write_bytes(good.read_bytes()[: good.stat().st_size // 2])
+    mounted: list[str] = []
+    drive = types.ModuleType("google.colab.drive")
+    drive.mount = mounted.append
+    colab = types.ModuleType("google.colab")
+    colab.drive = drive
+    monkeypatch.setitem(sys.modules, "google.colab", colab)
+    monkeypatch.setitem(sys.modules, "google.colab.drive", drive)
+    monkeypatch.setenv("NC_DATA_DIR", str(tmp_path / "session"))  # the session disk: an empty mirror
+    code = compile(
+        cell_text(next(c for c in notebook_json()["cells"] if c["id"] == "drive")), "drive", "exec"
+    )
+    cell = {"USE_DRIVE": True, "DRIVE_DIR": str(drive_dir), "notebook": notebook}
+    exec(code, cell)  # noqa: S102 - the notebook's own cell
+    out = capsys.readouterr().out
+    assert cell["USE_DRIVE"] is True and mounted == ["/content/drive"]  # step 9 still writes a fresh archive
+    assert f"{good} -> {len(fr.PUBLISHED) + 1} Dateien übernommen · files taken over" in out
+    assert f"{damaged} nicht übernommen · not restored: ReadError: " in out and "nicht verfügbar" not in out
+
+    # Drive itself not there: that switches it off.
+    def unavailable(where: str) -> None:
+        raise OSError("mount failed")
+
+    drive.mount = unavailable
+    cell = {"USE_DRIVE": True, "DRIVE_DIR": str(drive_dir), "notebook": notebook}
+    exec(code, cell)  # noqa: S102
+    assert cell["USE_DRIVE"] is False
+    assert capsys.readouterr().out == "Google Drive nicht verfügbar · not available: mount failed\n"
 
 
 def test_the_code_the_notebooks_texts_name_runs(nc):

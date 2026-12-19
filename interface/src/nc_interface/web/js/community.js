@@ -14,11 +14,11 @@ import {
   h, icon, clear, replace, fmtInt, fmtKL, fmtFixed, fmtGamma, fmtNum, fmtPct, spanText, classBadge, classColor, contextFrag, tokenEl,
   splitContext, skeleton, promptText, showControls,
 } from './dom.js';
-import { t, className, serverNote } from './i18n.js';
+import { t, className, serverNote, serverReason } from './i18n.js';
 import { notice, errorBox, errorTitle, copyButton, keyedLink, segmented, toast, printPage } from './ui.js';
 import { testHistogram, histDomain, coverageMap, probMeter, meter } from './charts.js';
 import { communityHash, neuronHash } from './state.js';
-import { mirrorIds, mirrorError, isOffline, mirrorAllowed } from './mirror.js';
+import { mirrorIds, mirrorError, isOffline, mirrorAllowed, mirrorRefusal } from './mirror.js';
 import { isLocal, displayName, hasName, tokenIds, UNLABELLED } from './release.js';
 
 const PROMPTS_FIRST = 10;
@@ -51,6 +51,18 @@ function thresholds(info, tests) {
 function verdict(value, tau, passIsLow) {
   if (value == null || tau == null) return null;
   return passIsLow ? value <= tau : value >= tau;
+}
+
+/**
+ * Why a detail file that is not mirrored is not downloaded: the server's not_mirrored error ends with the reason
+ * (offline, NC_ALLOW_REMOTE_FETCH=0, a read-only data directory), said in the page's words where it knows it and
+ * in the server's own otherwise: never a setting the server did not name.
+ */
+function notMirroredWhy(err, offline) {
+  const known = serverReason(err.detail);
+  if (known) return h('p', null, known);
+  if (err.detail) return h('p', { class: 'notice-detail' }, err.detail);
+  return h('p', null, t(offline ? 'c.notMirroredOffline' : 'c.notMirrored'));
 }
 
 function section(key, title, ...body) {
@@ -616,7 +628,7 @@ export function communityPage(id, ctx) {
     const offline = isOffline() || !!info.offline;
     const allowed = mirrorAllowed();
     const why = err.code === 'not_mirrored'
-      ? h('p', null, offline ? t('c.notMirroredOffline') : t('c.notMirroredNoFetch'))
+      ? notMirroredWhy(err, offline)
       : h('p', { class: 'notice-detail' }, `${errorTitle(err)}: ${err.detail || err.message || ''}`);
     const msg = h('p', { class: 'notice-detail', 'aria-live': 'polite' });
     const btn = h('button', { type: 'button', class: 'btn btn-small btn-primary', disabled: !allowed || null }, icon('download', 15), h('span', null, t('c.mirrorThis')));
@@ -661,7 +673,7 @@ export function communityPage(id, ctx) {
       btn.disabled = false;
       btn.lastChild.textContent = t('c.mirrorThis');
     });
-    const note = offline ? t('mirror.offline') : !allowed ? t('mirror.notAllowed') : null;
+    const note = offline ? t('mirror.offline') : mirrorRefusal(); // why the button is disabled, as the server says
     return notice('warn', t('c.noDetail'),
       h('p', null, t('c.noDetailText')),
       why,

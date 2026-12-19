@@ -16,13 +16,16 @@ Fixtures
 ``app_client`` factory: ``app_client(service, **setting_overrides)`` -> context-managed TestClient
 
 Helpers (import them from ``tests.conftest``): :func:`make_settings`, :func:`serve` (a TestClient on
-``create_app(service)``), :func:`wait_for` (poll a background job) and :func:`join_warm_threads`.
+``create_app(service)``), :func:`wait_for` (poll a background job), :func:`join_warm_threads` and
+:func:`node_problem` (why the checks that run the page's scripts in Node cannot run here).
 """
 
 from __future__ import annotations
 
 import contextlib
 import os
+import re
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -39,6 +42,34 @@ from nc_interface.service import Communities, MirrorRequest
 
 from . import fakerelease
 from .fakerelease import FakeRelease
+
+#: The oldest Node that runs the page's scripts in the tests (they use Object.hasOwn, from Node 16.9, and ?? and
+#: top-level await; 18 is the oldest line Node still looked after when this was written).
+NODE_MINIMUM = 18
+
+
+def node_problem(node: str | None) -> str | None:
+    """Why the checks that run the page's own scripts cannot run with ``node`` (None: they can).
+
+    An older Node fails on the page's syntax with errors that point at the page's files, as if the page were
+    broken; such a Node skips these checks, as a missing one does, and the reason names the version found.
+    """
+    if node is None:
+        return "needs Node (it runs the page's own scripts)"
+    try:
+        said = subprocess.run(
+            [node, "--version"], capture_output=True, text=True, timeout=60, check=False
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"needs Node {NODE_MINIMUM} or newer; `{node} --version` failed ({exc})"
+    found = re.match(r"v(\d+)\.", said.strip())
+    if found is None or int(found.group(1)) < NODE_MINIMUM:
+        return (
+            f"needs Node {NODE_MINIMUM} or newer (the page's scripts use Object.hasOwn, ?? and top-level await); "
+            f"this is Node {said.strip() or 'of unknown version'}"
+        )
+    return None
+
 
 #: Where a stray request would go: a closed port on this machine.
 _NOWHERE = "http://127.0.0.1:9"

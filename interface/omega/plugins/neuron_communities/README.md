@@ -9,7 +9,7 @@ Pipeline (siehe [Lokale Welt](#lokale-welt)).
 
 | Werkzeug | Was es liefert |
 |---|---|
-| `nc-search (anfrage)` | Communities zu Wörtern und Filtern, z. B. `plural class:grammar layer:0..6 neurons:<=16`, eine ID wie `228121` oder ein Neuron wie `L2:1857`. Acht Treffer je Seite; `seite:2` zeigt die nächsten, `ab:13` die ab dem 14. Treffer. Bei `sort:random` nennt jede Fortsetzung den Seed (`weiter mit seite:2 seed:301290`), auch wenn die Anfrage ihn schon enthält; mit ihm bleibt die Reihenfolge beim Weiterblättern dieselbe, ob man die Fortsetzung an die erste oder an die letzte Anfrage hängt. |
+| `nc-search (anfrage)` | Communities zu Wörtern und Filtern, z. B. `plural class:grammar layer:0..6 neurons:<=16`, eine ID wie `228121` oder ein Neuron wie `L2:1857`. Acht Treffer je Seite; `seite:2` zeigt die nächsten, `ab:13` die ab dem 14. Treffer; nennt die Anfrage mehrere davon, gilt das letzte. Bei `sort:random` nennt jede Fortsetzung den Seed (`weiter mit seite:2 seed:301290`), auch wenn die Anfrage ihn schon enthält; mit ihm bleibt die Reihenfolge beim Weiterblättern dieselbe, ob man die Fortsetzung an die erste oder an die letzte Anfrage hängt. |
 | `nc-community (id)` | Eine Community: Klasse, Haupt- und Gesamtspanne, Neuronen, immer aktive Knoten in ihren Schichten, KL-Mediane, drei Beispiel-Prompts mit Vorhersage des vollen Modells und ohne die Community, Quelle. Einer lokalen Welt fehlen Vorhersagen und Quelle; diese Teile entfallen dann. |
 | `nc-similar (id_oder_text)` | Communities mit ähnlicher Beschriftung, zu einer ID oder einem englischen Text. |
 | `nc-neuron (neuron)` | Alle Communities, die ein MLP-Neuron enthalten (`L2:1857`, `L2/N1857`, `layer 2 neuron 1857`). |
@@ -36,10 +36,11 @@ Fehler kommen als eine Zeile, nie als Abbruch:
 | `NC-ABGELEHNT …` | Die Anfrage passt nicht (Filter, ID), die Community ist offline nicht gespiegelt, die Schnittstelle tut so etwas nicht (`HTTP 403: …`), oder `ncApiUrl` ist keine http(s)-Adresse. |
 | `NC-KEIN-ZUGANG HTTP 401` | Die Schnittstelle verlangt einen gültigen Schlüssel: keiner gesendet, oder der gesendete abgelehnt (siehe unten). `HTTP 403` ohne Text der Schnittstelle: ein Gateway oder Proxy verweigert den Zugriff. |
 | `NC-FALSCHER-HOST HTTP 421` | Die Schnittstelle antwortet nicht auf diesen Hostnamen: dort `NC_ALLOWED_HOSTS` setzen. |
-| `NC-AUSGELASTET …` | Zu viele Anfragen, oder Goodfires Server bittet zu warten (`HTTP 503: Goodfires Server …`); später erneut. |
+| `NC-AUSGELASTET …` | Zu viele Anfragen, oder Goodfires Server bittet zu warten (`HTTP 503: Goodfires Server …`; der Rest nennt, wie lange die Pause noch läuft); später erneut. |
 | `NC-QUELLE HTTP 502 …` | Die Schnittstelle läuft, aber Goodfires Server ist gerade nicht lesbar (kein Fehler der Anfrage); später erneut. |
 | `NC-DEFEKT HTTP 503 …` | Eine Datendatei der Schnittstelle ist beschädigt. Kein Fehler der Anfrage; ein neuer Versuch hilft nicht, nur der Betreiber. |
 | `NC-SPEICHER HTTP 503 …` | Die Schnittstelle kann ihr Datenverzeichnis oder ihr lokales Release nicht lesen oder schreiben; das behebt der Betreiber. |
+| `NC-ZEITÜBERSCHREITUNG …` | Die Schnittstelle nahm die Anfrage an, antwortete aber nicht binnen 20 s, etwa weil sie eine Datei erst von Goodfires Server holt (kein Fehler der Anfrage); später erneut. |
 | `NC-NICHT-ERREICHBAR …` | Die Schnittstelle läuft nicht oder ist nicht erreichbar (auch ein `HTTP 502` eines Gateways ohne Antwort der Schnittstelle). |
 | `NC-FEHLER …` | Die Antwort war unlesbar oder zu groß. |
 

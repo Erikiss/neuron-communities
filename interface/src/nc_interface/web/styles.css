@@ -1401,10 +1401,16 @@ kbd {
   align-items: flex-start;
 }
 
-/* ... right at the link or button it is about (ui.js stickyNote sets left and top) */
+/* ... right at the link or button it is about, or at the top of the view (ui.js stickyNote sets left and top) */
 .toast-at {
   position: absolute;
   z-index: 1000;
+}
+
+/* a message that closes by itself, in a frame right at the control it is about (ui.js toast sets left and top:
+   window coordinates, whatever the other messages in the corner do) */
+.toast-near {
+  position: fixed;
 }
 
 .toast-body {

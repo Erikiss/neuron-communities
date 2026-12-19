@@ -1,6 +1,8 @@
 import dataclasses
+import errno
 import gzip
 import json
+import os
 import shutil
 import sqlite3
 import threading
@@ -414,6 +416,52 @@ def test_a_manifest_that_turns_out_read_only_at_a_write_goes_on_in_memory(tmp_pa
     again = Store(root)  # the file was never changed
     assert not again.read_only and again.status("communities/8.json") == UNKNOWN
     again.close()
+
+
+def test_files_that_cannot_be_stored_make_the_store_read_only_for_files(tmp_path, monkeypatch):
+    # Before: only the release directory and the manifest decided "read-only"; with files/ the only part this
+    # process may not write, every request fetched again what it could not keep.
+    root = tmp_path / "rel"
+    store = Store(root)
+    store.write("communities/7.json", b'{"id": "7"}')
+    assert store.can_store and not store.files_read_only
+    real_replace = upstream_module.os.replace
+
+    def refused(src, dst):
+        if "communities" in str(dst):
+            raise PermissionError(errno.EACCES, "Permission denied", str(dst))
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(upstream_module.os, "replace", refused)
+        with pytest.raises(PermissionError):
+            store.write("communities/8.json", b'{"id": "8"}')
+    assert store.files_read_only and not store.can_store
+    assert not store.read_only  # the manifest is still written: it remembers what it learns
+    assert not list((root / "files" / "communities").glob(".*.tmp"))  # nothing half written is left
+    store.close()
+    again = Store(root)  # a new process looks at the directories again
+    assert again.can_store
+    again.close()
+
+
+def test_a_directory_of_files_this_process_may_not_write_is_found_when_the_store_opens(tmp_path):
+    root = tmp_path / "rel"
+    store = Store(root)
+    store.write("communities/7.json", b'{"id": "7"}')
+    store.close()
+    communities = root / "files" / "communities"
+    communities.chmod(0o555)  # a directory another user made (root in a container), or protected on purpose
+    try:
+        protected = Store(root)
+        if not protected.files_read_only and os.access(communities, os.W_OK):
+            protected.close()
+            pytest.skip("this user may write a read-only directory (root with CAP_DAC_OVERRIDE)")
+        assert protected.files_read_only and not protected.can_store and not protected.read_only
+        assert protected.read("communities/7.json") == b'{"id": "7"}'  # what is there is read
+        protected.close()
+    finally:
+        communities.chmod(0o755)
 
 
 def test_missing_files_are_remembered_as_absent(settings, router, release):

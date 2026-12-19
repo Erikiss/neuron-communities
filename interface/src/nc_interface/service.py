@@ -346,8 +346,14 @@ class Communities:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def warm(self) -> None:
-        """Load everything a first request would load (catalog, mirrored details, search index)."""
+    def warm(self, *, local_only: bool = False) -> None:
+        """Load everything a first request would load (catalog, mirrored details, search index).
+
+        ``local_only``: the index only from the data this server already has, never downloaded (a warm-up
+        that /healthz tries again, see :func:`nc_interface.api.create_app`, must not fetch Goodfire's index
+        again and again while the storage cannot keep it)."""
+        if local_only:
+            self._holder.get(remote=False)
         self.catalog  # noqa: B018 - property with side effects
         self.deep.load()
         self._search_index()
@@ -668,10 +674,17 @@ class Communities:
         of ``Settings.regex_seconds`` (or ``regex_budget``) as in one search, so a bad or slow query fails
         before anything is written.
         """
+        return self.matching_parsed(query, regex_budget=regex_budget)[0]
+
+    def matching_parsed(
+        self, query: SearchQuery | str, *, regex_budget: RegexBudget | None = None
+    ) -> tuple[list[CommunitySummary], SearchQuery]:
+        """:meth:`matching`, and the query as parsed (its inline filters applied): an export's Markdown names
+        the whole community of a hit when the query names neurons (``neurons``), as a search's does."""
         if isinstance(query, str):
             query = SearchQuery(q=query)
         m = self._match(query.model_copy(update={"offset": 0, "facets": False}), regex_budget)
-        return [self._with_flag(c) for c, _, _ in m.ordered]
+        return [self._with_flag(c) for c, _, _ in m.ordered], m.parsed.query
 
     def random(
         self, n: int = 5, *, seed: int | None = None, query: SearchQuery | str | None = None

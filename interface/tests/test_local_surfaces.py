@@ -434,6 +434,7 @@ def no_notebook_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(notebook, "_current", None)
     monkeypatch.setattr(notebook, "_nc", None)
     monkeypatch.setattr(notebook, "_exported", {})
+    monkeypatch.setattr(notebook, "_users", {})
     yield
     if notebook._current is not None:
         notebook._current.stop()
@@ -491,6 +492,25 @@ def test_shell_commands_in_the_notebook_read_the_same_release(
     # A later service keeps to it, until local= names another (None: Goodfire's release).
     assert notebook.open_communities(offline=True).is_local
     assert not notebook.open_communities(local=None).is_local and "NC_LOCAL_RELEASE" not in os.environ
+
+
+def test_goodfires_release_after_a_local_release_is_your_own_release_url_again(
+    built, tmp_path, monkeypatch, no_http, no_notebook_state
+):
+    # Before: local=DIR removed your own NC_RELEASE_URL from the environment and nothing kept it, so
+    # release_url=None or local=None (Goodfire's release as you set it up) served the current release instead,
+    # for the cells and for shell commands.
+    monkeypatch.setenv("NC_LOCAL_RELEASE", "")  # registered, so that monkeypatch removes it again
+    monkeypatch.delenv("NC_LOCAL_RELEASE")
+    monkeypatch.setenv("NC_RELEASE_URL", fr.RELEASE_URL)  # yours, set before the notebook ran (%env)
+    monkeypatch.setenv("NC_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("NC_OFFLINE", "1")
+    for back in ({"release_url": None}, {"local": None}):
+        assert notebook.open_communities(local=built).is_local and "NC_RELEASE_URL" not in os.environ
+        nc = notebook.open_communities(**back)
+        assert not nc.is_local and nc.settings.release_url == fr.RELEASE_URL
+        assert os.environ["NC_RELEASE_URL"] == fr.RELEASE_URL and not notebook._ours("NC_RELEASE_URL")
+        assert Settings.from_env().release_url == fr.RELEASE_URL  # what `!communities ...` reads
 
 
 def test_a_release_url_after_a_local_release_is_goodfires_release(

@@ -16,6 +16,7 @@ All handlers are thin wrappers around :class:`nc_interface.service.Communities`.
 
 import contextlib
 import json
+import math
 import sqlite3
 import threading
 import time
@@ -414,6 +415,24 @@ def create_app(
     redact_access_log()  # keys sent as ?api_key= must not end up in log files
     #: "storage": the release could not be loaded because the data directory is not usable (see /healthz)
     health: dict[str, bool] = {"storage": False}
+    #: The warm-up /healthz tries again in the background (the operator may have fixed the storage; a probe
+    #: sends no search that would load the rest): from the local data only, one at a time, at most every
+    #: HEALTH_RETRY_SECONDS.
+    retry: dict[str, Any] = {"at": None, "thread": None}
+    retry_lock = threading.Lock()
+
+    def warm_again() -> None:
+        with retry_lock:
+            now = time.monotonic()
+            running = retry["thread"] is not None and retry["thread"].is_alive()
+            if running or (retry["at"] is not None and now - retry["at"] < HEALTH_RETRY_SECONDS):
+                return
+            retry["at"] = now
+            thread = threading.Thread(
+                target=_warm, args=(nc, health), kwargs={"local_only": True}, name="nc-warm", daemon=True
+            )
+            retry["thread"] = thread
+        thread.start()
 
     mcp_server = None
     mcp_app = None
@@ -545,8 +564,14 @@ def create_app(
 
     @app.exception_handler(UpstreamBusy)
     async def _upstream_busy(_request: Request, exc: UpstreamBusy) -> JSONResponse:
+        # Retry-After is what is left of the pause upstream asked for: every request waits for it, so a
+        # client that asks sooner asks in vain (60 s where that is not known).
+        wait = exc.retry_after
+        known = wait is not None and math.isfinite(wait) and wait > 0
         return JSONResponse(
-            {"error": "upstream_busy", "detail": str(exc)}, status_code=503, headers={"Retry-After": "60"}
+            {"error": "upstream_busy", "detail": str(exc)},
+            status_code=503,
+            headers={"Retry-After": str(math.ceil(wait)) if known else "60"},
         )
 
     @app.exception_handler(UpstreamError)
@@ -595,8 +620,11 @@ def create_app(
         # release cannot be loaded because the server may not read or write its data directory (a read-only
         # directory that holds a mirror is fine); other failures (Goodfire unreachable) show on the routes.
         # "Loaded" is all of the warm-up (the index, the mirrored details, the search index): a release whose
-        # index loads while the rest fails on its storage answers every data route with 503 as well.
+        # index loads while the rest fails on its storage answers every data route with 503 as well.  The
+        # warm-up is tried again in the background (from the local data only), so that a probe sees the
+        # server recover once the storage is fixed, without a search or a restart.
         if health["storage"] and not nc.warmed:
+            warm_again()
             return JSONResponse(
                 {"ok": False, "error": "storage", "detail": STORAGE_TROUBLE, "version": __version__},
                 status_code=503,
@@ -697,11 +725,13 @@ def create_app(
         scope: Annotated[str | None, Query(description="Comma list of labels, prompts.")] = None,
         match: Annotated[str, Query(description="words | substring | regex")] = "words",
         sort: Annotated[
-            str,
+            str | None,
             Query(
-                description="relevance | prompts | neurons | layers | layer | nec | suff | gamma | name | id | random"
+                description="relevance (the default) | prompts | neurons | layers | layer | nec | suff | gamma | "
+                "name | id | random.  seed:N with no sort given means random; next to a sort given here, even "
+                "relevance, the seed orders nothing (a note says so)."
             ),
-        ] = "relevance",
+        ] = None,
         desc: Annotated[
             bool | None, Query(description="Largest first (default depends on the sort key).")
         ] = None,
@@ -936,7 +966,8 @@ def create_app(
         query = query.model_copy(update={"facets": False, "offset": 0})
         # Match the query before the response starts (once, within one search's regex time), so that a bad
         # or too slow query is a 400 and not a broken file that arrived with status 200.
-        found = nc.matching(query)
+        found, parsed = nc.matching_parsed(query)
+        whole = bool(parsed.neurons)  # hits found by a neuron: name the whole community, as a search does
 
         def detail_of(cid: str) -> CommunityDetail | None:
             # Exports never trigger upstream downloads: details come from the mirror only.
@@ -964,7 +995,7 @@ def create_app(
                     text = render.community_markdown(d, max_prompts=per_community, gfm=gfm)
                     yield "#" + text.replace("\n## ", "\n### ") + "\n"
                 else:
-                    yield f"- {render.summary_line(c, gfm=gfm)}\n"
+                    yield f"- {render.summary_line(c, gfm=gfm, whole=whole)}\n"
 
         media = {
             "ndjson": "application/x-ndjson",
@@ -1026,16 +1057,18 @@ def create_app(
         MIRROR_LIMIT = (
             "A job may cover at most NC_MAX_MIRROR_COMMUNITIES communities (default 200; this server: "
             f"{limit:,}); a request for more is refused with 403, and so is every job while mirror jobs are "
-            "switched off (NC_ALLOW_MIRROR=0) or the server is offline (`GET /api/v1/mirror` says `allowed` "
-            "and `max_per_job`). A full mirror of the release is the operator's decision (command line "
-            "`communities mirror --all`, or a higher limit) and needs Goodfire's consent."
+            "switched off (NC_ALLOW_MIRROR=0), the server is offline or its data directory is read-only "
+            "(`GET /api/v1/mirror` says `allowed`, `refusal` and `max_per_job`). A full mirror of the release is "
+            "the operator's decision (command line `communities mirror --all`, or a higher limit) and needs "
+            "Goodfire's consent."
         )
 
     @app.get(
         "/api/v1/mirror", tags=["mirror"], dependencies=[api, _known()], responses=DATA,
         summary="How much of the release is mirrored",
-        description="Also what a mirror job may do here: `allowed` (mirror jobs are switched on and the server "
-        "is online) and `max_per_job` (NC_MAX_MIRROR_COMMUNITIES).",
+        description="Also what a mirror job may do here: `allowed` (mirror jobs are switched on, the server is "
+        "online and may write its data directory; a local release: never), `refusal` (only where `allowed` is "
+        "false: why, in one sentence) and `max_per_job` (NC_MAX_MIRROR_COMMUNITIES).",
     )  # fmt: skip
     def mirror_status() -> dict[str, Any]:
         return nc.mirror_status()
@@ -1191,13 +1224,19 @@ class _RevalidatedStatic(StaticFiles):
         return response
 
 
-def _warm(nc: Communities, health: dict[str, bool]) -> None:
+#: How often /healthz may try the warm-up again while the storage keeps the release from loading (seconds).
+HEALTH_RETRY_SECONDS = 30.0
+
+
+def _warm(nc: Communities, health: dict[str, bool], *, local_only: bool = False) -> None:
     # A failure here is not fatal: the first request will report the real problem.  When the server may not
-    # read or write its data directory, /healthz fails as well (until the release loads).
+    # read or write its data directory, /healthz fails as well (until the release loads, see create_app).
     try:
-        nc.warm()
+        nc.warm(local_only=local_only)
     except (OSError, sqlite3.OperationalError) as exc:
         storage_trouble(exc, "loading the release")
         health["storage"] = True
     except Exception:  # noqa: S110 - reported by the first request
         pass
+    else:
+        health["storage"] = False

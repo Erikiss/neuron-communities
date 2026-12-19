@@ -81,6 +81,8 @@ def test_the_search_action_names_every_sort_of_the_interface(monkeypatch):
     program = load_program(monkeypatch, closed_url())
     (search,) = [a for a in program.describe()["actions"] if a["id"] == "search"]
     assert search["params"]["sort"].split(" | ") == list(SORT_KEYS)
+    # A sort that was given, relevance too, keeps its order next to seed:N (the interface adds a note).
+    assert "seed:N with no sort given means random" in search["params"]["q"]
 
 
 def test_every_action_is_a_read_minds_may_call(monkeypatch):
@@ -403,11 +405,12 @@ STORAGE_DETAIL = "the server cannot read or write its data directory or local re
         (429, {"detail": "slow down"}, "busy"),
         # Goodfire's server, not the interface: the interface runs and says so (before: "the interface is busy",
         # and for a 502 the same words as a gateway's own 502).
+        # The pause runs from seconds to many minutes: the interface's detail names it.
         (
             503,
-            {"error": "upstream_busy", "detail": "upstream asked for a pause; try again in 60 s"},
+            {"error": "upstream_busy", "detail": "upstream asked for a pause; try again in 899 s"},
             "the release server (Goodfire's) asks to wait (the interface runs; not a mistake in this call); "
-            "try again in about a minute",
+            "try again later: upstream asked for a pause; try again in 899 s",
         ),
         (
             502,

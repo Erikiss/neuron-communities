@@ -115,6 +115,12 @@ def test_search_mistakes(cli):
     for result in (weird, negative):
         assert result.stderr.count("error:") == 1 and "pydantic" not in result.stderr
         assert "validation error" not in result.stderr
+    # Before: --sort relevance was the default and could not be told from no --sort: seed:N turned the order
+    # random without a word
+    asked = " ".join(cli("search", "plural seed:5", "--sort", "relevance").stderr.split())
+    assert "note: seed:5 orders only sort:random; this answer is sorted by relevance" in asked
+    assert "note:" not in cli("search", "plural seed:5").stderr
+    failed(cli("search", "L1:77 OR L3:999"), "OR joins words and phrases; L1:77 is a neuron")
 
 
 def test_queries_and_data_are_printed_as_text_not_markup(cli, release):
@@ -221,6 +227,12 @@ def test_a_search_by_a_neuron_shows_all_of_each_community(cli):
     # a search that names no neuron keeps its columns
     plain = cli("search", "castles").stdout
     assert "all layers" not in plain and "main span" not in plain
+    # Before: the Markdown export of the same search listed 300101 as "10 neurons · L0–L3" only
+    exported = cli("export", "L12:50", "-f", "md").stdout
+    assert (
+        "\n- 300101 · " in exported and "L0–L3 (main span; whole community: 12 neurons · L0–L12)" in exported
+    )
+    assert "whole community" not in cli("export", "castles", "-f", "md").stdout
 
 
 @pytest.mark.parametrize("columns", [118, 125, 135, 145, 155, 200])
@@ -328,9 +340,28 @@ def test_export_ndjson_and_markdown_with_details(cli, release):
     assert "\n- 300102 · Grammar" in md  # not mirrored: one line
 
 
-def test_export_mistakes(cli):
+def test_export_mistakes(cli, tmp_path):
     failed(cli("export", "-f", "xml"), "format must be one of csv, ndjson, md")
     failed(cli("export", "class:purple"), "class: unknown class 'purple'")
+    # Before: -o DIR (and an output nobody may write) ended in a traceback
+    for command in (("export", "class:topic"), ("show", fr.CASTLES)):
+        result = cli(*command, "-o", str(tmp_path))
+        failed(result, f"cannot write {tmp_path}: Is a directory")
+        assert "Traceback" not in result.output and result.stderr.count("error:") == 1
+
+
+def test_export_and_show_to_stdout_by_name_write_the_text_as_it_is(cli):
+    # -o - (or /dev/stdout) sends the text as it is to standard output, and no "wrote" line goes after it
+    # (with 2>&1 that line would land in the same file, behind or, opened by name, over the export)
+    for name in ("-", "/dev/stdout"):
+        result = cli("export", "class:topic", "-o", name)
+        assert result.exit_code == 0, result.output
+        assert [r["id"] for r in csv.DictReader(io.StringIO(result.stdout))] == [fr.CASTLES, fr.CAFE]
+        assert "wrote" not in result.stderr
+    shown = cli("show", fr.CASTLES, "-f", "txt", "-o", "-")
+    assert (
+        shown.exit_code == 0 and shown.stdout.startswith("Medieval castles") and "wrote" not in shown.stderr
+    )
 
 
 def test_export_csv_keeps_spreadsheets_from_computing_tokens(cli, release):
@@ -446,6 +477,29 @@ def test_a_mirror_that_cannot_be_written_is_refused_before_any_download(cli, rel
     assert cli("mirror", fr.INNER).exit_code == 0  # nothing to download: fine
     jobs = " ".join(cli("status").stdout.split())
     assert "API/MCP jobs: none: the data directory of this server is read-only" in jobs
+
+
+def test_a_mirror_whose_file_write_is_refused_does_not_ask_to_run_it_again(
+    cli, release, data_dir, monkeypatch
+):
+    # Before: a directory of the mirror this process may not write (found at the first file) ended with "run
+    # the same command again later", which could never help.
+    assert cli("mirror", fr.INNER).exit_code == 0
+    real_replace = upstream.os.replace
+
+    def refused(src, dst):
+        if str(dst).endswith(".json.gz") and "communities" in str(dst):
+            raise PermissionError(errno.EACCES, "Permission denied", str(dst))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(upstream.os, "replace", refused)
+    result = cli("mirror", fr.BIG)
+    assert result.exit_code == 1 and "1 failed" in result.stdout
+    stderr = " ".join(result.stderr.split())
+    assert (
+        f"the mirror in {data_dir} is read-only for this process: nothing downloaded could be kept" in stderr
+    )
+    assert "again later" not in stderr
 
 
 def test_mirror_options_are_checked_like_every_other_option(cli, release):

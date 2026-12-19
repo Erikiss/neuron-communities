@@ -3,6 +3,7 @@ import errno
 import io
 import json
 import logging
+import os
 import sqlite3
 import sys
 from urllib.parse import parse_qs
@@ -197,6 +198,25 @@ def test_search_mistakes_are_400_with_a_reason(client):
     assert detail(q="(", match="regex").startswith("regex: ")
     assert client.get("/api/v1/search", params={"limit": 5001}).status_code == 400
     assert client.get("/api/v1/search", params={"min_neurons": -1}).status_code == 400
+    # Before: an OR next to a neuron was dropped (both neurons were needed: no community, no word)
+    assert detail(q="L1:77 OR L3:999").startswith("OR joins words and phrases; L1:77 is a neuron")
+
+
+def test_a_seed_next_to_the_sort_parameter_orders_nothing_and_says_so(client):
+    # Before: the parameter sort=relevance (GET or a POST body) was taken for no sort, and seed:N in q turned the
+    # order random without a word.  An empty parameter (sort=) is no sort given, as for every parameter.
+    def get(**params) -> dict:
+        r = client.get("/api/v1/search", params={"q": "plural seed:5", **params})
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    other = "seed:5 orders only sort:random; this answer is sorted by relevance"
+    given = get(sort="relevance")
+    assert given["query"]["sort"] == "relevance" and given["notes"][0].startswith(other)
+    posted = client.post("/api/v1/search", json={"q": "plural seed:5", "sort": "relevance"}).json()
+    assert posted["query"]["sort"] == "relevance" and posted["notes"][0].startswith(other)
+    for not_given in (get(), get(sort=""), client.post("/api/v1/search", json={"q": "plural seed:5"}).json()):
+        assert not_given["query"]["sort"] == "random" and not_given["notes"] == []
 
 
 def test_invalid_values_are_400_with_one_readable_line(client):
@@ -491,7 +511,12 @@ def test_upstream_trouble_is_502_or_503(client, release):
     release.fail(BIG_FILE, fr.server_error(429, retry_after="3600"))
     busy = client.get(f"/api/v1/communities/{fr.BIG}")
     assert busy.status_code == 503 and busy.json()["error"] == "upstream_busy"
-    assert busy.headers["retry-after"] == "60"
+    # Retry-After is the pause upstream asked for, not a minute: every request waits for it.
+    assert busy.headers["retry-after"] == "3600" and "wait 3600 s" in busy.json()["detail"]
+    later = client.get(f"/api/v1/communities/{fr.INNER}")  # asked for nothing: the pause still runs
+    assert later.status_code == 503 and "try again in" in later.json()["detail"]
+    assert 3500 < int(later.headers["retry-after"]) <= 3600
+    assert release.count(f"communities/{fr.INNER}.json") == 0
 
 
 def test_files_of_an_unexpected_shape_are_upstream_trouble_not_a_bad_request(client, release):
@@ -563,6 +588,14 @@ def test_export_markdown_with_details(mclient):
     assert "\n## Plural verb agreement after collective nouns\n" in md and "\n### Neurons" in md
     lines = mclient.get("/api/v1/export", params={"q": "class:grammar", "details": "true"}).text.splitlines()
     assert [len(json.loads(line)["prompts"]) for line in lines] == [3, 1, 1]  # prompts_per_community=3
+    # Before: hits found through a neuron outside their main span were listed with the main span only, as if
+    # they did not hold it; the Markdown of the same search names the whole community
+    by_neuron = mclient.get("/api/v1/export", params={"q": "L12:50", "format": "md"}).text
+    assert (
+        "\n- 300101 · " in by_neuron
+        and "L0–L3 (main span; whole community: 12 neurons · L0–L12)" in by_neuron
+    )
+    assert "whole community" not in mclient.get("/api/v1/export", params={"q": "plural", "format": "md"}).text
 
 
 def test_export_mistakes_are_400_before_the_stream_starts(client):
@@ -1381,6 +1414,52 @@ def test_a_partial_mirror_on_a_read_only_mount_fetches_nothing(mirrored, setting
     assert release.count(BIG_FILE) == fetched  # not one request for it
 
 
+@pytest.mark.parametrize("how", ["permissions", "refused"])
+def test_a_mirror_whose_files_cannot_be_stored_fetches_nothing_more(
+    mirrored, settings, release, monkeypatch, how
+):
+    # Before: only the data directory and the manifest decided "read-only".  With files/ the only part this
+    # process may not write (a mirror that root made in a container), every open of a community that was not
+    # mirrored downloaded its file again and answered 503 storage, /api/v1/mirror said allowed and
+    # /api/v1/info remote_fetch true.
+    mirrored.source.store.forget(BIG_FILE)
+    mirrored.deep.save()
+    files = mirrored.source.store.files_dir
+    mirrored.close()
+    fetched = release.count(BIG_FILE)
+    if how == "permissions":
+        _write_protect(files, writable=False)
+        if os.access(files / "communities", os.W_OK):
+            _write_protect(files, writable=True)
+            pytest.skip("this user may write a read-only directory (root with CAP_DAC_OVERRIDE)")
+    else:  # the operating system refuses the first file (what the directories did not tell)
+        real_replace = upstream.os.replace
+
+        def refused(src, dst):
+            if str(dst).endswith(".json.gz") and "communities" in str(dst):
+                raise PermissionError(errno.EACCES, "Permission denied", str(dst))
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(upstream.os, "replace", refused)
+    try:
+        with Communities(settings) as service, serve(service) as c:
+            if how == "refused":
+                assert error_of(c.get(f"/api/v1/communities/{fr.BIG}"))[:2] == (503, "storage")
+                fetched += 1  # the one download that found it out
+            for _ in range(2):
+                status, error, detail = error_of(c.get(f"/api/v1/communities/{fr.BIG}"))
+                assert (status, error) == (409, "not_mirrored") and upstream.READ_ONLY_REASON in detail
+            assert service.source.read_only and not service.source.can_fetch()
+            assert c.get(f"/api/v1/communities/{fr.INNER}").json()["id"] == fr.INNER  # the mirror is served
+            mirror = c.get("/api/v1/mirror").json()
+            assert mirror["allowed"] is False and "read-only" in mirror["refusal"]
+            assert c.get("/api/v1/info").json()["remote_fetch"] is False
+            assert c.get("/healthz").json()["ok"] is True
+    finally:
+        _write_protect(files, writable=True)
+    assert release.count(BIG_FILE) == fetched
+
+
 def test_a_mirror_job_says_why_a_file_could_not_be_stored_without_its_path(
     client, release, monkeypatch, caplog
 ):
@@ -1403,8 +1482,14 @@ def test_healthz_fails_while_the_rest_of_the_release_cannot_be_loaded(offline, m
     # Before: /healthz failed only when the index did not load.  A release whose index loaded while the rest
     # of the warm-up failed on its storage (here the mirrored details: a manifest SQLite refuses to write)
     # answered every data route with 503 storage, and /healthz with 200.
+    monkeypatch.setattr(api_module, "HEALTH_RETRY_SECONDS", 0.0)
+    trouble = {"on": True}
+    load = deep_module.DeepIndex.load
+
     def refuse(self, *args, **kwargs):
-        raise sqlite3.OperationalError("attempt to write a readonly database")
+        if trouble["on"]:
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+        return load(self, *args, **kwargs)
 
     monkeypatch.setattr(deep_module.DeepIndex, "load", refuse)
     with serve(offline) as c:
@@ -1412,9 +1497,55 @@ def test_healthz_fails_while_the_rest_of_the_release_cannot_be_loaded(offline, m
         assert error_of(c.get("/api/v1/neurons/L1:77"))[:2] == (503, "storage")
         health = c.get("/healthz")
         assert health.status_code == 503 and health.json()["error"] == "storage"
-    monkeypatch.undo()
-    with serve(offline) as c:  # loaded at last: healthy again
+        join_warm_threads()  # the warm-up /healthz tried again failed as well: still unhealthy
+        assert c.get("/healthz").status_code == 503 and not offline.warmed
+        # Fixed while the server runs.  Before, /healthz stayed 503 until someone searched (only a search
+        # loads the search index), and a probe sends no search: a restart was needed.
+        trouble["on"] = False
+        assert c.get("/api/v1/info").status_code == 200
+        assert c.get(f"/api/v1/communities/{fr.BIG}").status_code == 200  # reads that are no search
+        wait_for(lambda: c.get("/healthz").status_code == 200, what="/healthz to recover")
         assert offline.warmed and c.get("/healthz").json()["ok"] is True
+
+
+def test_healthz_tries_the_release_again_only_from_the_local_data(nc, release, monkeypatch):
+    # The warm-up that /healthz tries again never downloads: a probe every few seconds must not fetch
+    # Goodfire's index again and again while the storage cannot keep it.
+    monkeypatch.setattr(api_module, "HEALTH_RETRY_SECONDS", 0.0)
+    trouble = {"on": True}
+    open_manifest = upstream.Store._open_manifest
+
+    def broken(self):
+        if trouble["on"]:
+            raise OSError(errno.EIO, "Input/output error")
+        return open_manifest(self)
+
+    monkeypatch.setattr(upstream.Store, "_open_manifest", broken)
+    with serve(nc) as c:
+        assert c.get("/healthz").status_code == 503
+        trouble["on"] = False
+        for _ in range(3):
+            assert c.get("/healthz").status_code == 503  # the index was never stored: nothing to load
+            join_warm_threads()
+        assert release.count("index.json") == 0
+        assert c.get("/api/v1/info").status_code == 200  # a request loads it, as always
+        wait_for(lambda: c.get("/healthz").status_code == 200, what="/healthz to recover")
+    assert release.count("index.json") == 1
+
+
+def test_healthz_tries_the_release_again_at_most_every_so_often(offline, monkeypatch):
+    def refuse(self, *args, **kwargs):
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    monkeypatch.setattr(deep_module.DeepIndex, "load", refuse)
+    tries = []
+    warm = api_module._warm
+    monkeypatch.setattr(api_module, "_warm", lambda *a, **k: (tries.append(k), warm(*a, **k)))
+    with serve(offline) as c:
+        for _ in range(5):
+            assert c.get("/healthz").status_code == 503
+            join_warm_threads()
+    assert tries == [{}, {"local_only": True}]  # the warm-up at the start, then one try (every 30 s)
 
 
 def test_mirror_job_labels_are_one_short_line(client):

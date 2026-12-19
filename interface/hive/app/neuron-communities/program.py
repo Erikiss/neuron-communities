@@ -128,7 +128,7 @@ def describe():
                 {
                     "q": "words, ids, neurons and filters, e.g. plural class:grammar layer:0..6 neurons:<=16 "
                     "(sort random: keep the seed the answer names as seed:N in q while paging; seed:N with "
-                    "no other sort means random)",
+                    "no sort given means random)",
                     "limit": f"hits to return, 1-{LIMIT_MAX} (default {LIMIT_DEFAULT})",
                     "offset": "hits to skip",
                     "sort": "relevance | prompts | neurons | layers | layer | nec | suff | gamma | name | id | random",
@@ -241,9 +241,10 @@ def _get(path, query=None, note=False):
                 "in this call); try again later" + (f": {detail}" if detail else "")
             ) from None
         if exc.code == 503 and error == "upstream_busy":
+            # The detail names the wait (upstream's pause runs from seconds to many minutes).
             raise Unavailable(
                 "the release server (Goodfire's) asks to wait (the interface runs; not a mistake in this "
-                "call); try again in about a minute"
+                "call); try again later" + (f": {detail}" if detail else "")
             ) from None
         if exc.code in (429, 503):
             raise Unavailable(f"the interface is busy (HTTP {exc.code}); try again in a minute") from None

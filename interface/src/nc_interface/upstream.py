@@ -93,7 +93,15 @@ class UpstreamError(CommunitiesError):
 
 
 class UpstreamBusy(UpstreamError):
-    """Upstream asked us to wait longer than we are willing to (or the shared pause is still running)."""
+    """Upstream asked us to wait longer than we are willing to (or the shared pause is still running).
+
+    ``retry_after`` is how many seconds the pause still runs, where that is known (the REST API sends it on
+    as Retry-After): every request of this source waits for that pause, so asking sooner is in vain.
+    """
+
+    def __init__(self, message: str, retry_after: float | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class DamagedFile(CommunitiesError):
@@ -212,6 +220,11 @@ def _read_only(exc: sqlite3.OperationalError) -> bool:
     return name.startswith("SQLITE_READONLY") if name else "readonly" in str(exc).lower()
 
 
+#: What the operating system answers when a file may not be written at all (not a passing trouble like a full
+#: disk): permissions, a read-only file system.
+_REFUSED = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
+
+
 def _json_like(raw: bytes) -> bool:
     """A cheap test that ``raw`` is a JSON object or array (catches HTML pages and cut-off bodies)."""
     body = raw.strip().removeprefix(b"\xef\xbb\xbf").strip()
@@ -231,7 +244,10 @@ class Store:
     fails as the directory says (:class:`CommunitySource` therefore fetches nothing for it).  That is decided
     before the manifest is opened, from the permissions of the directory and of the manifest's files, and
     again whenever SQLite refuses a write as read-only (a manifest whose -wal and -shm files were left
-    behind reads fine and fails only at its first write).
+    behind reads fine and fails only at its first write).  The files may be the only part this process may
+    not write (``files_read_only``: a mirror that root made in a container, files protected on purpose):
+    decided when the store opens, from files/ and the directories in it, and again when a file write is
+    refused.  Either way nothing fetched could be kept (``can_store``).
     """
 
     def __init__(self, root: Path):
@@ -241,8 +257,30 @@ class Store:
         self._lock = threading.Lock()
         self.rebuilt_from: str | None = None  # name of a damaged manifest that was set aside
         self.read_only = False  # the manifest is a copy in memory (see :meth:`_manifest_in_memory`)
+        #: Files cannot be stored: files/ or a directory in it is read-only for this process (see :meth:`write`).
+        self.files_read_only = False
         self._adopting: dict[str, threading.Lock] = {}
         self._db = self._open_manifest()
+        self.files_read_only = not self._files_writable()
+        if self.files_read_only and not self.read_only:  # a read-only manifest has said so already
+            _log.warning(
+                "files cannot be stored in %s: a directory there is read-only for this process",
+                self.files_dir,
+            )
+
+    @property
+    def can_store(self) -> bool:
+        """Whether a file fetched now could be kept: neither the manifest nor the directories of the files are
+        read-only for this process."""
+        return not (self.read_only or self.files_read_only)
+
+    def _files_writable(self) -> bool:
+        """Whether this process may store files: in files/ and in each directory in it (where a file is written
+        next to its final name and moved there)."""
+        dirs = [self.files_dir]
+        with contextlib.suppress(OSError), os.scandir(self.files_dir) as entries:
+            dirs += [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)]
+        return all(os.access(d, os.W_OK | os.X_OK) for d in dirs)
 
     def _writable(self, path: Path) -> bool:
         """Whether this process may write the manifest ``path``: its directory (where SQLite keeps the -wal and
@@ -578,19 +616,28 @@ class Store:
             return fh.read()
 
     def write(self, relpath: str, raw: bytes) -> FileInfo:
+        """Store a file.  A write the operating system refuses for good (permissions, a read-only file system)
+        makes the store read-only for files (``files_read_only``): nothing more is fetched to be stored here."""
         path = self._file(relpath)
-        path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
+            path.parent.mkdir(parents=True, exist_ok=True)
             with open(tmp, "wb") as fh:
                 with gzip.GzipFile(fileobj=fh, mode="wb", compresslevel=6, mtime=0) as gz:
                     gz.write(raw)
                 fh.flush()
                 os.fsync(fh.fileno())  # a power cut must not leave a cut-off file behind a "present" row
             os.replace(tmp, path)
-        except BaseException:
+        except BaseException as exc:
             with contextlib.suppress(OSError):
                 tmp.unlink()
+            if isinstance(exc, OSError) and exc.errno in _REFUSED and not self.files_read_only:
+                self.files_read_only = True
+                _log.warning(
+                    "files cannot be stored in %s (%s): nothing more is fetched to be kept",
+                    self.files_dir,
+                    exc,
+                )
             raise
         info = FileInfo(
             relpath, PRESENT, len(raw), path.stat().st_size, hashlib.sha256(raw).hexdigest(), time.time()
@@ -958,9 +1005,21 @@ class CommunitySource:
 
     @property
     def read_only(self) -> bool:
-        """The mirror of this release cannot be written (a finished mirror on a read-only mount): nothing is
-        fetched for it, since nothing fetched could be kept (it would be fetched again on every request)."""
-        return self.store.read_only
+        """The mirror of this release cannot be written (a finished mirror on a read-only mount, or files this
+        process may not write): nothing is fetched for it, since nothing fetched could be kept (it would be
+        fetched again on every request)."""
+        return not self.store.can_store
+
+    def read_only_now(self) -> bool:
+        """:attr:`read_only` as far as it shows without opening the mirror, which may first ask upstream which
+        release is current: the open mirror's own answer, else whether this process may not write the data
+        directory (or, while there is none, the nearest directory above it that it would be made in)."""
+        if self._store is not None:
+            return self.read_only
+        path = Path(self.settings.data_dir)
+        while not path.exists() and path.parent != path:
+            path = path.parent
+        return not os.access(path, os.W_OK | os.X_OK)
 
     def can_fetch(self, remote: bool | None = None) -> bool:
         if self.settings.offline:
@@ -1262,7 +1321,7 @@ class CommunitySource:
             if left <= 0:
                 return
             if left > MAX_PAUSE_SECONDS or (stop is None and left > _READ_PAUSE_SECONDS):
-                raise UpstreamBusy(f"upstream asked for a pause; try again in {left:.0f} s")
+                raise UpstreamBusy(f"upstream asked for a pause; try again in {left:.0f} s", retry_after=left)
             _wait(min(left, 5.0), stop)
 
     def _download(self, relpath: str, stop: threading.Event | None = None) -> bytes | None:
@@ -1307,7 +1366,8 @@ class CommunitySource:
                     if delay is not None and delay > MAX_PAUSE_SECONDS:
                         self._pause(delay)  # every later request of this source respects it too
                         raise UpstreamBusy(
-                            f"{url}: upstream asks to wait {delay:.0f} s (HTTP {code}); try again later"
+                            f"{url}: upstream asks to wait {delay:.0f} s (HTTP {code}); try again later",
+                            retry_after=delay,
                         )
                     self._pause(delay if delay is not None else min(60.0, 2.0 * 2**attempt))
                 continue

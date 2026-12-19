@@ -2,7 +2,8 @@
 
 The page has no build step: a file a page names that is not there, a classic script (js/boot.js) that does
 not parse as one, a module that does not parse, an import of a file that is not there or of a name its
-module does not export each leave the page without its scripts.  Skipped where Node is missing.
+module does not export each leave the page without its scripts.  Skipped where Node is missing or older than
+the page's scripts need (tests.conftest.NODE_MINIMUM).
 """
 
 from __future__ import annotations
@@ -13,11 +14,16 @@ from pathlib import Path
 
 import pytest
 
+from .conftest import node_problem
+
 WEB = Path(__file__).resolve().parents[1] / "src" / "nc_interface" / "web"
 SCRIPT = Path(__file__).with_name("web_modules.mjs")
 NODE = shutil.which("node")
+NODE_PROBLEM = node_problem(NODE)
 
-pytestmark = pytest.mark.skipif(NODE is None, reason="needs Node (it links the page's modules)")
+pytestmark = pytest.mark.skipif(
+    NODE_PROBLEM is not None, reason=f"{NODE_PROBLEM} (it links the page's modules)"
+)
 
 
 def link(web: Path) -> subprocess.CompletedProcess[str]:

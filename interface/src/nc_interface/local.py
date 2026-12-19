@@ -535,11 +535,17 @@ class LocalSource:
 # --------------------------------------------------------------------------- checking a directory
 
 
+#: What a detail file says about its community that its entry in index.json says too: `local build` writes both
+#: from one record, so a difference means files of two builds (a release moved into --out in parts).
+_SHARED_WITH_INDEX = ("name", "class", "gamma", "n_neurons")
+
+
 def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> dict[str, Any]:
     """Validate a local release directory (``communities local check DIR``).
 
     Reads ``local-release.json``, ``index.json`` and every detail file and checks them against the
-    models of :mod:`nc_interface.models` (what the server, the MCP server and the surfaces parse).
+    models of :mod:`nc_interface.models` (what the server, the MCP server and the surfaces parse), and each
+    detail file against its entry in the index (a detail file of another build is a problem).
     The answer: ``ok``, ``problems`` (at most ``max_problems``, then a count of the rest),
     ``warnings``, and what was found (name, release id, communities, detail files, decoded).
     """
@@ -573,6 +579,7 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
         problem(f"{_INDEX} has no 'communities' list")
         return report
     catalog = Catalog.from_index(index, release_url=None, release_id=source.release_id, explorer_links=False)
+    entries = {str(e.get("id")): e for e in index["communities"] if isinstance(e, dict)}
     report["communities"] = len(catalog)
     if isinstance(index.get("model"), str) and CONTROL_LINE.search(index["model"]):
         problem(f"{_INDEX}: model holds control characters (`local build` writes none)")
@@ -632,6 +639,14 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
             continue
         if raw.get("format") != "compact-v2":
             problem(f"{relpath}: format is {raw.get('format')!r}, expected 'compact-v2'")
+        entry = entries.get(summary.id) or {}
+        differs = [k for k in _SHARED_WITH_INDEX if k in entry and k in raw and entry[k] != raw[k]]
+        if differs:
+            what = " and ".join([", ".join(differs[:-1]), differs[-1]] if len(differs) > 1 else differs)
+            problem(
+                f"{relpath} and its entry in {_INDEX} differ in {what}: files of two builds (a release moves into "
+                f"a directory whole: {_INDEX}, communities/ and {MANIFEST_FILE} together)"
+            )
         key = raw.get("member_key")
         if not isinstance(key, str) or not key:
             problem(f"{relpath}: member_key is missing")

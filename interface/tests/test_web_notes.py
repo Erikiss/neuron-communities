@@ -4,12 +4,14 @@ serverNote translates a note of the service only when the whole wording matches 
 of a random order, why no community is similar); any other wording stays the server's English sentence.  So a
 wording changed on one side only would put English sentences on German pages while every test of each side
 still passes.  Here the wordings come from the service's own code, every variant the page translates, and
-tests/web_notes.mjs runs them through the page's serverNote.  Skipped where Node is missing.
+tests/web_notes.mjs runs them through the page's serverNote.  Skipped where Node is missing or older than
+the page's scripts need (tests.conftest.NODE_MINIMUM).
 """
 
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -21,15 +23,23 @@ from nc_interface.search import SORT_KEYS, SearchQuery
 from nc_interface.service import Communities, MirrorRequest
 
 from . import fakerelease as fr
+from .conftest import node_problem, serve
+from .test_api import _read_only_mount
 
 WEB = Path(__file__).resolve().parents[1] / "src" / "nc_interface" / "web"
 SCRIPT = Path(__file__).with_name("web_notes.mjs")
 NODE = shutil.which("node")
+NODE_PROBLEM = node_problem(NODE)
 
-needs_node = pytest.mark.skipif(NODE is None, reason="needs Node (it runs the page's own translation)")
+needs_node = pytest.mark.skipif(
+    NODE_PROBLEM is not None, reason=f"{NODE_PROBLEM} (it runs the page's own translation)"
+)
 
 
-def run_notes(notes: list[str], tmp_path: Path, web: Path = WEB) -> subprocess.CompletedProcess[str]:
+def run_notes(
+    notes: list[str] | dict[str, list[str]], tmp_path: Path, web: Path = WEB
+) -> subprocess.CompletedProcess[str]:
+    """Run tests/web_notes.mjs on ``notes``: a list of notes, or {"notes": [...], "reasons": [...]}."""
     path = tmp_path / "notes.json"
     path.write_text(json.dumps(notes, ensure_ascii=False), "utf-8")
     return subprocess.run(
@@ -113,6 +123,43 @@ def test_the_page_says_every_note_of_the_server_in_german(nc, tmp_path):
     assert run.returncode == 0 and "server note check ok" in run.stdout, run.stdout + run.stderr
 
 
+def reason_texts(nc: Communities, settings, monkeypatch) -> list[str]:
+    """Why the server downloads nothing, as the page gets it: the detail of a not_mirrored error (409, for a
+    community whose detail file is not mirrored) and the refusal of mirror jobs (GET api/v1/mirror), on a
+    server that is offline, one whose downloads are switched off and one whose data directory is read-only."""
+    assert len(nc.catalog) > 1  # the index is kept: the servers below may not download it
+    nc.close()
+    said = []
+    for case in ({"offline": True}, {"allow_remote_fetch": False, "allow_mirror": False}, "read-only"):
+        if case == "read-only":
+            _read_only_mount(settings.data_dir, monkeypatch, "simulated")
+        changes = case if isinstance(case, dict) else {}
+        with Communities(settings.with_overrides(**changes)) as service, serve(service) as c:
+            answer = c.get(f"/api/v1/communities/{fr.CASTLES}")
+            assert answer.status_code == 409 and answer.json()["error"] == "not_mirrored", answer.text
+            mirror = c.get("/api/v1/mirror").json()
+            assert mirror["allowed"] is False, mirror
+            said += [answer.json()["detail"], mirror["refusal"]]
+    assert len(set(said)) == 6, said
+    return said
+
+
+@needs_node
+def test_the_page_says_every_reason_for_downloading_nothing_in_german(nc, settings, monkeypatch, tmp_path):
+    # The page translates these wordings whole (js/i18n.js serverReason); changed here only, they would show in
+    # English on German pages, and the cause (a setting the operator changes) half translated or not at all.
+    run = run_notes({"reasons": reason_texts(nc, settings, monkeypatch)}, tmp_path)
+    assert run.returncode == 0 and "server note check ok: 6 notes" in run.stdout, run.stdout + run.stderr
+
+
+@needs_node
+def test_a_reason_the_page_does_not_know_fails_the_check(tmp_path):
+    run = run_notes(
+        {"reasons": ["communities/1.json is not in the local mirror and the moon is full"]}, tmp_path
+    )
+    assert run.returncode == 1 and "not translated" in run.stdout, run.stdout + run.stderr
+
+
 def test_the_page_shows_its_own_words_for_a_hub_note(nc):
     # The note of a hub that no community holds is the one the page never translates: it shows its own notice
     # for always_on and leaves the note out (web/js/neuron.js); so a hub note comes only with always_on and no
@@ -169,3 +216,22 @@ def test_a_note_translated_in_part_fails_the_check(tmp_path, german, expected):
     assert expected in run.stdout and run.returncode == (0 if expected.endswith("ok") else 1), (
         run.stdout + run.stderr
     )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stand-in node is a shell script")
+def test_a_node_too_old_for_the_pages_scripts_skips_the_checks_and_says_which(tmp_path):
+    # Before: only a missing node skipped them; Node 12 (Ubuntu 22.04's) failed them with a TypeError in i18n.js
+    # (Object.hasOwn) or a SyntaxError (??, top-level await), as if the page were broken.
+    def node(version: str) -> str:
+        path = tmp_path / f"node-{version}"
+        path.write_text(f"#!/bin/sh\necho {version}\n", "utf-8")
+        path.chmod(0o755)
+        return str(path)
+
+    assert node_problem(node("v12.22.9")) == (
+        "needs Node 18 or newer (the page's scripts use Object.hasOwn, ?? and top-level await); "
+        "this is Node v12.22.9"
+    )
+    assert "this is Node v16.20.2" in str(node_problem(node("v16.20.2")))
+    assert node_problem(node("v18.0.0")) is None and node_problem(node("v22.23.5")) is None
+    assert node_problem(None) == "needs Node (it runs the page's own scripts)"

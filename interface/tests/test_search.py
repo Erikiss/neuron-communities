@@ -83,6 +83,88 @@ def test_prefixes_and_or(mirrored):
     assert ids(mirrored, "castles OR moats") == [fr.CASTLES]
     assert ids(mirrored, "castles or moats") == []  # lower-case "or" is a word that must occur too
     assert set(ids(mirrored, "castles OR")) == {fr.CASTLES}  # a trailing OR changes nothing
+    assert set(ids(mirrored, "OR castles")) == {fr.CASTLES}  # nor does a leading one
+
+
+@pytest.mark.parametrize(
+    ("query", "what"),
+    [
+        ("L1:77 OR L3:999", "L1:77 is a neuron, and every neuron named must be in the community"),
+        ("castles OR L3:999", "L3:999 is a neuron"),
+        (
+            "castles OR class:grammar plural",
+            "class:grammar is a filter, and every filter applies to the whole",
+        ),
+        ("castles class:grammar OR plural", "class:grammar is a filter"),
+        ("castles OR sort:name plural", "sort:name is a filter"),
+        ("castles OR #300101", "#300101 names a community, and ids keep only the communities they name"),
+        (f"castles OR {fr.BIG}", f"{fr.BIG} names a community"),  # a bare number that is an id
+        ("castles OR -plural", "-plural leaves a term out, which OR cannot join"),
+        ("-plural OR castles", "-plural leaves a term out"),
+        ('castles OR -"collective nouns"', '-"collective nouns" leaves a term out'),
+        ("castles OR NOT plural", "NOT plural leaves a term out"),
+        ("castles NOT OR plural", "NOT stands right before the word or phrase it leaves out"),
+    ],
+)
+def test_or_next_to_what_it_cannot_join_is_an_error(mirrored, query, what):
+    # Before: an OR next to a neuron, an id, a filter or an excluded term was dropped or joined the next word,
+    # without a word: "L1:77 OR L3:999" needed both neurons, "castles OR class:grammar plural" searched
+    # (castles OR plural) in grammar, "castles OR -plural" left plural out of every hit.
+    with pytest.raises(ValueError, match=re.escape(what)) as info:
+        mirrored.search(SearchQuery(q=query))
+    assert str(info.value).startswith("OR joins words and phrases; ")
+
+
+def test_or_joins_words_and_phrases_with_filters_neurons_and_ids_elsewhere(mirrored):
+    grammar = set(ids(mirrored, "castles OR plural class:grammar"))
+    assert grammar == set(ids(mirrored, "class:grammar castles OR plural")) == GRAMMAR
+    assert set(ids(mirrored, "L1:77 castles OR plural")) == {fr.BIG, fr.INNER}
+    assert ids(mirrored, '#300301 castles OR "blue moon"') == [fr.CASTLES]
+    assert set(ids(mirrored, "castles OR plural -verb")) == {fr.CASTLES, fr.POSSESSIVE}
+
+
+def test_a_star_that_markdown_escaped_is_text_not_a_prefix(nc, release):
+    # Markdown writes a star of the text as \* (bold\*).  Before, bold\* copied from it also searched the prefix
+    # bold* (every word that starts with "bold"): the escape turned back into the operator it was meant to stop.
+    index = fr.index()
+    names = {fr.BIG: "Predicts bold* markers", fr.INNER: "Boldface headings"}
+    for entry in index["communities"]:
+        if entry["id"] in names:
+            entry["name"] = names[entry["id"]]
+    release.put("index.json", index)
+    assert set(ids(nc, "bold*")) == {fr.BIG, fr.INNER}  # the prefix
+    assert (
+        ids(nc, "bold\\*") == ids(nc, '"bold*"') == [fr.BIG]
+    )  # the text, as written in Markdown or in quotes
+    assert ids(nc, "-bold\\* bold*") == [fr.INNER]
+    parsed = parse_query(SearchQuery(q="a\\*"))
+    assert [[(t.kind, t.text) for t in g] for g in parsed.groups] == [
+        [("substring", "a\\*"), ("substring", "a*")]
+    ]
+
+
+def test_a_phrase_quoted_from_a_line_start_that_markdown_escaped_finds_its_text(nc, release):
+    # A description quoted in Markdown escapes what would open a list or a heading at the start of a line
+    # (\- \+ \= 1\. 2\)).  Before, a phrase quoted from such a line found nothing: only the special characters
+    # (\* \_ \& ...) were taken back.
+    from nc_interface import render
+
+    text = (
+        "Intro line\n1. Fires on castles today\n- dash item here\n+ plus line\n= equals line\n2) paren item"
+    )
+    detail = fr.detail(fr.BY_ID[fr.BIG])
+    detail["description"] = text  # a local release may have descriptions of several lines (a list)
+    release.put(f"communities/{fr.BIG}.json", detail)
+    quoted = render._md_quote(nc.community(fr.BIG).description).splitlines()  # fetched: now it is searched
+    assert quoted[1:] == [
+        "> 1\\. Fires on castles today", "> \\- dash item here", "> \\+ plus line", "> \\= equals line",
+        "> 2\\) paren item",
+    ]  # fmt: skip
+    for line in quoted[1:]:
+        phrase = line.removeprefix("> ")
+        assert ids(nc, f'"{phrase}"') == [fr.BIG], phrase  # as the Markdown writes it
+        assert ids(nc, phrase.split()[0] + " " + phrase.split()[1]) == [fr.BIG], phrase  # bare words too
+    assert ids(nc, '"1. Fires on castles"') == ids(nc, '"- dash item"') == [fr.BIG]  # and as the text has it
 
 
 def test_punctuation_is_searched_as_a_substring(mirrored):
@@ -646,6 +728,31 @@ def test_a_seed_without_another_order_goes_on_in_the_random_order(mirrored):
             "add sort:random, to page through the random order)"
         ]
     assert parse_query(SearchQuery(q="sort:random seed:5")).notes == []
+
+
+def test_a_seed_next_to_a_sort_that_was_given_orders_nothing_even_relevance():
+    # Before: the parameter or field sort=relevance could not be told from no sort at all, so seed:N turned
+    # the order random without a word, although README and llms.txt promise the note next to any sort given.
+    note = (
+        "seed:5 orders only sort:random; this answer is sorted by relevance (leave out the other sort, or "
+        "add sort:random, to page through the random order)"
+    )
+    for given in (
+        SearchQuery(q="plural seed:5", sort="relevance"),
+        SearchQuery(q="plural", seed=5, sort="relevance"),
+        SearchQuery.model_validate({"q": "plural seed:5", "sort": " Relevance "}),
+    ):
+        parsed = parse_query(given)
+        assert (parsed.query.sort, parsed.notes) == ("relevance", [note])
+    # no sort given (left out, null or blank, as an empty parameter is): seed:N alone means random
+    for not_given in (
+        SearchQuery(q="plural seed:5"),
+        SearchQuery(q="plural seed:5", sort=None),
+        SearchQuery.model_validate({"q": "plural seed:5", "sort": " "}),
+    ):
+        parsed = parse_query(not_given)
+        assert (parsed.query.sort, parsed.notes) == ("random", [])
+    assert SearchQuery(sort=None).sort == SearchQuery(sort="").sort == "relevance"  # the default order
 
 
 def test_a_drawn_seed_repeats_its_order(mirrored):

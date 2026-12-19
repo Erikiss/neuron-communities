@@ -646,6 +646,49 @@ def test_a_file_saved_into_out_during_the_build_is_never_deleted(world, tmp_path
     assert lw.check_release(kept)["ok"] and load(kept)[2]["format"] == lw.LOCAL_FORMAT
 
 
+def test_a_kept_release_moved_in_as_the_message_says_is_whole_and_one_of_two_builds_is_found(world, tmp_path):
+    # Before: "move its files into --out by hand": `mv KEPT/* OUT/` moved index.json and local-release.json and
+    # failed on communities/, and `local check` passed the release of two builds it left (the list showed the
+    # new names, every community the old detail).
+    out = tmp_path / "out"
+    build(world, out)
+    labels = write_labels(
+        tmp_path / "labels.json", {"0": {"name": "new name 0", "class": "topic", "description": "new"}}
+    )
+
+    def save_notes(stage: str, done: int, total: int) -> None:
+        if not (out / "NOTES.md").exists():
+            (out / "NOTES.md").write_text("mine")
+
+    with pytest.raises(lw.BuildError) as raised:
+        build(world, out, labels=labels, force=True, progress=save_notes)
+    kept = tmp_path / f"out.built-{os.getpid()}"
+    assert str(raised.value).endswith(
+        f"the release that was built is kept, checked and whole, in {kept}: serve it from there (communities "
+        f"--local {kept} serve), or put it into --out yourself: remove the previous release from --out "
+        "(local-release.json first, then index.json and communities/), then move communities/ and index.json "
+        f"from {kept} into --out, and local-release.json last; or build again"
+    )
+    (out / "NOTES.md").rename(tmp_path / "NOTES.md")
+    # What `mv KEPT/* OUT/` leaves when it fails on communities/: the new index and manifest, the old details.
+    mixed = tmp_path / "mixed"
+    shutil.copytree(out, mixed)
+    for name in ("index.json", lw.MANIFEST_FILE):
+        shutil.copy2(kept / name, mixed / name)
+    report = check_release(mixed)
+    assert not report["ok"] and report["problems"] == [
+        "communities/0.json and its entry in index.json differ in name and class: files of two builds (a release "
+        "moves into a directory whole: index.json, communities/ and local-release.json together)"
+    ]
+    # The steps the message names give the new release, whole.
+    for name in (lw.MANIFEST_FILE, "index.json"):
+        (out / name).unlink()
+    shutil.rmtree(out / "communities")
+    for name in ("communities", "index.json", lw.MANIFEST_FILE):
+        os.rename(kept / name, out / name)
+    assert check_release(out)["ok"] and load(out)[1]["0"]["name"] == "new name 0"
+
+
 def test_a_release_another_build_wrote_meanwhile_needs_force_as_at_the_start(world, tmp_path):
     # Before: a build without --force into an empty --out replaced a release that another build wrote there
     # while it ran; the same command started a moment later refused with "give --force".

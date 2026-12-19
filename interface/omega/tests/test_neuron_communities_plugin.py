@@ -13,6 +13,7 @@ import io
 import json
 import random
 import re
+import socket
 import sys
 import types
 import urllib.error
@@ -563,7 +564,10 @@ def test_empty_arguments_explain_themselves(plugin, seen):
         (403, None, "NC-KEIN-ZUGANG HTTP 403: Zugriff verweigert, ohne Antwort der Schnittstelle", "ncApiUrl"),
         (421, {"error": "misdirected", "detail": "host"}, "NC-FALSCHER-HOST HTTP 421", "NC_ALLOWED_HOSTS"),
         (429, {"error": "rate_limited", "detail": "slow down"}, "NC-AUSGELASTET HTTP 429", "später"),
-        (503, {"error": "upstream_busy", "detail": "busy"}, "NC-AUSGELASTET HTTP 503: Goodfires Server", "später"),
+        # Goodfire's pause runs from seconds to many minutes: the interface's detail names it.
+        (503, {"error": "upstream_busy", "detail": "upstream asked for a pause; try again in 899 s"},
+         "NC-AUSGELASTET HTTP 503: Goodfires Server bittet zu warten (kein Fehler der Anfrage); später erneut "
+         "versuchen: upstream asked for a pause; try again in 899 s", None),
         # A damaged file, an unreadable data directory or local release: waiting does not help, the operator does.
         (503, {"error": "damaged", "detail": "communities/999.json is damaged; build the release again"},
          "NC-DEFEKT HTTP 503", "dem Betreiber melden: communities/999.json is damaged; build the release again"),
@@ -592,6 +596,34 @@ def test_http_errors_become_one_line(plugin, monkeypatch, code, body, start, hin
     assert hint is None or hint in out
     assert code not in (403, 503) or "später" in out or "NC_API_KEY" not in out
     assert code != 503 or body["error"] == "upstream_busy" or "später" not in out
+    assert "Minute" not in out  # no wait the interface did not name
+
+
+def test_an_error_line_fits_the_smallest_budget(plugin, fake_server, monkeypatch):
+    # Before: the 404 line of a wrong ncApiUrl (".../api/v1") carried the whole request URL with the
+    # URL-encoded search words, 3,239 characters for 500 umlauts at ncMaxChars 500.
+    fake_server.answer(None, status=404, body={"error": "not_found", "detail": "Not Found"})
+    out = plugin.search("ü" * 500, api=fake_server.url + "/api/v1", max_chars="500")
+    assert out == (
+        f"NC-NICHT-GEFUNDEN HTTP 404 von {fake_server.url}/api/v1/api/v1/search (keine Antwort der Schnittstelle: "
+        "ncApiUrl prüfen, die Adresse der Schnittstelle ohne /api/v1, bzw. im Gateway den Eintrag "
+        "/neuron-communities/)"
+    )
+    # Every other error line too, with the longest detail the interface may send.
+    long_url = "http://127.0.0.1:8000/" + "x" * 400 + "/api/v1/search?q=" + "%C3%BC" * 500
+    for code, kind in (
+        (400, "bad_request"), (401, "unauthorized"), (403, "forbidden"), (404, "not_found"), (404, "x"),
+        (409, "not_mirrored"), (421, "misdirected"), (422, "x"), (429, "rate_limited"), (502, "upstream"),
+        (503, "upstream_busy"), (503, "damaged"), (503, "storage"), (500, "x"), (418, "x"),
+    ):  # fmt: skip
+        body = json.dumps({"error": kind, "detail": "ü" * 2000}).encode()
+
+        def fetch(url, headers, code=code, body=body):
+            raise urllib.error.HTTPError(long_url, code, "x", {}, io.BytesIO(body))
+
+        monkeypatch.setattr(plugin, "_fetch", fetch)
+        out = plugin.search("x", max_chars="500")
+        assert len(out) <= 500 and "\n" not in out, (code, kind, len(out))
 
 
 def test_gateway_without_location_names_the_url(plugin, monkeypatch):
@@ -693,7 +725,9 @@ def test_a_cut_page_goes_on_after_the_last_hit_shown(plugin, seen, monkeypatch):
     out = plugin.search(f"plural ab:{8 + len(shown)}")
     assert _searched(seen) == {"q": "plural", "limit": "8", "offset": str(8 + len(shown))}
     assert out.splitlines()[0] == f'NC-SEARCH q="plural" treffer=40 ab={8 + len(shown)} (weiter mit ab:16)'
-    assert plugin.search("plural OFFSET:3 seite:5") and _searched(seen)["offset"] == "3"
+    # The one named last wins (an agent may add each continuation to its last call).
+    assert plugin.search("plural seite:5 OFFSET:3") and _searched(seen)["offset"] == "3"
+    assert plugin.search("plural OFFSET:3 seite:5") and _searched(seen)["offset"] == "32"
 
 
 #: A coverage note as long as the interface writes them (about 200 characters).
@@ -738,8 +772,11 @@ def _paged(plugin, monkeypatch, hits, notes=(), echo=None, shuffled=False):
     monkeypatch.setattr(plugin, "_fetch", fetch)
 
 
-def _walk(plugin, query, max_chars):
-    """Follow the continuations of nc-search from the first page on; the ids of every hit line shown."""
+def _walk(plugin, query, max_chars, onto="first"):
+    """Follow the continuations of nc-search from the first page on; the ids of every hit line shown.
+
+    ``onto``: whether each continuation is added to the first query or to the last call (both are documented).
+    """
     ids, ask = [], query
     for _ in range(40):
         out = plugin.search(ask, max_chars=str(max_chars))
@@ -751,7 +788,7 @@ def _walk(plugin, query, max_chars):
         go_on = re.search(r"\(weiter mit ((?:ab|seite):\d+(?: seed:\d+)?)\)$", lines[0])
         if go_on is None:
             return ids
-        ask = f"{query} {go_on.group(1)}"
+        ask = f"{query if onto == 'first' else ask} {go_on.group(1)}"
     raise AssertionError(f"no end after 40 pages: {ids}")
 
 
@@ -895,6 +932,33 @@ def test_every_continuation_of_a_random_order_names_its_seed(plugin, monkeypatch
     assert sorted(seen) == [str(300000 + i) for i in range(29)]
 
 
+@pytest.mark.parametrize("max_chars", [500, 600, 4000])
+@pytest.mark.parametrize("query", ["plural", "plural sort:random", "plural sort:random seed:7"])
+def test_continuations_added_to_the_last_call_reach_every_hit_once(plugin, monkeypatch, max_chars, query):
+    # Before: the first seite: or ab: of a query won, so an agent that added each continuation to its last
+    # call ("… seite:2 seite:3") got page 2 again and again, each time with "weiter mit seite:3".
+    hits = [{"community": dict(C1, id=str(300000 + i))} for i in range(29)]
+    _paged(plugin, monkeypatch, hits, shuffled="random" in query)
+    seen = _walk(plugin, query, max_chars, onto="last")
+    assert sorted(seen) == [str(300000 + i) for i in range(29)] and len(seen) == 29
+
+
+def test_the_page_or_offset_named_last_wins(plugin, monkeypatch):
+    hits = [{"community": dict(C1, id=str(300000 + i))} for i in range(29)]
+    _paged(plugin, monkeypatch, hits)
+    for ask, where, first in (
+        ("plural seite:2 seite:3", "seite=3", "300016"),
+        ("plural seite:2 ab:20", "ab=20", "300020"),
+        ("plural ab:20 seite:2", "seite=2", "300008"),
+        ("plural ab:20 ab:3", "ab=3", "300003"),
+    ):
+        lines = plugin.search(ask).splitlines()
+        assert f'q="plural" treffer=29 {where}' in lines[0] and lines[1].startswith(first + " |"), (
+            ask,
+            lines,
+        )
+
+
 def test_lines_name_the_whole_community_where_it_reaches_further(plugin):
     main = {"layer_min": 0, "layer_max": 3}
     assert plugin._layers(dict(main, total={"layer_min": 0, "layer_max": 21})) == "L0-L3 (gesamt L0-L21)"
@@ -1008,6 +1072,21 @@ def test_interface_down(plugin):
     assert plugin.stats(api=closed_url()).startswith(
         "NC-NICHT-ERREICHBAR Die Neuronen-Communities sind gerade"
     )
+
+
+def test_an_answer_that_takes_too_long_is_not_called_unreachable(plugin, monkeypatch):
+    # Before: a request that got no answer within TIMEOUT (the interface still reading a file through from
+    # Goodfire's server, retrying) was "NC-NICHT-ERREICHBAR …", the words for an interface that does not run.
+    monkeypatch.setattr(plugin, "TIMEOUT", 0.5)
+    with socket.socket() as silent:  # the kernel takes the connection; nothing ever answers on it
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(8)
+        out = plugin.community("7", api=f"http://127.0.0.1:{silent.getsockname()[1]}")
+    assert out == (
+        "NC-ZEITÜBERSCHREITUNG Die Schnittstelle antwortete nicht binnen 0.5 s (sie läuft womöglich und holt eine "
+        "Datei von Goodfires Server; kein Fehler der Anfrage); später erneut versuchen."
+    )
+    assert plugin.community("7", api=closed_url()).startswith("NC-NICHT-ERREICHBAR")  # nothing listens there
 
 
 # --------------------------------------------------------------------------- the MeTTa half (text checks only)

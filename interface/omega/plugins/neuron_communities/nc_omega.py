@@ -29,6 +29,7 @@ package, and a second module of that name on sys.path would shadow it or be shad
 Standard library only.
 """
 
+import contextlib
 import functools
 import json
 import os
@@ -294,8 +295,12 @@ def _http_error(error) -> str:
         # ncApiUrl is not its base address (e.g. ends with /api/v1).
         if detail and detail != "Not Found":
             return f"NC-NICHT-GEFUNDEN {detail}"
-        # Not the interface's own answer, usually the gateway without its location or a wrong ncApiUrl.
-        url = getattr(error, "url", None) or getattr(error, "filename", "") or "?"
+        # Not the interface's own answer, usually the gateway without its location or a wrong ncApiUrl.  The
+        # address without its query (the search words, URL-encoded) and cut, so that the line fits any budget.
+        url = str(getattr(error, "url", None) or getattr(error, "filename", "") or "?")
+        with contextlib.suppress(ValueError):  # not a URL urllib can take apart: as it is, cut below
+            url = urllib.parse.urlsplit(url)._replace(query="", fragment="").geturl()
+        url = _short(url, 120)
         return (
             f"NC-NICHT-GEFUNDEN HTTP 404 von {url} (keine Antwort der Schnittstelle: ncApiUrl prüfen, "
             "die Adresse der Schnittstelle ohne /api/v1, bzw. im Gateway den Eintrag /neuron-communities/)"
@@ -338,9 +343,10 @@ def _http_error(error) -> str:
             "Schnittstelle läuft); später erneut versuchen" + (f": {detail}" if detail else ".")
         )
     if code == 503 and kind == "upstream_busy":
+        # The detail names the wait (Goodfire's pause runs from seconds to many minutes).
         return (
             "NC-AUSGELASTET HTTP 503: Goodfires Server bittet zu warten (kein Fehler der Anfrage); später "
-            "erneut versuchen, in etwa einer Minute."
+            "erneut versuchen" + (f": {detail}" if detail else ".")
         )
     if code in (429, 503):
         return (
@@ -358,6 +364,13 @@ def _failure(error) -> str:
         return f"NC-ABGELEHNT {error}"
     if isinstance(error, ValueError):  # also json.JSONDecodeError and UnicodeDecodeError
         return f"NC-FEHLER Die Schnittstelle gab keine lesbare Antwort ({type(error).__name__})."
+    if isinstance(error, TimeoutError):
+        # Connected, but no answer in time (a connection that never opens is a URLError: not reachable).  The
+        # interface may be reading a file through from Goodfire's server, retrying a while if that fails.
+        return (
+            f"NC-ZEITÜBERSCHREITUNG Die Schnittstelle antwortete nicht binnen {TIMEOUT:g} s (sie läuft womöglich "
+            "und holt eine Datei von Goodfires Server; kein Fehler der Anfrage); später erneut versuchen."
+        )
     return (
         f"NC-NICHT-ERREICHBAR Die Neuronen-Communities sind gerade nicht erreichbar ({type(error).__name__})."
     )
@@ -558,14 +571,16 @@ def _never_raises(skill):
 def search(anfrage, api="", max_chars="") -> str:
     q = _text(anfrage)
     page, start = 1, None
-    m = PAGE_TOKEN.search(q)
-    if m:
-        page = max(1, int(m.group(1)))
-        q = PAGE_TOKEN.sub(" ", q).strip()
-    m = FROM_TOKEN.search(q)
-    if m:  # ab:N counts hits, not pages (and wins over seite:)
-        start = int(m.group(1))
-        q = FROM_TOKEN.sub(" ", q).strip()
+    # The seite:N or ab:N named last wins (ab:N counts hits, not pages): an agent may add each continuation
+    # to its first query or to its last call ("… seite:2 seed:7 seite:3 seed:7"); the others are dropped.
+    named = [*PAGE_TOKEN.finditer(q), *FROM_TOKEN.finditer(q)]
+    if named:
+        last = max(named, key=lambda m: m.start())
+        if last.re is PAGE_TOKEN:
+            page = max(1, int(last.group(1)))
+        else:
+            start = int(last.group(1))
+        q = FROM_TOKEN.sub(" ", PAGE_TOKEN.sub(" ", q)).strip()
     if not q:
         return "nc-search braucht eine Anfrage, z. B. 'plural class:grammar'."
     offset = (page - 1) * PAGE if start is None else start
@@ -577,7 +592,8 @@ def search(anfrage, api="", max_chars="") -> str:
         total = d.get("total")
         # sort:random without a seed draws one on every call: each continuation names it, or the next page
         # would be another order and repeat or miss hits.  Also when the query names it already: an agent may
-        # build the next call from its first query and the continuation (a repeated seed: is the same seed).
+        # build the next call from its first query and the continuation, or add the continuation to its last
+        # call (a repeated seed: is the same seed; the interface takes the last one).
         echo = d.get("query") if isinstance(d.get("query"), dict) else {}
         seed = echo.get("seed") if echo.get("sort") == "random" else None
         keep_seed = f" seed:{seed}" if isinstance(seed, int) else ""

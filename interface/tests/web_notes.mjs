@@ -5,7 +5,10 @@
 // pages while the tests of each side still pass.  In German every note here must therefore come out as
 // another text, without three English words of the note in a row (a note translated in part would read half
 // German, half English), and with each of its numbers (nothing of it left out).  Backticked commands and
-// query filters (seed:N) are the same in both languages.
+// query filters (seed:N) are the same in both languages.  The file may instead hold {"notes": [...],
+// "reasons": [...]}: the reasons why the server downloads nothing (a mirror job's refusal, the detail of a
+// not_mirrored error), which the page shows through serverReason, are checked alike (the file a not_mirrored
+// detail names is left out on purpose: the page shows its community anyway).
 //
 //   node tests/web_notes.mjs NOTES.json [WEB_DIR]    (default: src/nc_interface/web)
 
@@ -19,7 +22,9 @@ if (!notesFile) {
   process.exit(2);
 }
 const web = resolve(webDir || join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'nc_interface', 'web'));
-const notes = JSON.parse(readFileSync(notesFile, 'utf8'));
+const given = JSON.parse(readFileSync(notesFile, 'utf8'));
+const notes = Array.isArray(given) ? given : given.notes || [];
+const reasons = Array.isArray(given) ? [] : given.reasons || [];
 
 // What the module uses of a browser: the stored language and the page's lang attribute.
 const stored = new Map();
@@ -30,7 +35,20 @@ const browser = {
 for (const [name, value] of Object.entries(browser)) {
   Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
 }
-const { serverNote, setLang } = await import(pathToFileURL(join(web, 'js', 'i18n.js')).href);
+const i18n = await import(pathToFileURL(join(web, 'js', 'i18n.js')).href);
+const { serverNote, setLang } = i18n;
+const NOT_MIRRORED = /^\S+ is not in the local mirror and /;
+
+/** What the page shows for each text: a note through serverNote, a reason through serverReason (null: the
+ * page does not know it and shows the server's words).  `counted`: the part whose numbers must stay. */
+const shownTexts = () => [
+  ...notes.map((text) => ({ text, shown: serverNote(text), counted: text })),
+  ...reasons.map((text) => ({
+    text,
+    shown: typeof i18n.serverReason === 'function' ? i18n.serverReason(text) ?? text : text,
+    counted: text.replace(NOT_MIRRORED, ''),
+  })),
+];
 
 const NUMBER = /\d{1,3}(?:,\d{3})+|\d+/g;
 const german = new Intl.NumberFormat('de');
@@ -48,11 +66,10 @@ function englishRuns(note) {
 
 const problems = [];
 setLang('de');
-for (const note of notes) {
-  const shown = serverNote(note);
+for (const { text: note, shown, counted } of shownTexts()) {
   const flat = String(shown).toLowerCase().replace(/[^a-zäöüß' -]+/g, ' ').replace(/\s+/g, ' ');
   const english = englishRuns(note).filter((run) => flat.includes(run));
-  const lost = (note.match(NUMBER) || [])
+  const lost = (counted.match(NUMBER) || [])
     .map((n) => Number(n.replace(/,/g, '')))
     .filter((n) => n !== 0 && !shown.includes(String(n)) && !shown.includes(german.format(n)));
   if (shown === note) problems.push(`not translated: ${JSON.stringify(note)}`);
@@ -60,13 +77,13 @@ for (const note of notes) {
   else if (lost.length) problems.push(`leaves out ${lost.join(', ')}: ${JSON.stringify(note)} -> ${JSON.stringify(shown)}`);
 }
 setLang('en');
-for (const note of notes) {
-  if (!String(serverNote(note)).trim()) problems.push(`empty in English: ${JSON.stringify(note)}`);
+for (const { text: note, shown } of shownTexts()) {
+  if (!String(shown).trim()) problems.push(`empty in English: ${JSON.stringify(note)}`);
 }
-if (!notes.length) problems.push('no notes given');
+if (!notes.length && !reasons.length) problems.push('no notes given');
 if (problems.length) {
   for (const problem of problems) console.log(`::error::${problem}`);
-  console.log(`server note check FAILED (${problems.length} of ${notes.length} notes)`);
+  console.log(`server note check FAILED (${problems.length} of ${notes.length + reasons.length} notes)`);
   process.exit(1);
 }
-console.log(`server note check ok: ${notes.length} notes, each in German`);
+console.log(`server note check ok: ${notes.length + reasons.length} notes, each in German`);

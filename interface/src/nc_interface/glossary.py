@@ -238,17 +238,23 @@ Base URL: {base}
      a neuron (L2:1857) and inline filters written without a space after the colon:
      class:grammar,topic gamma:64 neurons:<=16 layers:>=3 layer:10..14 prompts:>=1000 nec:>=1.5
      suff:<0.1 curated:yes has:detail in:prompts sort:prompts
+   - OR joins the words or phrases on either side of it; next to a filter, a neuron, an id or an excluded
+     term it is refused (filters always apply, every neuron named must be in the community, several ids
+     find any of them without OR).
    - sort keys: relevance, prompts, neurons, layers, layer, nec, suff, gamma, name, id, random.
      sort:random without a seed draws one and names it in `notes`; keep seed:N in q on every page
      (next_offset), or the next page is shuffled anew and repeats or misses communities. seed:N with no
-     other sort means sort:random; next to another sort it orders nothing (a note says so).
+     sort given means sort:random; next to a sort that was given (sort= or sort: in q, even relevance) it
+     orders nothing (a note says so).
    - Unknown parameters, unknown or malformed filters, filters that name nothing (class:, in q, class=,
      as a parameter, a list of blank items in a POST body), reversed ranges (layer:14..10), contradicting
      yes/no filters (curated:yes curated:no) and unknown keys in a POST body are refused with HTTP 400
      and an explanation.
    - format=md returns a compact Markdown list: the release's text, with Markdown's special characters
-     (\\ ` * _ [ ] < > | # & ~ $) escaped by a backslash; a phrase quoted from it finds its text with or
-     without those backslashes (JSON and format=txt have the text exactly).
+     (\\ ` * _ [ ] < > | # & ~ $) escaped by a backslash (a description quoted in a community's Markdown
+     also escapes - + = at the start of a line, and the . or ) after a number there: \\- 1\\.); a phrase
+     quoted from it finds its text with or without those backslashes (JSON and format=txt have the text
+     exactly).
      gfm=true is for Markdown that people read in a GFM view: it puts an invisible word joiner (U+2060)
      into each address of the data, so that the view makes no link of it (a query ignores such joiners).
 2. Read one:    GET {base}/api/v1/communities/228121?max_prompts=5
@@ -312,17 +318,23 @@ Base URL: {base}
    - q takes words, "exact phrases", -exclusions, prefix*, OR / NOT (operators in capitals only), an id,
      a neuron (L0:3) and inline filters written without a space after the colon:
      class:unlabelled gamma:0.5 neurons:<=16 layers:>=3 prompts:>=10 nec:>=1.5 suff:<0.1 sort:gamma
+   - OR joins the words or phrases on either side of it; next to a filter, a neuron, an id or an excluded
+     term it is refused (filters always apply, every neuron named must be in the community, several ids
+     find any of them without OR).
    - sort keys: relevance, prompts, neurons, layers, layer, nec, suff, gamma, name, id, random.
      sort:random without a seed draws one and names it in `notes`; keep seed:N in q on every page
      (next_offset), or the next page is shuffled anew and repeats or misses communities. seed:N with no
-     other sort means sort:random; next to another sort it orders nothing (a note says so).
+     sort given means sort:random; next to a sort that was given (sort= or sort: in q, even relevance) it
+     orders nothing (a note says so).
    - Unknown parameters, unknown or malformed filters, filters that name nothing (class:, in q, class=,
      as a parameter, a list of blank items in a POST body), reversed ranges (layer:3..1), contradicting
      yes/no filters (curated:yes curated:no) and unknown keys in a POST body are refused with HTTP 400
      and an explanation.
    - format=md returns a compact Markdown list: the release's text, with Markdown's special characters
-     (\\ ` * _ [ ] < > | # & ~ $) escaped by a backslash; a phrase quoted from it finds its text with or
-     without those backslashes (JSON and format=txt have the text exactly).
+     (\\ ` * _ [ ] < > | # & ~ $) escaped by a backslash (a description quoted in a community's Markdown
+     also escapes - + = at the start of a line, and the . or ) after a number there: \\- 1\\.); a phrase
+     quoted from it finds its text with or without those backslashes (JSON and format=txt have the text
+     exactly).
      gfm=true is for Markdown that people read in a GFM view: it puts an invisible word joiner (U+2060)
      into each address of the data, so that the view makes no link of it (a query ignores such joiners).
 2. Read one:    GET {base}/api/v1/communities/4?max_prompts=5

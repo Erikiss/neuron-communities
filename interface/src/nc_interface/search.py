@@ -43,12 +43,16 @@ with nothing in common are an error, and so is ``layer:`` next to ``span:``.  Th
 (``curated:``, ``has:``/``lacks:``) narrow alike: next to one that says the opposite (in the query or the
 structured ``curated``/``mirrored``) they are an error.  The list filters ``class:``, ``gamma:`` and
 ``id:`` add alternatives instead: ``class:grammar`` next to a structured ``classes=["topic"]`` keeps either
-class (every neuron named, by contrast, must be in the community).  ``match:`` applies to the whole query,
-wherever it stands; a regular expression matches the original text (ignoring case only), words, phrases
-and substrings match without accents and case.  The word joiners that Markdown for GFM views puts into
-addresses (U+2060) mean nothing in a query.  ``sort:random`` without ``seed:`` shuffles anew on every call:
-to page through one random order, keep the seed the first page names in the query (``seed:N`` with no other
-sort means ``sort:random``; next to another sort it orders nothing, and the notes say so).
+class (every neuron named, by contrast, must be in the community).  ``OR`` joins the word or phrase before
+it with the one after it: next to a filter, a neuron, an id or an excluded term (``NOT x``, ``-x``) it is an
+error instead of joining nothing or the next word (at the very start or end of a query it joins nothing and
+changes nothing).  ``match:`` applies to the whole query, wherever it stands; a regular expression matches
+the original text (ignoring case only), words, phrases and substrings match without accents and case.  The
+word joiners that Markdown for GFM views puts into addresses (U+2060) mean nothing in a query.
+``sort:random`` without ``seed:`` shuffles anew on every call: to page through one random order, keep the
+seed the first page names in the query (``seed:N`` with no sort given means ``sort:random``; next to a sort
+that was given, in the query or as the parameter or field ``sort``, even ``relevance``, it orders nothing,
+and the notes say so).
 
 Limits keep every search cheap: a query has at most 1,000 characters and 64 different terms, a filter
 value at most 200 characters, and the regular expressions of one search (of a whole batch of
@@ -222,7 +226,14 @@ class SearchQuery(BaseModel):
         "besides the labels",
     )
     match: str = Field(default="words", max_length=MAX_VALUE_CHARS)
-    sort: str = Field(default="relevance", max_length=MAX_VALUE_CHARS)
+    #: Whether the caller gave a sort counts: seed:N with no sort means sort:random, next to a sort that was
+    #: given (also relevance) it orders nothing and a note says so.  A blank or null sort is not given.
+    sort: str = Field(
+        default="relevance",
+        max_length=MAX_VALUE_CHARS,
+        description="relevance (the default), prompts, neurons, layers, layer, nec, suff, gamma, name, id or "
+        "random; with seed and no sort given the order is random",
+    )
     desc: bool | None = None
     limit: int = Field(default=20, ge=0)
     offset: int = Field(default=0, ge=0)
@@ -232,6 +243,16 @@ class SearchQuery(BaseModel):
     #: Each bound of a range as an inline filter wrote it (``min_nec`` -> ``>1.5``), for messages: ``>1.5``
     #: reads as the float right after 1.5, which prints otherwise.  Not part of the request or its echo.
     _spelled: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sort_not_given(cls, data: Any) -> Any:
+        """A blank or null sort is no sort given (as an empty parameter is not given), not an order asked for."""
+        if isinstance(data, dict) and "sort" in data:
+            sort = data["sort"]
+            if sort is None or (isinstance(sort, str) and not sort.strip()):
+                data = {k: v for k, v in data.items() if k != "sort"}
+        return data
 
     @field_validator("ids", "classes", "exclude_classes", "neurons", "scopes")
     @classmethod
@@ -359,10 +380,18 @@ _WORD = re.compile(r"\w+", re.UNICODE)
 #: them in the data and in a query, so a phrase copied from such Markdown still finds its text.
 _JOINERS = re.compile("[\u2060\ufeff]")
 #: A character that the Markdown of this project escapes in the text of the data (``\&``, ``\_``, ``\$``; see
-#: ``render._MD_SPECIAL``).  A word or phrase of the query that holds such escapes also matches without
-#: them, so that a phrase quoted from that Markdown (MCP, ``format=md``) still finds its text; the form as
-#: written matches too, for data that holds the backslash itself (LaTeX in the prompts: ``a \\ b``).
-_MD_ESCAPED = re.compile(r"\\([\\`*_\[\]<>|#&~$])")
+#: ``render._MD_SPECIAL``), and what a block quote of a description escapes at the start of a line, where it
+#: would open a list or a heading (``\-``, ``\+``, ``\=``, ``1\.``, ``2\)``; ``render._MD_LINE_START``): the set
+#: that ``render._MD_MARKUP`` takes back.  A word or phrase of the query that holds such escapes also matches
+#: without them, so that a phrase quoted from that Markdown (MCP, ``format=md``) still finds its text; the form
+#: as written matches too, for data that holds the backslash itself (LaTeX in the prompts: ``a \\ b``).
+_MD_ESCAPED = re.compile(r"\\([\\`*_\[\]<>|#&~$+=.)-])")
+
+
+def _ends_in_escaped_star(tok: str) -> bool:
+    """Whether the word ``tok`` ends in a star that Markdown escaped (``bold\\*``, not ``a\\\\*``)."""
+    escapes = list(_MD_ESCAPED.finditer(tok))
+    return bool(escapes) and escapes[-1].end() == len(tok) and escapes[-1].group(1) == "*"
 
 
 def fold(text: str) -> str:
@@ -853,6 +882,11 @@ def apply_filter(
         raise ValueError(f"unknown filter {key!r}")
 
 
+def _or_refused(what: str) -> ValueError:
+    """The error for an OR next to something it cannot join (``what`` says what that is)."""
+    return ValueError(f"OR joins words and phrases; {what}")
+
+
 def parse_query(
     query: SearchQuery,
     class_id: Callable[[str], str | None] | None = None,
@@ -889,40 +923,64 @@ def parse_query(
     _apply_match(q, text)
     pending_or = False
     pending_not = False
+    #: The token before, for an OR right after it: None at the start of the query, "" a word or phrase that OR
+    #: joins with the next one, otherwise why OR cannot join it (a filter, a neuron, an id, an excluded term).
+    before: str | None = None
     counted: set[tuple[str, str]] = set()  # the terms as written (their unescaped forms are not counted)
     sort_named = False  # the query text names its order (sort:…), even the default one
+
+    def not_joinable(what: str) -> None:
+        """A token that OR cannot join: refused right after an OR, and remembered for an OR right after it.
+        Read silently, such an OR would join nothing, or the next word instead (``a OR class:x b``)."""
+        nonlocal before
+        if pending_or:
+            raise _or_refused(what)
+        before = what
+
     for m in _TOKEN.finditer(text):
         neg_quote, quoted, bare = m.group(1), m.group(2), m.group(3)
+        if bare == "OR":
+            if before or pending_not:
+                raise _or_refused(before or "NOT stands right before the word or phrase it leaves out")
+            # at the start of the query (and at its end, below) an OR joins nothing and changes nothing
+            pending_or = pending_or or before == ""
+            continue
+        if bare == "NOT":
+            pending_not = True
+            continue
         term: Term | None = None
         plain: Term | None = None  # the term without Markdown's escapes, as an alternative
         if quoted is not None:
             folded = fold(quoted)
             if not folded:
-                continue
+                continue  # an empty phrase is nothing (a NOT before it waits for the next term)
+            by_not, pending_not = pending_not, False
+            negate = bool(neg_quote) or by_not
             if q.match == "regex":
-                term = Term(quoted, "regex", negate=bool(neg_quote))
+                term = Term(quoted, "regex", negate=negate)
             else:
                 kind = "substring" if q.match == "substring" else "phrase"
-                term = Term(folded, kind, negate=bool(neg_quote))
+                term = Term(folded, kind, negate=negate)
                 unescaped = fold(_MD_ESCAPED.sub(r"\1", quoted))
                 if unescaped and unescaped != folded:
-                    plain = Term(unescaped, kind, negate=bool(neg_quote))
+                    plain = Term(unescaped, kind, negate=negate)
         else:
             tok = bare
-            if tok == "OR":
-                pending_or = bool(parsed.groups)
-                continue
-            if tok == "NOT":
-                pending_not = True
-                continue
-            negate, pending_not = pending_not, False
+            by_not, pending_not = pending_not, False
+            negate = by_not
             # inline filter key:value (no space after the colon); -class:… and NOT class:… leave classes out
             fm = None if _NEURON_SHAPE.match(tok) else _FILTER_SHAPE.fullmatch(tok)
             if fm is not None:
                 minus, key, val = fm.groups()
+                is_filter = key.lower() in FILTER_KEYS
+                if is_filter:
+                    not_joinable(
+                        f"{tok} is a filter, and every filter applies to the whole search (class:, gamma: and "
+                        "id: take alternatives themselves: class:grammar,topic)"
+                    )
                 if key.lower() == "match" and not (negate or minus):
                     continue  # applied to the whole query by _apply_match
-                if key.lower() in FILTER_KEYS:
+                if is_filter:
                     apply_filter(q, key, val, class_id, negate=negate or bool(minus))
                     sort_named = sort_named or key.lower() == "sort"
                     continue
@@ -934,10 +992,18 @@ def parse_query(
                     )
             if not negate:  # a negated neuron or id is text, like -L2:1857
                 if _NEURON_SHAPE.match(tok):
+                    not_joinable(
+                        f"{tok} is a neuron, and every neuron named must be in the community (search for each "
+                        "neuron on its own)"
+                    )
                     _extend(q, "neurons", [tok])
                     continue
                 idm = _ID_SHAPE.match(tok)
                 if idm and (tok.startswith(("#", "c/")) or (is_id is not None and is_id(idm.group(1)))):
+                    not_joinable(
+                        f"{tok} names a community, and ids keep only the communities they name (several ids "
+                        "find any of them without OR: id:228121,213330)"
+                    )
                     _extend(q, "ids", [idm.group(1)])
                     continue
             if tok.startswith("-") and len(tok) > 1 and (tok[1].isalnum() or tok[1] == '"'):
@@ -948,34 +1014,38 @@ def parse_query(
                 term = _bare_term(tok, q.match, negate)
                 unescaped = _MD_ESCAPED.sub(r"\1", tok)
                 if unescaped != tok:
-                    plain = _bare_term(unescaped, q.match, negate)
+                    # Markdown writes a star of the text as \*: unescaped, it is that character (a substring),
+                    # not the prefix operator (bold\* must not find every word that starts with "bold")
+                    plain = (
+                        Term(fold(unescaped), "substring", negate)
+                        if _ends_in_escaped_star(tok)
+                        else _bare_term(unescaped, q.match, negate)
+                    )
         if term is None or not term.text:
             continue
         terms = [term] if plain is None or not plain.text or plain.key == term.key else [term, plain]
-        if pending_not:
-            for t in terms:
-                t.negate = True
-            pending_not = False
         counted.add(term.key)
         if term.negate:
+            not_joinable(f"{'NOT ' if by_not else ''}{m.group(0)} leaves a term out, which OR cannot join")
             parsed.excluded.extend(terms)
-            pending_or = False
             continue
         if pending_or and parsed.groups:
             parsed.groups[-1].extend(terms)
         else:
             parsed.groups.append(terms)  # the unescaped form is an alternative: either may match
         pending_or = False
+        before = ""
     _merge_repeats(parsed)
     if len(counted) > MAX_TERMS:
         raise ValueError(
             f"the query has {len(counted)} different search terms; at most {MAX_TERMS} are allowed"
         )
     if q.seed is not None and q.sort != "random":
-        if q.sort == "relevance" and not sort_named:
+        if q.sort == "relevance" and not sort_named and "sort" not in query.model_fields_set:
             # A seed orders nothing but sort:random: a query that keeps the seed of a random order (as every
             # page of one says to) and asks for no other order goes on in that order, also where the order was
-            # a parameter of the first page that the next one does not repeat.
+            # a parameter of the first page that the next one does not repeat.  A sort the caller gave (the
+            # parameter or field sort, even sort=relevance) is an order asked for: the note below says so.
             q.sort = "random"
         else:  # another order was asked for: the seed does nothing, and the answer says so
             parsed.notes.append(

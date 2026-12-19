@@ -1920,9 +1920,12 @@ def _write_release(
             with contextlib.suppress(OSError):
                 shutil.rmtree(staging)
             raise BuildError(f"{problem}; then build again") from None
+        # The steps in full: `mv KEPT/* OUT/` would fail on communities/ and leave a release of two builds.
         raise BuildError(
-            f"{problem}; the release that was built is kept, checked and whole, in {kept}: move its files into "
-            "--out by hand, or build again"
+            f"{problem}; the release that was built is kept, checked and whole, in {kept}: serve it from there "
+            f"(communities --local {kept} serve), or put it into --out yourself: remove the previous release "
+            f"from --out ({MANIFEST_FILE} first, then index.json and communities/), then move communities/ and "
+            f"index.json from {kept} into --out, and {MANIFEST_FILE} last; or build again"
         )
     try:
         if out.exists():

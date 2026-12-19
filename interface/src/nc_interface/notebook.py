@@ -56,6 +56,7 @@ imports in plain Python (and in the tests).
 
 from __future__ import annotations
 
+import errno
 import html
 import json
 import os
@@ -67,7 +68,7 @@ import threading
 import time
 import zlib
 from collections.abc import Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -183,6 +184,9 @@ def in_colab() -> bool:
 #: What this notebook put into the environment for shell commands (variable -> value).  A variable that still
 #: holds that value is the notebook's own, not the user's: a later call may change or drop it.
 _exported: dict[str, str] = {}
+#: The user's own value of a variable this notebook replaced or removed (variable -> value): Goodfire's release
+#: "as you set it up" is still the one the user's NC_RELEASE_URL named, and it goes back to them as theirs.
+_users: dict[str, str] = {}
 
 
 def _ours(key: str) -> bool:
@@ -199,9 +203,11 @@ def settings_for_notebook(**overrides: Any) -> Settings:
     ``local_release=DIR``) serves the local release in that directory, and
     ``release_url=URL`` Goodfire's release at that address.  ``local=None`` (or
     ``release_url=None``) is Goodfire's release as you set it up: the one your own
-    ``NC_RELEASE_URL`` names, else the current one (as without settings); a release an
-    earlier call left in the environment for shell commands counts no more then.  The release a call names
-    wins over the one in the environment; a call that names none keeps it.
+    ``NC_RELEASE_URL`` names (also after a call named another release or a local one,
+    which replaced it for shell commands; it is handed back to them), else the current
+    one (as without settings); a release an earlier call left in the environment for
+    shell commands counts no more then.  The release a call names wins over the one in
+    the environment; a call that names none keeps it.
     """
     if "local" in overrides:
         overrides["local_release"] = overrides.pop("local")
@@ -215,9 +221,16 @@ def settings_for_notebook(**overrides: Any) -> Settings:
     named = bool({"local_release", "release_url"} & overrides.keys())
     settings = Settings.from_env(local_release=not named)
     goodfires = named and not local and not url  # local=None, release_url=None or "": Goodfire's release
-    if settings.release_url and (local or (goodfires and _ours("NC_RELEASE_URL"))):
-        # A release URL of the environment gives way to a local release; the one this notebook left there
-        # for shell commands also gives way to Goodfire's release as set up (local=None).
+    if goodfires:
+        overrides.pop("release_url", None)  # "" too: which of Goodfire's releases is decided here
+        if _ours("NC_RELEASE_URL") or not os.environ.get("NC_RELEASE_URL", "").strip():
+            # Goodfire's release as set up: the release URL this notebook left in the environment for shell
+            # commands gives way to the user's own that an earlier call replaced or removed, else the current one.
+            own = _users.get("NC_RELEASE_URL", "").strip()
+            settings = (
+                settings.with_overrides(release_url=own) if own else replace(settings, release_url=None)
+            )
+    elif settings.release_url and local:  # a release URL of the environment gives way to a local release
         settings = replace(settings, release_url=None)
     if in_colab() and not os.environ.get("NC_DATA_DIR", "").strip():
         settings = settings.with_overrides(data_dir=COLAB_DATA_DIR)
@@ -282,6 +295,27 @@ def _source_text(nc: Communities) -> str:
 _current: NotebookServer | None = None
 _nc: Communities | None = None
 
+#: What :func:`start` changes on a service passed in: settings that only the server and the service read (who
+#: may call, how much one call may ask for, whether callers may start mirror jobs).  Every other setting is read
+#: by the service's source too (its release, data directory and downloads), which keeps its own: the server
+#: would then say one thing about itself and do another.
+SERVER_SETTINGS = frozenset(
+    {
+        "api_keys",
+        "allowed_hosts",
+        "cors_origins",
+        "client_rate_per_minute",
+        "max_page_size",
+        "max_batch_size",
+        "allow_regex",
+        "regex_seconds",
+        "allow_mirror",
+        "max_mirror_communities",
+        "in_container",
+    }
+)
+_SETTING_NAMES = frozenset(f.name for f in fields(Settings))
+
 
 def open_communities(**settings: Any) -> Communities:
     """The notebook's :class:`Communities`: created on first use, then shared.
@@ -308,15 +342,33 @@ def open_communities(**settings: Any) -> Communities:
 
 
 def _export(key: str, value: str) -> None:
-    """Hand ``value`` to shell commands; a variable that already holds it stays as it is (perhaps the user's)."""
-    if os.environ.get(key) != value:
-        os.environ[key] = value
+    """Hand ``value`` to shell commands; a variable that already holds it stays as it is (perhaps the user's).
+
+    A value of the user's own that it replaces is remembered (:data:`_users`); handed back later, it is
+    theirs again, not this notebook's.
+    """
+    if os.environ.get(key) == value:
+        return
+    _remember_users(key)
+    os.environ[key] = value
+    if _users.get(key) == value:
+        del _users[key]
+        _exported.pop(key, None)
+    else:
         _exported[key] = value
 
 
 def _unexport(key: str) -> None:
+    _remember_users(key)
     os.environ.pop(key, None)
     _exported.pop(key, None)
+
+
+def _remember_users(key: str) -> None:
+    """Before this notebook replaces or removes ``key``: keep the value if it is the user's own."""
+    value = os.environ.get(key)
+    if value is not None and not _ours(key):
+        _users[key] = value
 
 
 def _hand_to_shell(settings: Settings, *, data_dir: bool = False) -> None:
@@ -415,8 +467,11 @@ def start(
 
     ``nc`` is shared with the server (the notebook's :func:`open_communities` when
     omitted).  Keyword arguments override settings, e.g. ``start(offline=True)``;
-    for a service you pass in, only the server's own settings take effect
-    (``api_keys``, ``allowed_hosts``, ``cors_origins``, ``client_rate_per_minute``, ...).
+    a service you pass in takes only the server's own settings (:data:`SERVER_SETTINGS`:
+    ``api_keys``, ``allowed_hosts``, ``cors_origins``, ``client_rate_per_minute``, ...).
+    Any other (``offline``, ``data_dir``, ``allow_remote_fetch``, the download rates, ...)
+    belongs to its release, data directory and downloads, which it keeps: such a call is
+    refused (open the service with that setting and pass it, or leave out ``nc``).
     ``port`` is the first port tried (the next free one is taken; 0 = any).
     ``public_url`` is the address your browser reaches the server under, when it is
     neither Colab's proxy nor this machine.  Calling ``start()`` again stops the
@@ -431,20 +486,35 @@ def start(
 
     from .api import create_app
 
-    release = sorted({"local", "local_release", "release_url"} & set(settings))
-    if nc is not None and release:  # refused before anything changes (a running server keeps running)
-        raise ValueError(
-            f"start({release[0]}=...) opens a service of its own: leave out nc, or open it with "
-            f"open_communities({release[0]}=...); a service passed in keeps serving the release it has"
+    # A call that is refused is refused before anything changes (a running server keeps running).
+    changed: Settings | None = None
+    if nc is not None:
+        release = sorted({"local", "local_release", "release_url"} & set(settings))
+        if release:
+            raise ValueError(
+                f"start({release[0]}=...) opens a service of its own: leave out nc, or open it with "
+                f"open_communities({release[0]}=...); a service passed in keeps serving the release it has"
+            )
+        kept = sorted(
+            name
+            for name, value in settings.items()
+            if value is not None and name not in SERVER_SETTINGS and name in _SETTING_NAMES
         )
+        if kept:
+            raise ValueError(
+                f"start({kept[0]}=...) is a setting of the release, data directory or downloads of the service "
+                f"passed in, which keeps its own (the server would say one thing and do another): open it with "
+                f"open_communities({kept[0]}=...) and pass that, or leave out nc"
+            )
+        changed = nc.settings.with_overrides(**settings) if settings else None  # an unknown name raises here
     if _current is not None:
         _current.stop()
         _current = None
     colab = in_colab()
     if nc is None:
         nc = open_communities(**settings)
-    elif settings:
-        nc.settings = nc.settings.with_overrides(**settings)
+    elif changed is not None:
+        nc.settings = changed
     if colab and "*" not in nc.settings.allowed_hosts:
         # Reached only through Colab's authenticated proxy, under internal host names (see the module docstring).
         nc.settings = nc.settings.with_overrides(allowed_hosts=(*nc.settings.allowed_hosts, "*"))
@@ -608,7 +678,9 @@ def restore(archive: str | Path, data_dir: str | Path | None = None) -> int:
     ``release.json`` is taken only when the data directory has none and it names
     a release on Goodfire's host.  The notebook's open service is brought up to
     date afterwards.  Without ``data_dir``, a notebook that serves a local release
-    refuses (:data:`LOCAL_BACKUP_REFUSAL`): there is no mirror to fill.
+    refuses (:data:`LOCAL_BACKUP_REFUSAL`): there is no mirror to fill.  A mirror
+    this process may not write (a read-only mount) raises PermissionError with a
+    sentence that says so; nothing is written there.
     """
     import tarfile
 
@@ -619,7 +691,17 @@ def restore(archive: str | Path, data_dir: str | Path | None = None) -> int:
         if nc is not None and nc.is_local:
             raise PermissionError(LOCAL_BACKUP_REFUSAL)
     base = Path(data_dir).expanduser() if data_dir is not None else _default_data_dir()
-    base.mkdir(parents=True, exist_ok=True)
+    # A mirror this notebook may not write takes nothing: said as mirror() says it, before the temporary
+    # copy of the archive would fail in it.
+    read_only = PermissionError(f"the mirror in {base} is read-only: nothing can be restored into it")
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise read_only from None
+        raise
+    if not os.access(base, os.W_OK | os.X_OK):
+        raise read_only
     stores: dict[str, Store] = {}
     count = 0
     try:
@@ -646,6 +728,8 @@ def restore(archive: str | Path, data_dir: str | Path | None = None) -> int:
                     store = stores.get(release)
                     if store is None:
                         store = stores[release] = Store(base / release)
+                        if not store.can_store:  # its manifest or files are read-only for this process
+                            raise read_only
                     if store.status(relpath) == PRESENT:
                         continue
                     store.write(relpath, raw)
@@ -1034,7 +1118,9 @@ def export(
     if kind not in ("csv", "ndjson", "md"):
         raise ValueError(f"format must be one of csv, ndjson, md (got {kind!r})")
     q = SearchQuery(q=query, facets=False)
-    found = nc.matching(q)  # matched once: a bad (or too slow) query is an error here, not a broken file
+    # matched once: a bad (or too slow) query is an error here, not a broken file
+    found, parsed = nc.matching_parsed(q)
+    whole = bool(parsed.neurons)  # hits found by a neuron: name the whole community, as a search does
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(path.name + ".part")
     count = 0
@@ -1064,7 +1150,7 @@ def export(
                         + "\n"
                     )
                 else:
-                    fh.write(f"- {render.summary_line(c)}\n")
+                    fh.write(f"- {render.summary_line(c, whole=whole)}\n")
         os.replace(part, path)
     except BaseException:
         part.unlink(missing_ok=True)

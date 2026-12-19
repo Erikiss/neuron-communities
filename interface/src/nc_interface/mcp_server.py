@@ -231,7 +231,7 @@ def _message(exc: BaseException) -> str:
         return "invalid argument - " + "; ".join(parts)
     text = str(exc) or exc.__class__.__name__
     if isinstance(exc, UpstreamBusy):
-        return f"the release server asks to wait (not a mistake in this call; try again in a minute): {text}"
+        return f"the release server asks to wait (not a mistake in this call): {text}"
     if isinstance(exc, UpstreamError):
         return f"the release server could not be read (not a mistake in this call; try again later): {text}"
     if isinstance(exc, DamagedFile):
@@ -631,9 +631,20 @@ def _documents(
     return _clip("\n\n".join(notes), budget)
 
 
-def _sections(value: str) -> list[str] | None:
-    items = [s.strip().lower() for s in (value or "").split(",") if s.strip()]
-    if not items or items == ["all"]:
+#: The sections get_community and get_communities show when none are named.
+_DETAIL_SECTIONS = "overview,tests,neurons,family,prompts"
+_OVERVIEW = "overview"
+
+
+def _sections(value: str | None, default: str) -> list[str] | None:
+    """The sections ``value`` names (None: all of them).  A blank value is none given (``default``, the tool's
+    own); separators alone (``,``) name nothing and are refused, as ``sections=,`` is in the REST API."""
+    if value is None or not value.strip():
+        value = default
+    items = [s.strip().lower() for s in value.split(",") if s.strip()]
+    if not items:
+        raise ValueError("sections: no value given (e.g. overview,prompts or all)")
+    if items == ["all"]:
         return None
     unknown = sorted(set(items) - set(SECTIONS))
     if unknown:
@@ -729,19 +740,20 @@ def build_server(nc: Communities) -> MCPServer:
         query: str,
         limit: int = 10,
         offset: int = 0,
-        sort: str = "relevance",
+        sort: str | None = None,
         max_chars: int = _DEFAULT_MAX_CHARS,
     ) -> dict[str, Any]:
         """Search {communities} by what they do.
 
-        query: words, "exact phrases", -exclusions, prefix*, OR / NOT (in capitals), a community id ({cid}) or a
-          neuron ({neuron}). Inline filters (no space after the colon):
+        query: words, "exact phrases", -exclusions, prefix*, OR / NOT (in capitals; OR joins words and phrases
+          only), a community id ({cid}) or a neuron ({neuron}). Inline filters (no space after the colon):
           {class_filter}  {gamma_filter}
           neurons:<=16  layers:>=3  layer:10..14  prompts:>=1000  nec:>=1.5  suff:<0.1  curated:yes
           has:detail  in:prompts (also search prompt texts of mirrored ones)
-        sort: relevance | prompts | neurons | layers | layer | nec | suff | gamma | name | id | random
-          (random: the answer names its seed; keep seed:N in the query while paging, or every page is
-          shuffled anew and repeats or misses communities; seed:N with no other sort means random)
+        sort: relevance (the default) | prompts | neurons | layers | layer | nec | suff | gamma | name | id |
+          random (random: the answer names its seed; keep seed:N in the query while paging, or every page is
+          shuffled anew and repeats or misses communities; seed:N with no sort given means random, next to a
+          sort given here, even relevance, it orders nothing and a note says so)
         Returns hits (id, name, class, neurons and layers of the main span, all_neurons and all_layers of the
         whole community where it reaches further, prompts explained, median KL) with ids for get_community,
         the total count, next_offset for paging, seed (sort random), and class counts over all matches.
@@ -852,7 +864,7 @@ def build_server(nc: Communities) -> MCPServer:
     @tool()
     async def get_community(
         id: str,
-        sections: str = "overview,tests,neurons,family,prompts",
+        sections: str = _DETAIL_SECTIONS,
         max_prompts: int = 3,
         max_chars: int = _DEFAULT_MAX_CHARS,
     ) -> str:
@@ -877,7 +889,7 @@ def build_server(nc: Communities) -> MCPServer:
 
         def work() -> str:
             budget = _budget(max_chars)
-            chosen = _sections(sections)
+            chosen = _sections(sections, _DETAIL_SECTIONS)
             detail = nc.community(id)
             room = budget - len("\n\n" + notice)
             return _with_notice(
@@ -888,7 +900,7 @@ def build_server(nc: Communities) -> MCPServer:
 
     @tool()
     async def get_communities(
-        ids: list[str], sections: str = "overview", max_prompts: int = 0, max_chars: int = 24_000
+        ids: list[str], sections: str = _OVERVIEW, max_prompts: int = 0, max_chars: int = 24_000
     ) -> str:
         """Read several communities at once (Markdown), at most 25 ids per call.
 
@@ -900,7 +912,7 @@ def build_server(nc: Communities) -> MCPServer:
 
         def work() -> str:
             budget = _budget(max_chars, 24_000)
-            chosen = _sections(sections)
+            chosen = _sections(sections, _OVERVIEW)
             found, missing, unavailable = nc.communities(ids[:_MAX_IDS])
             notes = []
             if len(ids) > _MAX_IDS:
@@ -1098,6 +1110,8 @@ def build_server(nc: Communities) -> MCPServer:
             no_jobs = "; it runs no mirror jobs (NC_ALLOW_MIRROR=0)"
         elif settings.offline:
             no_jobs = "; it is offline (NC_OFFLINE=1) and runs no mirror jobs"
+        elif nc.source.read_only_now():  # type: ignore[union-attr] - not a local release (above)
+            no_jobs = "; its data directory is read-only, so it runs no mirror jobs"
         else:
             no_jobs = ""
         mirror_more = f"\nThis server: at most {limit:,} {'community' if limit == 1 else 'communities'} per job{no_jobs}."
@@ -1114,7 +1128,9 @@ def build_server(nc: Communities) -> MCPServer:
 
         Select by explicit `ids`, by the hits of `query` (search syntax), or `all`; `top` keeps the first N.
         With download=false (default) only the size is reported. download=true queues the download on the
-        server (if it permits that); check progress with mirror_progress. A job may cover at most
+        server if it permits that (a server whose mirror jobs are switched off, that is offline or whose data
+        directory is read-only refuses it, and download=false says so in `note`); check progress with
+        mirror_progress. A job may cover at most
         NC_MAX_MIRROR_COMMUNITIES communities (default 200); a larger request is refused: a full mirror of the
         release is the operator's decision (command line) and needs Goodfire's consent.
         Ids that name no community of this release are listed in `not_in_release` (at most 20;

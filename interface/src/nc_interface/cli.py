@@ -11,6 +11,7 @@ Goodfire's release.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -164,15 +165,66 @@ def _fail(message: str, code: int = 1) -> typer.Exit:
     return typer.Exit(code)
 
 
+#: ``-o`` names that mean this process's own standard output: written byte for byte to the descriptor it has.
+#: Opened by name, /dev/stdout would be a file of its own (Linux reopens what fd 1 points to): it would
+#: truncate a file that ``>>`` appends to, start at offset 0 of one that stderr shares (``> f 2>&1``) and fail
+#: on a socket (a service's journal, a program that runs this one).
+_STDOUT_NAMES = frozenset({"-", "/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"})
+
+
+def _is_stdout(output: Path | None) -> bool:
+    return output is not None and str(output) in _STDOUT_NAMES
+
+
+def _open_output(output: Path) -> Any:
+    """A text stream that writes ``output`` byte for byte: the file (made with its directory), or for ``-`` and
+    /dev/stdout the descriptor of standard output as it is (its offset, ``>>``, a pipe or a socket).  A path
+    that cannot be written is one red line."""
+    try:
+        if _is_stdout(output):
+            sys.stdout.flush()
+            try:
+                fd = sys.stdout.fileno()
+            except (AttributeError, OSError, ValueError):
+                # no descriptor (a test runner's buffer, a notebook): the stream itself
+                return _Unclosed(sys.stdout)
+            return open(fd, "w", encoding="utf-8", closefd=False)  # noqa: SIM115 - the caller closes it
+        output.parent.mkdir(parents=True, exist_ok=True)
+        return open(output, "w", encoding="utf-8")  # noqa: SIM115 - the caller closes it
+    except OSError as exc:
+        raise _fail(f"cannot write {output}: {exc.strerror or _message(exc)}") from None
+
+
+class _Unclosed:
+    """``stream`` (standard output without a descriptor), whose close() only flushes it."""
+
+    def __init__(self, stream: Any) -> None:
+        self.write = stream.write
+        self.close = stream.flush
+
+
+def _close_quietly(stream: Any) -> None:
+    """Close a stream that already failed (its error is the one to report)."""
+    with contextlib.suppress(OSError):
+        stream.close()
+
+
 def _write(text: str, output: Path | None, *, json_text: bool = False) -> None:
-    """Text to stdout, or byte for byte to the file ``output``.  On stdout control characters are made
-    visible (:func:`terminal_safe`); JSON (``json_text``) keeps its meaning with ``\\u`` escapes instead."""
+    """Text to stdout, or byte for byte to the file ``output`` (``-`` or /dev/stdout: to stdout, byte for
+    byte).  On stdout control characters are made visible (:func:`terminal_safe`); JSON (``json_text``) keeps
+    its meaning with ``\\u`` escapes instead."""
     if output is None:
         text = _json_safe(text) if json_text else terminal_safe(text)
         sys.stdout.write(text if text.endswith("\n") else text + "\n")
-    else:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(text, encoding="utf-8")
+        return
+    stream = _open_output(output)
+    try:
+        stream.write(text)
+        stream.close()  # flushes: a disk that is full fails here
+    except OSError as exc:
+        _close_quietly(stream)
+        raise _fail(f"cannot write {output}: {exc.strerror or _message(exc)}") from None
+    if not _is_stdout(output):  # on stdout the line would land in the same file or pipe (> f 2>&1)
         err.print(f"wrote {_esc(str(output))} ({len(text.encode('utf-8')):,} bytes)")
 
 
@@ -410,11 +462,12 @@ def search(
     limit: Annotated[int, typer.Option("--limit", "-n")] = 20,
     offset: int = 0,
     sort: Annotated[
-        str,
+        str | None,
         typer.Option(
-            help="relevance | prompts | neurons | layers | layer | nec | suff | gamma | name | id | random"
+            help="relevance (the default) | prompts | neurons | layers | layer | nec | suff | gamma | name | id "
+            "| random; seed:N in the query with no --sort means random"
         ),
-    ] = "relevance",
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False,
     as_md: Annotated[bool, typer.Option("--md", help="Print Markdown.")] = False,
     examples: Annotated[
@@ -459,7 +512,8 @@ def show(
     ] = None,
     fmt: Annotated[str, typer.Option("--format", "-f", help="md | txt | json | html | raw")] = "md",
     output: Annotated[
-        Path | None, typer.Option("--output", "-o", help="Write to a file instead of the terminal.")
+        Path | None,
+        typer.Option("--output", "-o", help="Write to a file instead of the terminal (-: stdout, as it is)."),
     ] = None,
     lang: Annotated[str, typer.Option(help="Language of the html page: en | de")] = "en",
 ) -> None:
@@ -637,7 +691,9 @@ def export(
             "every value as it is.",
         ),
     ] = "csv",
-    output: Annotated[Path | None, typer.Option("--output", "-o")] = None,
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Write to a file (-: stdout, as it is).")
+    ] = None,
     details: Annotated[
         bool, typer.Option("--details", help="ndjson/md: add the detail of mirrored communities.")
     ] = False,
@@ -646,9 +702,9 @@ def export(
     """Every hit of a search as CSV, NDJSON or Markdown (no downloads: details only from the mirror).
 
     CSV cells that a spreadsheet would compute (starting with = + - @ or a tab) start with an apostrophe.
-    -o FILE and stdout sent into a file (> FILE) get the text as it is; a terminal or a pipe gets its
-    control characters made visible (NDJSON: the same JSON with \\u escapes). For the text as it is in a
-    pipe to another program, use -o /dev/stdout (Linux, macOS).
+    -o FILE and stdout sent into a file (> FILE, >> FILE) get the text as it is; a terminal or a pipe gets
+    its control characters made visible (NDJSON: the same JSON with \\u escapes). For the text as it is on
+    stdout, also in a pipe to another program, use -o - (or -o /dev/stdout).
     """
     from . import render
 
@@ -656,11 +712,11 @@ def export(
         raise _fail("format must be one of csv, ndjson, md")
     with _service() as nc:
         q = _guard(lambda: SearchQuery(q=query, facets=False))
-        found = _guard(lambda: nc.matching(q))  # matched once: a bad or too slow query writes nothing
-        if output:  # as `show -o` does
-            output.parent.mkdir(parents=True, exist_ok=True)
-        stream = open(output, "w", encoding="utf-8") if output else sys.stdout  # noqa: SIM115
-        write = stream.write  # a file gets every byte as it is (-o FILE, or stdout sent to a file)
+        # matched once: a bad or too slow query writes nothing
+        found, parsed = _guard(lambda: nc.matching_parsed(q))
+        whole = bool(parsed.neurons)  # hits found by a neuron: name the whole community, as a search does
+        stream = _open_output(output) if output else sys.stdout
+        write = stream.write  # a file gets every byte as it is (-o FILE, -o -, or stdout sent to a file)
         if not output and not _regular_file(sys.stdout):  # a terminal, or a pipe (| head) that ends in one
             if fmt == "ndjson":
                 write = lambda text: sys.stdout.write(_json_safe(text))  # noqa: E731 - the same JSON
@@ -697,13 +753,19 @@ def export(
                         + "\n"
                     )
                 else:
-                    write(f"- {render.summary_line(c)}\n")
+                    write(f"- {render.summary_line(c, whole=whole)}\n")
+            if output:
+                stream.close()  # flushes: a disk that is full fails here
         except _EXPECTED as exc:  # one red line, as everywhere (the query itself was matched before)
             raise _fail(_message(exc)) from None
+        except OSError as exc:
+            if not output:
+                raise
+            raise _fail(f"cannot write {output}: {exc.strerror or _message(exc)}") from None
         finally:
             if output:
-                stream.close()
-    if output:
+                _close_quietly(stream)
+    if output and not _is_stdout(output):  # on stdout the line would land in the same file (> f 2>&1)
         err.print(f"wrote {n:,} communities to {_esc(str(output))}")
     for cids, reason in _by_reason(summary_only):
         err.print(f"[yellow]summary only, no detail:[/yellow] {_esc(_ids_text(cids))} ({_esc(reason)})")
@@ -757,12 +819,13 @@ def mirror(
             return
         if nc.settings.offline:
             raise _fail("offline (--offline / NC_OFFLINE=1): nothing can be downloaded")
+        read_only = (
+            f"the mirror in {nc.settings.data_dir} is read-only for this process: nothing downloaded could be "
+            "kept; mirror into a directory it may write (--data-dir / NC_DATA_DIR)"
+        )
         if getattr(nc.source, "read_only", False):
             # nothing downloaded could be stored: refused before the first request, not after each file
-            raise _fail(
-                f"the mirror in {nc.settings.data_dir} is read-only for this process: nothing downloaded could "
-                "be kept; mirror into a directory it may write (--data-dir / NC_DATA_DIR)"
-            )
+            raise _fail(read_only)
         rate = nc.settings.requests_per_second  # above 0: Settings refuses anything else
         seconds = est["files_to_fetch"] / rate
         duration = f"{seconds / 60:,.0f} min" if seconds >= 90 else f"{max(1, round(seconds))} s"
@@ -798,7 +861,14 @@ def mirror(
         )
         for line in report.errors[:5]:
             err.print(f"[red]{_esc(line)}[/red]")
-        if report.stopped:
+        if getattr(nc.source, "read_only", False):
+            # a write was refused for good (a directory of the mirror this process may not write): running
+            # the same command again cannot help
+            err.print(
+                f"[red]{_esc(read_only)}[/red]"
+                + (f"\n{report.not_attempted:,} files were not tried" if report.not_attempted else "")
+            )
+        elif report.stopped:
             err.print(
                 f"[red]stopped early: {_esc(report.stopped)}[/red]\n"
                 f"{report.not_attempted:,} files were not tried; run the same command again later to continue"
