@@ -678,7 +678,19 @@ def test_an_export_to_another_descriptor_by_name_goes_where_it_goes(built, tmp_p
     assert " ".join(closed.stderr.split()) == "error: cannot write /dev/fd/9: Bad file descriptor"
 
 
+def _cli_env(built: Path, tmp_path: Path, *, buffered: bool) -> dict[str, str]:
+    """The environment of a ``communities`` process on a crafted local release.  ``buffered``: its standard
+    output is block-buffered, as in any shell (PYTHONUNBUFFERED, which some environments set, unset)."""
+    release = crafted(built, tmp_path)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NC_") and k != "PYTHONUNBUFFERED"}
+    env.update(NC_DATA_DIR=str(tmp_path / "data"), NC_LOCAL_RELEASE=str(release), NC_OFFLINE="1")
+    if not buffered:
+        env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="a pipe closed early (EPIPE) is POSIX")
+@pytest.mark.parametrize("buffered", [True, False], ids=["buffered", "unbuffered"])
 @pytest.mark.parametrize(
     "args",
     [
@@ -686,15 +698,19 @@ def test_an_export_to_another_descriptor_by_name_goes_where_it_goes(built, tmp_p
         ("export", "Plural", "-o", "/dev/stdout"),
         ("export", "Plural", "-f", "md", "-o", "-"),
         ("export", "Plural"),  # as without -o
+        ("export", "Plural", "-f", "ndjson"),
         ("show", "4", "-f", "txt", "-o", "-"),
+        ("show", "4", "-f", "txt"),
+        ("search", "Plural"),
+        ("--help",),
     ],
 )
-def test_a_reader_that_stops_early_ends_the_command_quietly(built, tmp_path, args):
+def test_a_reader_that_stops_early_ends_the_command_quietly(built, tmp_path, args, buffered):
     # Before: `export -o - | head` (the way the README and the help name for the text as it is in a pipe) ended
-    # with a red "error: cannot write -: Broken pipe", where a plain `export | head` ends quietly.
-    release = crafted(built, tmp_path)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("NC_")}
-    env.update(NC_DATA_DIR=str(tmp_path / "data"), NC_LOCAL_RELEASE=str(release), NC_OFFLINE="1")
+    # with a red "error: cannot write -: Broken pipe".  And with the standard output block-buffered, as in any
+    # shell, a plain `export | head` or `search … | head` noticed the closed pipe only at Python's own flush at
+    # exit: status 120 and "Exception ignored … BrokenPipeError" on stderr.
+    env = _cli_env(built, tmp_path, buffered=buffered)
     read, write = os.pipe()
     os.close(read)  # the reader is gone before the first byte (as `| head -1` after its line)
     try:
@@ -710,6 +726,30 @@ def test_a_reader_that_stops_early_ends_the_command_quietly(built, tmp_path, arg
         os.close(write)
     assert done.returncode == 1
     assert done.stderr == ""  # no red line, no traceback
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="needs /dev/full (a disk that is always full)")
+@pytest.mark.parametrize(
+    "args", [("export", "Plural"), ("export", "Plural", "-f", "md"), ("show", "4", "-f", "txt")]
+)
+def test_a_standard_output_that_fails_at_its_last_flush_is_one_red_line(built, tmp_path, args):
+    # Before: with the text still in the buffer when the command ended (`show 4 -f txt > FILE` on a full disk, or
+    # an export into a full device), the process ended with status 120 and "Exception ignored … OSError: [Errno
+    # 28] No space left on device" on stderr, which reads like a crash.
+    env = _cli_env(built, tmp_path, buffered=True)
+    with open("/dev/full", "w") as full:
+        done = subprocess.run(
+            [sys.executable, "-c", "from nc_interface.cli import app; app()", *args],
+            stdout=full,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            timeout=120,
+        )
+    assert done.returncode == 1
+    said = " ".join(done.stderr.split())
+    assert said.startswith("error: cannot write the standard output: No space left on device"), done.stderr
+    assert "Traceback" not in done.stderr and "Exception ignored" not in done.stderr
 
 
 @pytest.mark.parametrize("encoding", ["ascii", "cp1252"])

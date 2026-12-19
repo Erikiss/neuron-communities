@@ -48,7 +48,24 @@ from .search import SearchQuery
 from .service import NO_DETAIL_FILE, Communities, MirrorRequest
 from .upstream import CommunitiesError, NotMirrored
 
-app = typer.Typer(
+
+class _Cli(typer.Typer):
+    """The command line's app: after every command (``--help`` and a refusal too) it writes out what is still
+    in the buffer of the standard output, while it can still say how that went (:func:`_settle_stdout`)."""
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            result = super().__call__(*args, **kwargs)
+        except SystemExit as end:
+            if _settle_stdout() and not end.code:  # the command went well, its output did not
+                raise SystemExit(1) from None
+            raise
+        if _settle_stdout():
+            raise SystemExit(1)
+        return result
+
+
+app = _Cli(
     name="nc-interface",
     help="Search, read, export and mirror Goodfire's neuron communities of Llama-3.1-8B.",
     no_args_is_help=True,
@@ -161,9 +178,42 @@ def _message(exc: BaseException) -> str:
     return " ".join(text.split()) or type(exc).__name__
 
 
-def _fail(message: str, code: int = 1) -> typer.Exit:
+def _say_error(message: str) -> None:
     err.print(f"[red]error:[/red] {_esc(' '.join(message.split()))}")
+
+
+def _fail(message: str, code: int = 1) -> typer.Exit:
+    _say_error(message)
     return typer.Exit(code)
+
+
+def _settle_stdout() -> bool:
+    """Write out what is still in the buffer of the standard output at the end of a command; True if that
+    failed (the command then ends with status 1).
+
+    Into a pipe or a file the standard output is block-buffered, so a reader that stopped early (``| head``)
+    or a full disk often shows only at this flush; Python's own flush at exit would end the process with status
+    120 and an "Exception ignored ... BrokenPipeError" on stderr.  A reader gone ends the command quietly, as
+    typer ends one that is seen earlier; any other failure is one red line.  Either way the descriptor then
+    points at os.devnull, since what is left can go nowhere."""
+    stream = sys.stdout
+    stream = getattr(stream, "wrapped", stream)  # click's PacifyFlushWrapper, once typer saw the pipe close
+    try:
+        stream.flush()
+        return False
+    except (AttributeError, ValueError):  # no stream, or a closed one: nothing is left to write
+        return False
+    except OSError as exc:
+        if exc.errno != errno.EPIPE:
+            with contextlib.suppress(OSError):  # the standard error may be gone as well
+                _say_error(f"cannot write the standard output: {exc.strerror or _message(exc)}")
+    with contextlib.suppress(AttributeError, OSError, ValueError):
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, stream.fileno())
+        finally:
+            os.close(devnull)
+    return True
 
 
 #: ``-o`` names of a descriptor this process already has: ``-`` (standard output), /dev/stdin, /dev/stdout,
