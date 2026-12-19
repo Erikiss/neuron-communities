@@ -13,6 +13,7 @@ from nc_interface.mcp_server import (
     INSTRUCTIONS,
     JOB_NOTICE,
     NOTICE,
+    _as_measured,
     _budget,
     _clip,
     _fit,
@@ -195,6 +196,41 @@ def test_examples_name_a_neuron_that_a_community_contains(bare):
 def test_json_answers_are_sent_the_way_they_are_measured(mcp):
     result, text = call(mcp, "search_communities", query="Zürich")
     assert len(text) == _size(result["structuredContent"]) and "Zürich" in text  # indent 2, no \\u escapes
+
+
+def test_the_text_of_a_json_answer_is_written_as_measured_whatever_the_sdk_writes():
+    """The SDK writes the text of a tool's JSON answer in a style of its own: mcp 2.3 and older indent it by 2,
+    mcp 2.4 sends it compact.  Budgets are measured with _size, so the server writes the text itself."""
+    from mcp.types import CallToolResult, TextContent
+
+    answer = {
+        "total": 1,
+        "next_offset": None,
+        "hits": [{"id": "300302", "name": "Café in Zürich", "gamma": 64.5}],
+    }
+    measured = json.dumps(answer, ensure_ascii=False, indent=2)
+    styles = (json.dumps(answer, ensure_ascii=False, separators=(",", ":")), measured, json.dumps(answer))
+    for text in styles:  # mcp 2.4, mcp 2.3, \u escapes
+        sdk = CallToolResult.model_validate(
+            {"content": [{"type": "text", "text": text}], "structuredContent": answer}
+        )
+        sent = _as_measured(sdk).model_dump(by_alias=True, exclude_none=True)
+        assert sent["content"] == [{"type": "text", "text": measured}] and sent["structuredContent"] == answer
+        assert len(sent["content"][0]["text"]) == _size(answer)
+        # mcp 1 hands the server the pair of content blocks and structured content
+        blocks, structured = _as_measured(([TextContent(type="text", text=text)], answer))
+        assert [b.text for b in blocks] == [measured] and structured is answer
+
+    def untouched(content, structured, **more):
+        sdk = CallToolResult.model_validate({"content": content, "structuredContent": structured, **more})
+        return _as_measured(sdk) is sdk
+
+    markdown = [{"type": "text", "text": "# Plural nouns\n\n> plural"}]
+    assert untouched(markdown, {"result": "# Plural nouns\n\n> plural"})  # a Markdown answer
+    assert untouched([{"type": "text", "text": "[1, 2]"}], {"result": [1, 2]})  # text and structure differ
+    assert untouched([{"type": "text", "text": "{}"}] * 2, {})  # two blocks
+    assert untouched([{"type": "text", "text": '{"a":1}'}], {"a": 1}, isError=True)
+    assert _as_measured(None) is None and _as_measured((1, 2, 3)) == (1, 2, 3)
 
 
 # --------------------------------------------------------------------------- search

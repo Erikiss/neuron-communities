@@ -285,9 +285,61 @@ def _clip(text: str, max_chars: int) -> str:
     return (text[: max(0, max_chars - len(note))] + note)[:max_chars]
 
 
+def _dump(value: Any) -> str:
+    """``value`` as this server sends it to the model: JSON with an indent of 2 (see :func:`_as_measured`)."""
+    return json.dumps(value, ensure_ascii=False, default=str, indent=2)
+
+
 def _size(value: Any) -> int:
-    """Length of ``value`` as the MCP SDK sends it to the model (JSON with an indent of 2)."""
-    return len(json.dumps(value, ensure_ascii=False, default=str, indent=2))
+    """Length of ``value`` as this server sends it to the model (:func:`_dump`)."""
+    return len(_dump(value))
+
+
+def _as_measured(result: Any) -> Any:
+    """``result`` with the text of a JSON answer written by :func:`_dump`, as long as :func:`_size` measured it.
+
+    The SDK writes the text of a tool's answer in a style of its own, and the style changed: mcp 2.3 and older
+    indent the JSON by 2, mcp 2.4 sends it compact.  The answers are cut to their budget (``max_chars``) as
+    :func:`_size` measures them, so the text is written here, whatever the SDK.  Only an answer whose one text
+    block holds its structured content is rewritten; errors, Markdown and anything else stay as the SDK made
+    them.  ``result``: what the SDK's ``call_tool`` returns (a ``CallToolResult``; mcp 1 returns the pair of
+    content blocks and structured content).
+    """
+    if isinstance(result, tuple):
+        if len(result) != 2:
+            return result
+        content, structured = result
+        blocks = _blocks_as_measured(content, structured)
+        return result if blocks is None else (blocks, structured)
+    if getattr(result, "is_error", False) or getattr(result, "isError", False):
+        return result
+    structured = getattr(result, "structured_content", None)
+    if structured is None:
+        structured = getattr(result, "structuredContent", None)
+    blocks = _blocks_as_measured(getattr(result, "content", None), structured)
+    if blocks is None or not hasattr(result, "model_copy"):
+        return result
+    return result.model_copy(update={"content": blocks})
+
+
+def _blocks_as_measured(content: Any, structured: Any) -> list[Any] | None:
+    """The one text block of ``content`` written by :func:`_dump` when it holds ``structured``, else None."""
+    if not isinstance(structured, dict) or not isinstance(content, (list, tuple)) or len(content) != 1:
+        return None
+    block = content[0]
+    text = getattr(block, "text", None)
+    if (
+        getattr(block, "type", None) != "text"
+        or not isinstance(text, str)
+        or not hasattr(block, "model_copy")
+    ):
+        return None
+    try:
+        if json.loads(text) != structured:
+            return None
+    except ValueError:  # not JSON: a text of its own
+        return None
+    return [block.model_copy(update={"text": _dump(structured)})]
 
 
 def _cut(text: str, limit: int) -> str:
@@ -656,8 +708,9 @@ def _sections(value: str | None, default: str) -> list[str] | None:
 
 
 class _Server(MCPServer):
-    """The SDK's server, except that a call naming an argument the tool does not take is refused, and an
-    argument of the wrong type is named in one line.
+    """The SDK's server, except that a call naming an argument the tool does not take is refused, an argument
+    of the wrong type is named in one line, and a JSON answer is sent as long as it was measured
+    (:func:`_as_measured`).
 
     The SDK drops unknown arguments silently: ``mirror_communities(all=true, topp=2)`` would mirror
     everything instead of telling the model about its typo.  And it checks the types of the arguments before
@@ -674,11 +727,12 @@ class _Server(MCPServer):
                 f"it takes {', '.join(known) if known else 'no arguments'}"
             )
         try:
-            return await super().call_tool(name, arguments, *args, **kwargs)
+            result = await super().call_tool(name, arguments, *args, **kwargs)
         except ToolError as exc:
             if isinstance(exc.__cause__, ValidationError):  # the SDK's check of the arguments
                 raise ToolError(_message(exc.__cause__)) from exc.__cause__
             raise
+        return _as_measured(result)
 
 
 def build_server(nc: Communities) -> MCPServer:
@@ -695,6 +749,10 @@ def build_server(nc: Communities) -> MCPServer:
         except (TypeError, ValueError):  # older SDKs lack one of the arguments
             continue
     assert server is not None
+    # mcp 1 takes no version; its server would then introduce itself with the SDK's version.
+    lowlevel = getattr(server, "_mcp_server", None)
+    if lowlevel is not None and not getattr(lowlevel, "version", None):
+        lowlevel.version = __version__
     settings = nc.settings
     local = nc.is_local
     #: The closing sentence of every answer that carries release text, for the release this process serves.
