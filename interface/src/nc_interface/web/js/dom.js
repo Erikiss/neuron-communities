@@ -7,7 +7,7 @@ import { getLang } from './i18n.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-/** Create an element.  `attrs` keys: class, dataset, style (object), on<event>, any attribute. */
+/** Create an element.  `attrs` keys: class, dataset, style (see setStyle), on<event>, any attribute. */
 export function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
   setAttrs(el, attrs);
@@ -23,11 +23,30 @@ export function svg(tag, attrs, ...children) {
       if (v == null || v === false) continue;
       if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
       else if (k === 'dataset') Object.assign(el.dataset, v);
+      else if (k === 'style') setStyle(el, v);
       else el.setAttribute(k, v === true ? '' : String(v));
     }
   }
   append(el, children);
   return el;
+}
+
+/**
+ * Inline style, always through the CSSOM (el.style), never as a style attribute: the page's
+ * Content-Security-Policy (style-src 'self') refuses style attributes, whether in markup or set
+ * with setAttribute, but not the CSSOM.  `v`: { property: value } (camelCase, hyphenated or a
+ * custom property --x) or a string of declarations.
+ */
+function setStyle(el, v) {
+  if (typeof v !== 'object') {
+    el.style.cssText = String(v);
+    return;
+  }
+  for (const [sk, sv] of Object.entries(v)) {
+    if (sv == null) continue;
+    if (sk.includes('-')) el.style.setProperty(sk, String(sv));
+    else el.style[sk] = sv;
+  }
 }
 
 function setAttrs(el, attrs) {
@@ -37,13 +56,8 @@ function setAttrs(el, attrs) {
     if (k === 'class') el.className = Array.isArray(v) ? v.filter(Boolean).join(' ') : v;
     else if (k === 'dataset') {
       for (const [dk, dv] of Object.entries(v)) if (dv != null) el.dataset[dk] = dv;
-    } else if (k === 'style' && typeof v === 'object') {
-      for (const [sk, sv] of Object.entries(v)) {
-        if (sv == null) continue;
-        if (sk.startsWith('--')) el.style.setProperty(sk, sv);
-        else el.style[sk] = sv;
-      }
-    } else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
+    } else if (k === 'style') setStyle(el, v);
+    else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
     else if (k === 'value' || k === 'checked' || k === 'disabled' || k === 'selected') el[k] = v;
     else if (k === 'htmlFor') el.htmlFor = v;
     else el.setAttribute(k, v === true ? '' : String(v));

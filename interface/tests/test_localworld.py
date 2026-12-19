@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import types
 from pathlib import Path
@@ -139,6 +140,44 @@ def test_a_broken_link_in_the_dataset_is_not_used(fixture_root, tmp_path):
     chunk.symlink_to(tmp_path / "gone.safetensors")
     with pytest.raises(lw.BuildError, match="broken links"):
         build(copy / "world", tmp_path / "out")
+
+
+def combined_copy(fixture_root: Path, tmp_path: Path, docs_recorded: bool) -> Path:
+    """A combined world whose own dataset is gone: read from its corpora a (cut to 4 documents) and b."""
+    copy = tmp_path / "comb"
+    shutil.copytree(fixture_root, copy, symlinks=True)
+    shutil.copytree(copy / "tokens", copy / "tokB")
+    shutil.move(str(copy / "tokens"), str(copy / "tokA"))
+    con = sqlite3.connect(str(copy / "tokA" / "index.sqlite"))
+    con.execute("DELETE FROM sequence_locations WHERE rowid > 4")
+    con.commit()
+    con.close()
+    meta = json.loads((copy / "world" / "meta.json").read_text())
+    meta["dataset"] = "tokC"  # the directory of links `combine` made: not here
+    meta["sources"] = {
+        tag: {
+            "dataset": f"tok{tag.upper()}",
+            "row_offset": offset,
+            **({"n_docs": 40} if docs_recorded else {}),
+        }
+        for tag, offset in (("a", 0), ("b", 40))
+    }
+    (copy / "world" / "meta.json").write_text(json.dumps(meta))
+    return copy
+
+
+def test_a_corpus_of_another_size_is_not_the_one_of_the_world(fixture_root, tmp_path):
+    # `combine` records each corpus's size: a corpus of 4 documents is not the one of 40 the world was made of
+    copy = combined_copy(fixture_root, tmp_path, docs_recorded=True)
+    with pytest.raises(lw.BuildError, match="4 documents, but the world's corpus had 40"):
+        build(copy / "world", tmp_path / "out")
+    # without the record, the first row the corpus lacks says the same (not an IndexError)
+    copy = combined_copy(fixture_root, tmp_path / "unrecorded", docs_recorded=False)
+    with pytest.raises(
+        lw.BuildError, match=r"lies beyond corpus 1 of 2, which has 4 documents from row 0: it is not"
+    ):
+        build(copy / "world", tmp_path / "out")
+    assert not (tmp_path / "out").exists()
 
 
 def test_missing_world_files_are_named(fixture_root, tmp_path):
@@ -386,6 +425,59 @@ def test_without_the_tokenizers_package_the_error_says_what_to_install(
         build(world, tmp_path / "out", tokenizer=tmp_path)
 
 
+class _TokenizerWithout1xDecode:
+    """Stands in for ``tokenizers.Tokenizer`` of tokenizers 1.0, which has no ``decode``."""
+
+    @classmethod
+    def from_file(cls, path: str) -> _TokenizerWithout1xDecode:
+        return cls()
+
+
+def test_a_tokenizers_version_without_decode_is_one_line_before_any_data_is_read(
+    world, fixture_root, tmp_path, monkeypatch
+):
+    # Before: tokenizers 1.0 (which pip picks on Python 3.11+ for "tokenizers>=0.15") was accepted, the build
+    # read the whole world and died at the first prompt with "AttributeError: ... no attribute 'decode'".
+    monkeypatch.setitem(sys.modules, "tokenizers", types.SimpleNamespace(Tokenizer=_TokenizerWithout1xDecode))
+    read: list[str] = []
+    with pytest.raises(lw.BuildError, match=r"no Tokenizer\.decode; pip install 'tokenizers>=0\.15,<1'"):
+        build(
+            world, tmp_path / "out", tokenizer=fixture_root / "tokenizer.json",
+            progress=lambda stage, done, total: read.append(stage),
+        )  # fmt: skip
+    assert read == [] and not (tmp_path / "out").exists()
+    result = runner.invoke(
+        app,
+        ["local", "build", "--world", str(world), "--out", str(tmp_path / "cli"), "--tokenizer",
+         str(fixture_root / "tokenizer.json"), "--geometry", GEOMETRY],
+        catch_exceptions=False,
+    )  # fmt: skip
+    assert result.exit_code == 1 and "Traceback" not in result.output
+    assert "pip install 'tokenizers>=0.15,<1'" in " ".join(result.stderr.split())
+
+
+def test_without_tokenizers_the_hint_names_a_version_with_the_api_of_0x(
+    world, fixture_root, tmp_path, monkeypatch
+):
+    # Before: "(or pip install tokenizers)", which gives tokenizers 1.0 on Python 3.11 and later, and the next
+    # build stops at once asking for 'tokenizers>=0.15,<1'; the help of --tokenizer did not say 0.x either.
+    monkeypatch.setitem(sys.modules, "tokenizers", None)  # not installed
+    with pytest.raises(lw.BuildError) as raised:
+        build(world, tmp_path / "out", tokenizer=fixture_root / "tokenizer.json")
+    said = str(raised.value)
+    assert "pip install 'neuron-communities-interface[local]'" in said
+    assert "(or pip install 'tokenizers>=0.15,<1'" in said and "pip install tokenizers)" not in said
+    shown = " ".join(runner.invoke(app, ["local", "build", "--help"], env={"COLUMNS": "200"}).output.split())
+    assert "needs the package tokenizers 0.x (pip install 'tokenizers>=0.15,<1')" in shown
+
+
+def test_every_extra_keeps_tokenizers_below_1():
+    # tokenizers 1.0 has another API; "tokenizers>=0.15" alone let pip pick it on Python 3.11 and later
+    pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text("utf-8")
+    pins = [line.strip() for line in pyproject.splitlines() if line.strip().startswith('"tokenizers')]
+    assert len(pins) == 3 and all(pin == '"tokenizers>=0.15,<1",' for pin in pins), pins
+
+
 def test_a_real_tokenizer(world, tmp_path):
     tokenizers = pytest.importorskip("tokenizers")
     from tokenizers.models import WordLevel
@@ -452,6 +544,8 @@ def test_labels_are_merged(world, tmp_path):
         ({"4": {"name": "", "class": "grammar", "description": ""}}, "name"),
         ({"4": {"name": "x" * 201, "class": "grammar", "description": ""}}, "200 characters"),
         ({"4": {"name": "a\x07b", "class": "grammar", "description": ""}}, "one line"),
+        ({"4": {"name": "a\x9db", "class": "grammar", "description": ""}}, "one line"),  # C1: OSC
+        ({"4": {"name": "x", "class": "grammar", "description": "a\x90b"}}, "no control characters"),  # DCS
         ({"4": {"name": "x", "class": "grammar", "description": "y" * 4001}}, "4000 characters"),
         ({"4": {"name": "x", "class": "grammar"}}, "missing description"),
         (
@@ -478,8 +572,11 @@ def test_force_replaces_only_a_local_release(world, tmp_path, monkeypatch):
     with pytest.raises(lw.BuildError, match="--force"):
         build(world, out)
     (out / "stray.txt").write_text("left from before")
+    with pytest.raises(lw.BuildError, match=r"holds more than a local release \(stray.txt\)"):
+        build(world, out, force=True, max_prompts=1)
+    assert (out / "stray.txt").read_text() == "left from before"  # --force never deletes it
+    (out / "stray.txt").unlink()
     build(world, out, force=True, max_prompts=1)
-    assert not (out / "stray.txt").exists()
     assert load(out)[2]["filters"]["max_prompts"] == 1
     assert not [p for p in tmp_path.iterdir() if p.name.startswith(".out.")]  # no staging left behind
     other = tmp_path / "home"
@@ -500,6 +597,260 @@ def test_force_replaces_only_a_local_release(world, tmp_path, monkeypatch):
         build(world, link, force=True)
 
 
+def test_force_keeps_what_is_not_part_of_the_release(world, tmp_path):
+    out = tmp_path / "out"
+    build(world, out)
+    labels = write_labels(
+        out / "labels.json", {"0": {"name": "mine", "class": "topic", "description": "only here"}}
+    )
+    with pytest.raises(lw.BuildError, match="would replace the --labels file"):
+        build(world, out, labels=labels, force=True)
+    (out / "analysis").mkdir()
+    (out / "analysis" / "run1.csv").write_text("x")
+    (out / "communities" / "notes.txt").write_text("y")
+    with pytest.raises(
+        lw.BuildError, match=r"\(analysis/, labels.json, communities/notes.txt\); --force replaces"
+    ):
+        build(world, out, force=True)
+    assert labels.is_file() and (out / "analysis" / "run1.csv").is_file()
+    assert (out / "communities" / "notes.txt").is_file() and (out / "index.json").is_file()
+    with pytest.raises(lw.BuildError, match="would replace the --tokenizer"):
+        build(world, out, tokenizer=out / "tokenizer.json", force=True)
+
+
+@pytest.mark.parametrize("start", ["a release", "missing", "empty"])
+def test_a_file_saved_into_out_during_the_build_is_never_deleted(world, tmp_path, start):
+    # Before: --out was checked only before the build; the swap moved everything in it aside and deleted it.
+    out = tmp_path / "out"
+    if start == "a release":
+        build(world, out)
+    elif start == "empty":
+        out.mkdir()
+
+    def save_notes(stage: str, done: int, total: int) -> None:
+        if not (out / "NOTES.md").exists():  # after the check of --out, while the build runs
+            out.mkdir(exist_ok=True)
+            (out / "NOTES.md").write_text("mine")
+
+    with pytest.raises(
+        lw.BuildError, match=r"changed while the release was built: it now holds NOTES\.md"
+    ) as raised:
+        build(world, out, force=True, progress=save_notes)
+    assert (out / "NOTES.md").read_text() == "mine"
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".out.")]  # no staging left behind
+    if start == "a release":
+        assert load(out)[2]["format"] == lw.LOCAL_FORMAT  # the previous release is still there
+    # Before: the finished release was deleted with the staging, and the build had to run again.
+    kept = tmp_path / f"out.built-{os.getpid()}"
+    assert f"the release that was built is kept, checked and whole, in {kept}:" in str(raised.value)
+    assert lw.check_release(kept)["ok"] and load(kept)[2]["format"] == lw.LOCAL_FORMAT
+
+
+def test_a_kept_release_moved_in_as_the_message_says_is_whole_and_one_of_two_builds_is_found(world, tmp_path):
+    # Before: "move its files into --out by hand": `mv KEPT/* OUT/` moved index.json and local-release.json and
+    # failed on communities/, and `local check` passed the release of two builds it left (the list showed the
+    # new names, every community the old detail).
+    out = tmp_path / "out"
+    build(world, out)
+    labels = write_labels(
+        tmp_path / "labels.json", {"0": {"name": "new name 0", "class": "topic", "description": "new"}}
+    )
+
+    def save_notes(stage: str, done: int, total: int) -> None:
+        if not (out / "NOTES.md").exists():
+            (out / "NOTES.md").write_text("mine")
+
+    with pytest.raises(lw.BuildError) as raised:
+        build(world, out, labels=labels, force=True, progress=save_notes)
+    kept = tmp_path / f"out.built-{os.getpid()}"
+    assert str(raised.value).endswith(
+        f"the release that was built is kept, checked and whole, in {kept}: serve it from there (communities "
+        f"--local {kept} serve), or put it into --out yourself: remove the previous release from --out "
+        "(local-release.json first, then index.json and communities/), then move communities/ and index.json "
+        f"from {kept} into --out, and local-release.json last; or build again"
+    )
+    (out / "NOTES.md").rename(tmp_path / "NOTES.md")
+    # What `mv KEPT/* OUT/` leaves when it fails on communities/: the new index and manifest, the old details.
+    mixed = tmp_path / "mixed"
+    shutil.copytree(out, mixed)
+    for name in ("index.json", lw.MANIFEST_FILE):
+        shutil.copy2(kept / name, mixed / name)
+    report = check_release(mixed)
+    assert not report["ok"] and report["problems"] == [
+        "communities/0.json and its entry in index.json differ in name and class: files of two builds (a release "
+        "moves into a directory whole: index.json, communities/ and local-release.json together)"
+    ]
+    # The steps the message names give the new release, whole.
+    for name in (lw.MANIFEST_FILE, "index.json"):
+        (out / name).unlink()
+    shutil.rmtree(out / "communities")
+    for name in ("communities", "index.json", lw.MANIFEST_FILE):
+        os.rename(kept / name, out / name)
+    assert check_release(out)["ok"] and load(out)[1]["0"]["name"] == "new name 0"
+
+
+def test_a_release_another_build_wrote_meanwhile_needs_force_as_at_the_start(world, tmp_path):
+    # Before: a build without --force into an empty --out replaced a release that another build wrote there
+    # while it ran; the same command started a moment later refused with "give --force".
+    out = tmp_path / "out"
+    out.mkdir()
+    build(world, tmp_path / "other", name="first")
+
+    def other_build(stage: str, done: int, total: int) -> None:  # another process's build finishes meanwhile
+        if stage == "writing" and not (out / lw.MANIFEST_FILE).exists():
+            shutil.copytree(tmp_path / "other", out, dirs_exist_ok=True)
+
+    with pytest.raises(lw.BuildError, match=r"is not empty any more \(another build wrote into it") as raised:
+        build(world, out, name="second", progress=other_build)
+    assert "give --force to replace the local release in it" in str(raised.value)
+    assert load(out)[2]["name"] == "first"  # the other build's release stays
+    kept = tmp_path / f"out.built-{os.getpid()}"
+    assert load(kept)[2]["name"] == "second" and str(kept) in str(raised.value)
+    with pytest.raises(lw.BuildError, match="is not empty; give --force"):
+        build(world, out, name="third")
+    build(world, out, name="third", force=True)  # with --force, as asked
+    assert load(out)[2]["name"] == "third"
+
+
+def test_files_an_operating_system_writes_into_out_never_stop_a_build(world, tmp_path):
+    # Opening --out in Finder while the build runs writes a .DS_Store there: before, that stopped the build at
+    # the swap and deleted the finished release.
+    out = tmp_path / "out"
+    build(world, out)
+
+    def finder(stage: str, done: int, total: int) -> None:
+        (out / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
+        (out / "communities" / "Thumbs.db").write_bytes(b"x")
+
+    build(world, out, name="again", force=True, progress=finder)
+    assert load(out)[2]["name"] == "again" and lw.check_release(out)["ok"]
+    assert not [p for p in tmp_path.iterdir() if p.name != "out"]  # nothing left beside --out
+    (out.parent / "fresh").mkdir()
+    (out.parent / "fresh" / ".DS_Store").write_bytes(b"x")  # an "empty" folder Finder has shown
+    build(world, out.parent / "fresh", name="fresh")
+    assert load(out.parent / "fresh")[2]["name"] == "fresh"
+
+
+def test_the_next_token_is_kept_without_a_continuation(world, tmp_path):
+    build(world, tmp_path / "two", continuation=2)
+    build(world, tmp_path / "none", continuation=0)
+
+    def targets(out: Path) -> dict[tuple[str, str], str]:
+        return {(cid, p["id"]): p["x"] for cid, d in load(out)[1].items() for p in d["prompts"]}
+
+    none = targets(tmp_path / "none")
+    assert none == targets(tmp_path / "two") and sum(bool(x) for x in none.values()) > len(none) // 2
+    assert not any("f" in p for d in load(tmp_path / "none")[1].values() for p in d["prompts"])
+    assert all(e["example"]["next"] for e in load(tmp_path / "none")[0]["communities"] if e.get("example"))
+
+
+def sp_decode(ids: list[int]) -> str:
+    """A decoder of the SentencePiece kind (Llama-2, Mistral): it strips the leading space of what it decodes."""
+    return toy_decode(ids).removeprefix(" ")
+
+
+def test_a_word_start_keeps_its_space_after_the_context(world, fixture_root, tmp_path):
+    build(world, tmp_path / "out", decoder=lw.Decoder(sp_decode, VOCAB), continuation=2)
+    _, details, _ = load(tmp_path / "out")
+    with np.load(world / "dedup_kept.npz") as z:
+        kept = z["kept"]
+    with np.load(world / "manifest.npz") as z:
+        row_index, position = z["row_index"], z["position"]
+    store = lw.TokenStore([(0, fixture_root / "tokens")])
+    checked = 0
+    try:
+        for d in details.values():
+            for p in d["prompts"]:
+                mi = kept[int(p["id"][1:])]
+                doc = store.doc(int(row_index[mi]))
+                pos = int(position[mi])
+                if pos + 1 >= len(doc):
+                    continue
+                # " w12", not "w12": the token starts a word, as it does in the text
+                assert p["x"] == piece(int(doc[pos + 1])) and p["x"].startswith(" ")
+                assert p["f"] == toy_decode(doc[pos + 1 : pos + 3].tolist())
+                checked += 1
+    finally:
+        store.close()
+    assert checked > 10
+
+
+def _byte_decode(ids: list[int]) -> str:
+    """A byte-level decoder (each id one byte, as GPT-2/Llama-3 tokenizers without merges): pieces of a
+    character read as U+FFFD, as ``String::from_utf8_lossy`` in the tokenizers package makes them."""
+    return bytes(ids).decode("utf-8", errors="replace")
+
+
+def test_a_character_split_between_context_and_target_is_no_end_of_the_document():
+    # Before: decode(tail) and decode(tail + next) both ended in one U+FFFD, so the target was "": every
+    # surface showed "end of the document" although the text went on.
+    data = list("the ratio \U0001f600 of".encode())
+    start = data.index(0xF0)
+    for t in range(start, start + 3):  # the context ends inside the emoji (after its 1st, 2nd, 3rd byte)
+        tail, nxt, after = data[: t + 1], data[t + 1 : t + 2], data[t + 1 : t + 5]
+        target = lw._decode_after(tail, nxt, _byte_decode)
+        cont = lw._decode_after(tail, after, _byte_decode)
+        assert target == "\ufffd" and cont.startswith("\ufffd"), (t, target, cont)
+    # a whole character after the context still keeps what the context's text leads into
+    end = start + 3
+    assert lw._decode_after(data[: end + 1], data[end + 1 : end + 2], _byte_decode) == " "
+
+
+def test_a_byte_level_tokenizer_splitting_a_character(tmp_path):
+    tokenizers = pytest.importorskip("tokenizers")
+    from tokenizers import decoders, models, pre_tokenizers
+
+    alphabet = pre_tokenizers.ByteLevel.alphabet()
+    tok = tokenizers.Tokenizer(models.BPE({c: i for i, c in enumerate(sorted(alphabet))}, []))
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    tok.save(str(tmp_path / "tokenizer.json"))
+    decoder = lw.load_tokenizer(tmp_path / "tokenizer.json")
+    ids = tok.encode("the ratio \U0001f600 of").ids
+    assert decoder.decode(ids) == "the ratio \U0001f600 of" and len(ids) == len("the ratio  of") + 4
+    start = len("the ratio ")
+    for t in range(start, start + 3):
+        tail, nxt = ids[: t + 1], ids[t + 1 : t + 2]
+        assert lw._decode_after(tail, nxt, decoder.decode) == "\ufffd", t
+        assert lw._decode_after(tail, ids[t + 1 :], decoder.decode).startswith("\ufffd"), t
+
+
+def test_a_replacement_character_of_the_text_keeps_the_next_word_start_space():
+    # Before: a context that ended in a "�" of its own (mojibake, common in web text) was taken for a split
+    # character, so the next tokens were decoded alone, and a SentencePiece word start lost its space ("the").
+    pieces = ["▁ratio", "▁\ufffd", "▁the", "▁cat"]
+
+    def sp(ids: list[int]) -> str:  # the SentencePiece kind: Metaspace, and the leading space stripped
+        return "".join(pieces[i] for i in ids).replace("▁", " ").removeprefix(" ")
+
+    assert lw._decode_after([0, 1], [2], sp) == " the" and lw._decode_after([0, 1], [2, 3], sp) == " the cat"
+    # Byte level: the same "�" (EF BF BD) split between context and target is still a piece of a character
+    # ("�" for each piece, as in Goodfire's release); after all of it, the target is the text that follows.
+    data = list("ratio \ufffd the".encode())
+    start = data.index(0xEF)
+    assert lw._decode_after(data[: start + 1], data[start + 1 :], _byte_decode) == "\ufffd\ufffd the"
+    assert lw._decode_after(data[: start + 2], data[start + 2 :], _byte_decode) == "\ufffd the"
+    assert lw._decode_after(data[: start + 3], data[start + 3 :], _byte_decode) == " the"
+
+
+def test_a_llama2_style_tokenizer_after_a_replacement_character_of_the_text(tmp_path):
+    tokenizers = pytest.importorskip("tokenizers")
+    from tokenizers import decoders, models
+
+    vocab = {"<unk>": 0, "▁ratio": 1, "▁\ufffd": 2, "▁the": 3, "▁cat": 4, "<0xE2>": 5}
+    tok = tokenizers.Tokenizer(models.BPE(vocab, [], unk_token="<unk>", byte_fallback=True))
+    # Llama-2's decoder chain: "▁" to a space, bytes back to text, the leading space of the text stripped
+    tok.decoder = decoders.Sequence(
+        [decoders.Replace("▁", " "), decoders.ByteFallback(), decoders.Fuse(), decoders.Strip(" ", 1, 0)]
+    )
+    tok.save(str(tmp_path / "tokenizer.json"))
+    decoder = lw.load_tokenizer(tmp_path / "tokenizer.json")
+    ids = [1, 2, 3, 4]
+    assert decoder.decode(ids) == "ratio \ufffd the cat" and decoder.decode([3]) == "the"
+    assert lw._decode_after(ids[:2], ids[2:3], decoder.decode) == " the"
+    assert lw._decode_after(ids[:2], ids[2:], decoder.decode) == " the cat"
+
+
 def test_a_failed_build_leaves_the_previous_release(world, tmp_path, monkeypatch):
     out = tmp_path / "out"
     build(world, out)
@@ -516,19 +867,42 @@ def test_a_failed_build_leaves_the_previous_release(world, tmp_path, monkeypatch
     assert not [p for p in tmp_path.iterdir() if p.name.startswith(".out.")]
     monkeypatch.setattr(lw, "check_release", real_check)
 
-    # the new release cannot be moved into place: the previous one is put back
+    # the new release cannot be moved into place (its manifest, the last part): the previous one is put back
     real_rename = os.rename
+    manifest = (out / lw.MANIFEST_FILE).read_bytes()
 
     def rename(src, dst):
-        if Path(src).name.startswith(".out.building-"):
+        if Path(src).parent.name.startswith(".out.building-") and Path(src).name == lw.MANIFEST_FILE:
             raise OSError("cross-device link")
         real_rename(src, dst)
 
     monkeypatch.setattr(lw.os, "rename", rename)
     with pytest.raises(OSError, match="cross-device"):
         build(world, out, force=True, max_prompts=1)
-    assert (out / "index.json").read_bytes() == before
+    assert (out / "index.json").read_bytes() == before and (out / lw.MANIFEST_FILE).read_bytes() == manifest
+    assert sorted(p.name for p in out.iterdir()) == ["communities", "index.json", lw.MANIFEST_FILE]
     assert not [p for p in tmp_path.iterdir() if p.name.startswith(".out.")]
+
+
+def test_dot_names_the_working_directory(world, tmp_path, monkeypatch):
+    # --world . : its span-local world and the release name come from the directory's own path
+    monkeypatch.chdir(world)
+    args = ["local", "build", "--world", ".", "--geometry", GEOMETRY, "--gammas", "all", "--min-prompts", "1"]
+    result = runner.invoke(app, [*args, "--out", str(tmp_path / "from_dot")], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    assert load(tmp_path / "from_dot")[2]["name"] == lw.default_name(world)
+    # --out . : the release lands in the working directory, which stays the same directory, so that a
+    # shell standing in it sees the release (also when --force replaces it)
+    here = tmp_path / "here"
+    here.mkdir()
+    monkeypatch.chdir(here)
+    inode = os.stat(".").st_ino
+    assert build(world, Path(".")).out == here
+    assert Path("index.json").is_file() and os.stat(".").st_ino == inode
+    build(world, Path("."), force=True, max_prompts=1)
+    assert load(here)[2]["filters"]["max_prompts"] == 1
+    assert Path("index.json").is_file() and os.stat(".").st_ino == inode
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".here.")]
 
 
 def test_names(world, tmp_path):

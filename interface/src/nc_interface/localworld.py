@@ -64,7 +64,7 @@ from typing import Any
 import numpy as np
 
 from . import __version__
-from .local import LOCAL_FORMAT, MANIFEST_FILE, NAME_RE, check_release
+from .local import CONTROL_LINE, CONTROL_TEXT, LOCAL_FORMAT, MANIFEST_FILE, NAME_RE, check_release
 from .models import TAU_LAYER, TAU_NEC, TAU_SUFF, UNLABELLED, UNLABELLED_NAME, as_gamma, fmt_gamma
 
 # --------------------------------------------------------------------------- constants
@@ -126,8 +126,8 @@ CLASS_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 MAX_NAME_CHARS = 200
 MAX_DESCRIPTION_CHARS = 4000
 MAX_LABELS_BYTES = 32 * 1024 * 1024
-_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-_CONTROL_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # a description may have \t \n \r
+_CONTROL = CONTROL_LINE  # C0, DEL and C1: no terminal control code in a label
+_CONTROL_TEXT = CONTROL_TEXT  # the same, but a description may have \t \n \r
 
 
 class BuildError(ValueError):
@@ -414,9 +414,17 @@ class TokenStore:
 
     def doc(self, row: int) -> np.ndarray:
         i = bisect.bisect_right(self._offsets, row) - 1
-        if i < 0:
-            raise IndexError(row)
-        off, site_dir, loc = self._segs[i]
+        off, site_dir, loc = self._segs[max(i, 0)]
+        if i < 0 or row - off >= loc.count:
+            # A row the corpus does not have: a corpus of another (or a cut) dataset, not a damaged index.
+            where = (
+                f"beyond corpus {i + 1} of {len(self._segs)}, which has {loc.count:,} documents from row {off:,}"
+                if i >= 0
+                else f"before its first corpus, which starts at row {off:,}"
+            )
+            raise BuildError(
+                f"document row {row:,} lies {where}: it is not the dataset of this world (--dataset-root)"
+            )
         cid, o, n = loc.get(row - off)
         key = (i, cid)
         chunk = self._chunks.get(key)
@@ -487,11 +495,13 @@ def resolve_dataset(
     bases = [b for b in (dataset_root, Path.cwd(), world_abs, *world_abs.parents) if b is not None]
     tried: list[str] = []
 
-    def find(recorded: Any, extra: Sequence[Path] = ()) -> Path | None:
+    def find(recorded: Any, extra: Sequence[Path] = (), docs: int | None = None) -> Path | None:
         if not isinstance(recorded, str) or not recorded.strip():
             return None
         for place in _places(recorded, [*extra, *bases]):
             problem = _dataset_problem(place)
+            if problem is None and docs is not None:
+                problem = _documents_problem(place, docs)
             if problem is None:
                 return place
             if place.exists():
@@ -510,12 +520,14 @@ def resolve_dataset(
             if not isinstance(src, dict):
                 break
             offset = _int(src, "row_offset", "dataset_row_offset")
-            ds = find(src.get("dataset")) if src.get("dataset") else None
+            # The size `combine` recorded: a corpus of another size is another corpus.
+            docs = _int(src, "n_docs") or None
+            ds = find(src.get("dataset"), docs=docs) if src.get("dataset") else None
             if ds is None and isinstance(src.get("manifest"), str):
                 for place in _places(src["manifest"], bases):
                     if (place / "meta.json").is_file():
                         sub = _read_json(place / "meta.json")
-                        ds = find(sub.get("dataset") if isinstance(sub, dict) else None, [place])
+                        ds = find(sub.get("dataset") if isinstance(sub, dict) else None, [place], docs)
                         break
             if ds is None:
                 tried.append(f"corpus {tag!r}: not found")
@@ -533,6 +545,18 @@ def resolve_dataset(
         f"below the working directory, the world or its parent directories.{found_text} Give the directory "
         "the pipeline ran in (or the one holding the dataset): --dataset-root DIR"
     )
+
+
+def _documents_problem(ds: Path, expected: int) -> str | None:
+    """Why the dataset ``ds`` is not the corpus of ``expected`` documents a combined world recorded."""
+    try:
+        loc = _Locations(ds)
+    except BuildError as exc:
+        return str(exc)
+    loc.close()
+    if loc.count == expected:
+        return None
+    return f"{loc.count:,} documents, but the world's corpus had {expected:,}"
 
 
 def _int(src: Any, *keys: str) -> int:
@@ -568,17 +592,40 @@ def load_tokenizer(path: str | os.PathLike[str]) -> Decoder:
     except ImportError:
         raise BuildError(
             "--tokenizer needs the package 'tokenizers': pip install 'neuron-communities-interface[local]' "
-            "(or pip install tokenizers); without --tokenizer the prompts show token ids"
+            "(or pip install 'tokenizers>=0.15,<1': tokenizers 1.0 has another API); without --tokenizer the "
+            "prompts show token ids"
         ) from None
     try:
         tok = Tokenizer.from_file(str(file))
     except Exception as exc:  # noqa: BLE001 - the package raises its own exception types
         raise BuildError(f"{file} cannot be read as a tokenizer: {exc}") from None
+    # Checked before any data is read: tokenizers 1.0 has another API (no Tokenizer.decode).
+    decode = getattr(tok, "decode", None)
+    problem = None if callable(decode) else "it has no Tokenizer.decode"
+    if problem is None:
+        try:
+            decode([], skip_special_tokens=True)
+        except Exception as exc:  # noqa: BLE001 - the package raises its own exception types
+            problem = f"Tokenizer.decode fails ({exc})"
+    if problem is not None:
+        raise BuildError(
+            f"--tokenizer needs the API of tokenizers 0.x, but the installed version "
+            f"{_installed_version('tokenizers')} differs: {problem}; pip install 'tokenizers>=0.15,<1'"
+        )
     try:
         size = int(tok.get_vocab_size(with_added_tokens=True))
     except Exception:  # noqa: BLE001
         size = None
-    return Decoder(lambda ids: tok.decode(ids, skip_special_tokens=True), size)
+    return Decoder(lambda ids: decode(ids, skip_special_tokens=True), size)
+
+
+def _installed_version(package: str) -> str:
+    try:
+        from importlib.metadata import version
+
+        return version(package)
+    except Exception:  # noqa: BLE001 - not installed as a distribution (a stand-in in a test)
+        return "?"
 
 
 def _ids_text(ids: Sequence[int], limit: int = CONTEXT_CHARS) -> tuple[str, bool]:
@@ -612,6 +659,33 @@ def _context_text(
         if k >= n:
             return text, False
         k *= 2
+
+
+#: Tokens of the context that the target and the continuation are decoded after.
+_TAIL_TOKENS = 64
+
+
+def _decode_after(tail: list[int], ids: list[int], decode: Callable[[list[int]], str]) -> str:
+    """The text of ``ids`` as it reads after the context ``tail``.
+
+    Decoded on their own, tokenizers of the SentencePiece kind (Llama-2, Mistral: Metaspace and a decoder
+    that strips a leading space) drop the space of a word-start token, so ``▁the`` would read ``the``;
+    decoded after the context it keeps it, also after a ``�`` that the text itself has.  Where the context
+    ends inside a character (byte-level BPE, as Llama-3's, splits one into several tokens: the ids then
+    continue it, and decoded alone they start with ``�``) or its text is no prefix of the longer text, the
+    ids are decoded on their own: ``�`` for a piece of a character, as in Goodfire's release, never an empty
+    text (which every surface shows as the end of the document).
+    """
+    base = decode(tail)
+    whole = decode(tail + ids)
+    if whole.startswith(base) and len(whole) > len(base):
+        if base.endswith("\ufffd"):
+            # The context's last "�" is the text's own, or the start of a character the ids go on with
+            alone = decode(ids)
+            if alone.startswith("\ufffd"):
+                return alone
+        return whole[len(base) :]
+    return decode(ids)
 
 
 # --------------------------------------------------------------------------- geometry
@@ -1005,32 +1079,123 @@ def _required(world: Path, spanlocal: Path) -> None:
         )
 
 
-def _check_out(out: Path, force: bool, inputs: Sequence[Path]) -> None:
+#: What a local release directory holds: ``--force`` replaces that and nothing else.
+_RELEASE_ENTRIES = frozenset({"index.json", "communities", MANIFEST_FILE})
+#: Files an operating system writes into a folder it shows (Finder, Explorer): they go with a previous release
+#: like its own files and never stop a build (opening --out while the build runs would otherwise do that).
+_OS_METADATA = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
+_DETAIL_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.json")
+
+
+def _check_out(out: Path, force: bool, inputs: Sequence[tuple[str, Path | None]]) -> None:
+    """``out`` may be written: missing, empty, or (with ``force``) a local release and nothing else.
+
+    ``inputs`` (what, path) are what the build reads; none of them may lie in ``out``, which the build
+    replaces as a whole.
+    """
     if out.is_symlink():
         raise BuildError(f"--out {out} is a symbolic link; give the directory itself")
     resolved = out.resolve()
-    for d in inputs:
+    for what, d in inputs:
+        if d is None:
+            continue
         r = d.resolve()
         if resolved == r or resolved in r.parents:
-            raise BuildError(f"--out {out} would replace the world it is built from")
+            raise BuildError(f"--out {out} would replace {what} ({d}); give an --out outside it")
     if not out.exists():
         return
     if not out.is_dir():
         raise BuildError(f"--out {out} is a file")
-    if not any(out.iterdir()):
+    if not _holds_anything(out):
         return
     if not force:
         raise BuildError(f"--out {out} is not empty; give --force to replace the local release in it")
-    manifest = out / MANIFEST_FILE
-    try:
-        ok = manifest.is_file() and _read_json(manifest).get("format") == LOCAL_FORMAT
-    except (BuildError, AttributeError):
-        ok = False
-    if not ok:
+    if not _is_local_release(out):
         raise BuildError(
             f"--out {out} holds files that are no local release; --force replaces only a local release "
             f"(a directory with {MANIFEST_FILE})"
         )
+    # --force replaces the whole directory: anything else in it (notes, a labels file, results) would go too
+    extra = _not_of_a_release(out)
+    if extra:
+        raise BuildError(
+            f"--out {out} holds more than a local release ({_shown(extra)}); --force replaces the whole "
+            "directory, so move them out of --out first"
+        )
+
+
+def _holds_anything(out: Path) -> bool:
+    """Whether the directory ``out`` holds more than an operating system's own files (:data:`_OS_METADATA`)."""
+    return any(p.name not in _OS_METADATA for p in out.iterdir())
+
+
+def _is_local_release(out: Path) -> bool:
+    manifest = out / MANIFEST_FILE
+    try:
+        return manifest.is_file() and _read_json(manifest).get("format") == LOCAL_FORMAT
+    except (BuildError, AttributeError):
+        return False
+
+
+def _not_of_a_release(out: Path) -> list[str]:
+    """What the directory ``out`` holds besides the files of a local release (names relative to ``out``)."""
+    extra = sorted(
+        p.name + ("/" if p.is_dir() else "")
+        for p in out.iterdir()
+        if p.name not in _RELEASE_ENTRIES and p.name not in _OS_METADATA
+    )
+    details = out / "communities"
+    if details.is_dir() and not details.is_symlink():
+        extra += sorted(
+            f"communities/{p.name}"
+            for p in details.iterdir()
+            if p.name not in _OS_METADATA
+            and not (p.is_file() and not p.is_symlink() and _DETAIL_FILE.fullmatch(p.name))
+        )
+    return extra
+
+
+def _swap_problem(out: Path, force: bool) -> str | None:
+    """Why the release just built may not replace what ``out`` holds now: :func:`_check_out` again, because
+    something (a file saved there, another build) may have written into ``out`` while this build ran."""
+    if not out.exists():
+        return None
+    if not out.is_dir():
+        return f"--out {out} became a file while the release was built"
+    extra = _not_of_a_release(out)
+    if extra:
+        return (
+            f"--out {out} changed while the release was built: it now holds {_shown(extra)}, which replacing "
+            "it would delete; move them out of --out"
+        )
+    if not _holds_anything(out):
+        return None
+    if not force:
+        return (
+            f"--out {out} is not empty any more (another build wrote into it while this one ran); give --force "
+            "to replace the local release in it"
+        )
+    if not _is_local_release(out):
+        return (
+            f"--out {out} changed while the release was built: it holds files that are no local release; "
+            f"--force replaces only a local release (a directory with {MANIFEST_FILE})"
+        )
+    return None
+
+
+def _keep_aside(staging: Path, out: Path) -> Path:
+    """Move the release built in ``staging`` next to ``out`` under a name of its own, and return that path."""
+    kept = out.parent / f"{out.name}.built-{os.getpid()}"
+    n = 1
+    while kept.exists() or kept.is_symlink():
+        n += 1
+        kept = out.parent / f"{out.name}.built-{os.getpid()}-{n}"
+    os.rename(staging, kept)
+    return kept
+
+
+def _shown(names: list[str]) -> str:
+    return ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
 
 
 class _Builder:
@@ -1351,21 +1516,24 @@ class _Builder:
                         "the tokens dataset is not the one of this world (--dataset-root)"
                     )
                 ctx = doc[: t + 1]
-                after = doc[t + 1 : t + 1 + self.continuation]
+                # the next token is the target whatever --continuation says (0 shows no text after it)
+                nxt = [int(x) for x in doc[t + 1 : t + 2].tolist()]
+                after = [int(x) for x in doc[t + 1 : t + 1 + self.continuation].tolist()]
                 if decoder is None:
                     text, cut = _ids_text(ctx.tolist())
-                    target = f"⟨{int(after[0])}⟩" if len(after) else ""
-                    cont = "".join(f"⟨{int(x)}⟩" for x in after.tolist())
+                    target = f"⟨{nxt[0]}⟩" if nxt else ""
+                    cont = "".join(f"⟨{x}⟩" for x in after)
                 else:
-                    top = int(max(int(ctx.max()), int(after.max()) if len(after) else 0))
+                    top = max([int(ctx.max()), *nxt, *after])
                     if decoder.vocab_size is not None and top >= decoder.vocab_size:
                         raise BuildError(
                             f"the tokenizer knows {decoder.vocab_size:,} tokens, but the dataset uses token {top:,}: "
                             "it is not the tokenizer of the model this world was made with"
                         )
                     text, cut = _context_text(ctx.tolist(), decoder.decode)
-                    target = decoder.decode([int(after[0])]) if len(after) else ""
-                    cont = decoder.decode([int(x) for x in after.tolist()]) if len(after) else ""
+                    tail = [int(i) for i in ctx[-_TAIL_TOKENS:].tolist()]
+                    target = _decode_after(tail, nxt, decoder.decode) if nxt else ""
+                    cont = _decode_after(tail, after, decoder.decode) if after else ""
                 out[p] = (text, cut, target, cont)
                 if done % 256 == 0 or done == len(wanted):
                     self.progress(stage, done, len(wanted))
@@ -1565,9 +1733,11 @@ def build(
     ``progress(stage, done, total)`` is called while the rows are read.  Raises :class:`BuildError`.
     """
     started = time.monotonic()
-    world_p = Path(world).expanduser()
-    span_p = Path(spanlocal).expanduser() if spanlocal else world_p.with_name(world_p.name + "_spanlocal")
-    out_p = Path(out).expanduser()
+    # Absolute first: the span-local world, the staging directory and the name are derived from these
+    # (``--world .`` or ``--out .`` has no name of its own).
+    world_p = _absolute(world)
+    span_p = _absolute(spanlocal) if spanlocal else world_p.with_name(world_p.name + "_spanlocal")
+    out_p = _absolute(out)
     release_name = name if name is not None else default_name(world_p)
     if not NAME_RE.fullmatch(release_name):
         raise BuildError(
@@ -1593,7 +1763,17 @@ def build(
         raise BuildError("give a tokenizer or a decoder, not both")
     gamma_filter = None if gammas is None else sorted({g for g in map(as_gamma, gammas) if g is not None})
     _required(world_p, span_p)
-    _check_out(out_p, force, [world_p, span_p])
+    _check_out(
+        out_p,
+        force,
+        [
+            ("the world it is built from", world_p),
+            ("the span-local world", span_p),
+            ("the --labels file", Path(labels).expanduser() if labels is not None else None),
+            ("the --tokenizer", Path(tokenizer).expanduser() if tokenizer is not None else None),
+            ("the --dataset-root", Path(dataset_root).expanduser() if dataset_root else None),
+        ],
+    )
     label_map = read_labels(labels) if labels is not None else None
     if tokenizer is not None:
         decoder = load_tokenizer(tokenizer)
@@ -1667,7 +1847,7 @@ def build(
         "caps": caps,
         "stats_note": STATS_NOTE.format(n_live=n_live),
     }
-    _write_release(out_p, index, details, manifest_doc, progress)
+    _write_release(out_p, index, details, manifest_doc, progress, force=force)
     return BuildResult(
         out=out_p,
         name=release_name,
@@ -1686,14 +1866,26 @@ def build(
     )
 
 
+def _absolute(path: str | os.PathLike[str]) -> Path:
+    """``path`` with ``~`` expanded, made absolute without resolving links (``.`` and ``..`` are taken out)."""
+    return Path(os.path.abspath(Path(path).expanduser()))
+
+
 def _write_release(
     out: Path,
     index: dict[str, Any],
     details: Sequence[dict[str, Any]],
     manifest: dict[str, Any],
     progress: Progress | None,
+    *,
+    force: bool = False,
 ) -> None:
-    """Write next to ``out``, check the result, then move it into place (replacing a previous release)."""
+    """Write next to ``out``, check the result, then move it into place (replacing a previous release).
+
+    Should ``out`` have changed meanwhile so that the release may not replace what it holds (see
+    :func:`_swap_problem`), the release stays whole next to ``out`` (``<out>.built-<pid>``) and the error
+    names it: a long build need not run again.
+    """
     out.parent.mkdir(parents=True, exist_ok=True)
     staging = out.parent / f".{out.name}.building-{os.getpid()}"
     if staging.exists():
@@ -1714,25 +1906,71 @@ def _write_release(
             raise BuildError(
                 "the release that was built does not pass its check: " + "; ".join(report["problems"][:5])
             )
-        if out.exists() and any(out.iterdir()):
-            old = out.parent / f".{out.name}.old-{os.getpid()}"
-            if old.exists():
-                shutil.rmtree(old)
-            os.rename(out, old)
-            try:
-                os.rename(staging, out)
-            except BaseException:
-                os.rename(old, out)  # the previous release stays where it was
-                raise
-            shutil.rmtree(old, ignore_errors=True)
+        # Checked again: a file saved into --out while the build ran would go with the previous release, and a
+        # release another build wrote there needs --force as it would have at the start.
+        problem = _swap_problem(out, force)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            shutil.rmtree(staging)
+        raise
+    if problem is not None:
+        try:
+            kept = _keep_aside(staging, out)
+        except OSError:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(staging)
+            raise BuildError(f"{problem}; then build again") from None
+        # The steps in full: `mv KEPT/* OUT/` would fail on communities/ and leave a release of two builds.
+        raise BuildError(
+            f"{problem}; the release that was built is kept, checked and whole, in {kept}: serve it from there "
+            f"(communities --local {kept} serve), or put it into --out yourself: remove the previous release "
+            f"from --out ({MANIFEST_FILE} first, then index.json and communities/), then move communities/ and "
+            f"index.json from {kept} into --out, and {MANIFEST_FILE} last; or build again"
+        )
+    try:
+        if out.exists():
+            _move_into(staging, out)
+            staging.rmdir()
         else:
-            if out.exists():
-                out.rmdir()
             os.rename(staging, out)
     except BaseException:
         with contextlib.suppress(OSError):
             shutil.rmtree(staging)
         raise
+
+
+def _move_into(staging: Path, out: Path) -> None:
+    """Move the release in ``staging`` into the directory ``out``, which stays the same directory.
+
+    ``out`` may be a shell's working directory (``--out .``): replacing the directory itself would leave
+    that shell in a deleted one.  What ``out`` holds (a previous release and nothing else, see
+    :func:`_check_out`) moves aside first and comes back if the move fails.  The manifest leaves first and
+    arrives last, so a directory with a manifest holds a whole release.
+    """
+    old = out.parent / f".{out.name}.old-{os.getpid()}"
+    if old.exists():
+        shutil.rmtree(old)
+    old.mkdir()
+    previous = sorted((p.name for p in out.iterdir()), key=lambda n: n != MANIFEST_FILE)
+    incoming = sorted((p.name for p in staging.iterdir()), key=lambda n: n == MANIFEST_FILE)
+    moved_out: list[str] = []
+    moved_in: list[str] = []
+    try:
+        for entry in previous:
+            os.rename(out / entry, old / entry)
+            moved_out.append(entry)
+        for entry in incoming:
+            os.rename(staging / entry, out / entry)
+            moved_in.append(entry)
+    except BaseException:
+        for entry in reversed(moved_in):
+            os.rename(out / entry, staging / entry)
+        for entry in reversed(moved_out):  # the previous release stays where it was
+            os.rename(old / entry, out / entry)
+        with contextlib.suppress(OSError):
+            old.rmdir()
+        raise
+    shutil.rmtree(old, ignore_errors=True)
 
 
 __all__ = [

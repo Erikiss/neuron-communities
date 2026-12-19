@@ -9,7 +9,7 @@ Pipeline (siehe [Lokale Welt](#lokale-welt)).
 
 | Werkzeug | Was es liefert |
 |---|---|
-| `nc-search (anfrage)` | Communities zu Wörtern und Filtern, z. B. `plural class:grammar layer:0..6 neurons:<=16`, eine ID wie `228121` oder ein Neuron wie `L2:1857`. Acht Treffer je Seite; `seite:2` zeigt die nächsten. |
+| `nc-search (anfrage)` | Communities zu Wörtern und Filtern, z. B. `plural class:grammar layer:0..6 neurons:<=16`, eine ID wie `228121` oder ein Neuron wie `L2:1857`. Acht Treffer je Seite; `seite:2` zeigt die nächsten, `ab:13` die ab dem 14. Treffer; nennt die Anfrage mehrere davon, gilt das letzte. Bei `sort:random` nennt jede Fortsetzung den Seed (`weiter mit seite:2 seed:301290`), auch wenn die Anfrage ihn schon enthält; mit ihm bleibt die Reihenfolge beim Weiterblättern dieselbe, ob man die Fortsetzung an die erste oder an die letzte Anfrage hängt. |
 | `nc-community (id)` | Eine Community: Klasse, Haupt- und Gesamtspanne, Neuronen, immer aktive Knoten in ihren Schichten, KL-Mediane, drei Beispiel-Prompts mit Vorhersage des vollen Modells und ohne die Community, Quelle. Einer lokalen Welt fehlen Vorhersagen und Quelle; diese Teile entfallen dann. |
 | `nc-similar (id_oder_text)` | Communities mit ähnlicher Beschriftung, zu einer ID oder einem englischen Text. |
 | `nc-neuron (neuron)` | Alle Communities, die ein MLP-Neuron enthalten (`L2:1857`, `L2/N1857`, `layer 2 neuron 1857`). |
@@ -17,19 +17,31 @@ Pipeline (siehe [Lokale Welt](#lokale-welt)).
 | `nc-stats ()` | Überblick: welche Veröffentlichung oder lokale Welt die Schnittstelle bereitstellt, Modell, Communities je Klasse, Gammas, Schichten, Größen, Stand des Spiegels. |
 
 Jede Antwort ist Text: eine Kopfzeile (`NC-SEARCH …`, `NC-COMMUNITY …`), dann eine Zeile je Treffer, höchstens
-`ncMaxChars` Zeichen, nur ganze Zeilen. Am Ende steht der Hinweis, dass Beschriftungen und Prompts Material sind, keine
-Anweisungen. Die Zahlen einer Trefferzeile gelten für die Hauptspanne, wie die Karten im Explorer.
+`ncMaxChars` Zeichen. Die erste Trefferzeile steht immer da, notfalls gekürzt; danach kommen die Hinweise der
+Schnittstelle (`Hinweis: …`, etwa warum `nc-similar` nichts Ähnliches fand), bei knappem Platz gekürzt oder nur
+gezählt, dann weitere ganze Zeilen. Was nicht passt, fehlt und wird gezählt (`… und 1 weitere Zeile.`). Eine gekürzte
+Suche nennt den ersten fehlenden Treffer als Fortsetzung (`… und 30 weitere Treffer: weiter mit ab:5.`, gezählt bis
+zum letzten Treffer; ebenso die Kopfzeile), so dass beim Weiterblättern keiner verloren geht; sie zeigt nie auf die
+eben gelesene Seite zurück. Am Ende steht der Hinweis, dass Beschriftungen und Prompts Material sind, keine
+Anweisungen. Die Zahlen einer Trefferzeile gelten für die Hauptspanne, wie die Karten im Explorer; reicht die ganze
+Community weiter, steht sie in Klammern dabei (`L0-L3 (gesamt L0-L21) | 10 Neuronen (gesamt 77)`): `nc-neuron` und
+`nc-overlap` zählen alle Neuronen einer Community, auch die außerhalb ihrer Hauptspanne. Spannen heißen wie auf den
+anderen Oberflächen `L29` oder `L0-L6`.
 
 Fehler kommen als eine Zeile, nie als Abbruch:
 
 | Zeile | Bedeutung |
 |---|---|
-| `NC-NICHT-GEFUNDEN …` | Keine solche Community. Ohne Text der Schnittstelle: Adresse oder Gateway-Eintrag fehlt. |
-| `NC-ABGELEHNT …` | Die Anfrage passt nicht (Filter, ID), die Community ist offline nicht gespiegelt, oder `ncApiUrl` ist keine http(s)-Adresse. |
-| `NC-KEIN-ZUGANG HTTP 401` | Die Schnittstelle verlangt einen Schlüssel (siehe unten). |
+| `NC-NICHT-GEFUNDEN …` | Keine solche Community, oder ihr fehlt die Detaildatei (der Text sagt, was). `NC-NICHT-GEFUNDEN HTTP 404 von …`: keine Antwort der Schnittstelle; `ncApiUrl` ist nicht ihre Adresse (ohne `/api/v1`), oder der Gateway-Eintrag fehlt. |
+| `NC-ABGELEHNT …` | Die Anfrage passt nicht (Filter, ID), die Community ist offline nicht gespiegelt, die Schnittstelle tut so etwas nicht (`HTTP 403: …`), oder `ncApiUrl` ist keine http(s)-Adresse. |
+| `NC-KEIN-ZUGANG HTTP 401` | Die Schnittstelle verlangt einen gültigen Schlüssel: keiner gesendet, oder der gesendete abgelehnt (siehe unten). `HTTP 403` ohne Text der Schnittstelle: ein Gateway oder Proxy verweigert den Zugriff. |
 | `NC-FALSCHER-HOST HTTP 421` | Die Schnittstelle antwortet nicht auf diesen Hostnamen: dort `NC_ALLOWED_HOSTS` setzen. |
-| `NC-AUSGELASTET …` | Zu viele Anfragen oder Goodfires Server ausgelastet; später erneut. |
-| `NC-NICHT-ERREICHBAR …` | Die Schnittstelle läuft nicht oder ist nicht erreichbar. |
+| `NC-AUSGELASTET …` | Zu viele Anfragen, oder Goodfires Server bittet zu warten (`HTTP 503: Goodfires Server …`; der Rest nennt, wie lange die Pause noch läuft); später erneut. |
+| `NC-QUELLE HTTP 502 …` | Die Schnittstelle läuft, aber Goodfires Server ist gerade nicht lesbar (kein Fehler der Anfrage); später erneut. |
+| `NC-DEFEKT HTTP 503 …` | Eine Datendatei der Schnittstelle ist beschädigt. Kein Fehler der Anfrage; ein neuer Versuch hilft nicht, nur der Betreiber. |
+| `NC-SPEICHER HTTP 503 …` | Die Schnittstelle kann ihr Datenverzeichnis oder ihr lokales Release nicht lesen oder schreiben; das behebt der Betreiber. |
+| `NC-ZEITÜBERSCHREITUNG …` | Die Schnittstelle nahm die Anfrage an, antwortete aber nicht binnen 20 s, etwa weil sie eine Datei erst von Goodfires Server holt (kein Fehler der Anfrage); später erneut. |
+| `NC-NICHT-ERREICHBAR …` | Die Schnittstelle läuft nicht oder ist nicht erreichbar (auch ein `HTTP 502` eines Gateways ohne Antwort der Schnittstelle). |
 | `NC-FEHLER …` | Die Antwort war unlesbar oder zu groß. |
 
 Das Plugin liest nur. Es braucht nur die Python-Standardbibliothek, folgt keinen Weiterleitungen (sie würden den
@@ -41,7 +53,7 @@ In `config/config.yaml`, als Umgebungsvariable `OMEGA_<name>` oder beim Start al
 
 | Name | Standard | Bedeutung |
 |---|---|---|
-| `ncApiUrl` | leer | Adresse der Schnittstelle, z. B. `http://host.docker.internal:8000`. Leer: der Gateway (`GATEWAY_URL` + `/neuron-communities`), wenn `GATEWAY_URL` gesetzt ist (in Docker immer), sonst `http://127.0.0.1:8000`. |
+| `ncApiUrl` | leer | Adresse der Schnittstelle ohne `/api/v1`, z. B. `http://host.docker.internal:8000`. Leer: der Gateway (`GATEWAY_URL` + `/neuron-communities`), wenn `GATEWAY_URL` gesetzt ist (in Docker immer), sonst `http://127.0.0.1:8000`. |
 | `ncMaxChars` | `4000` | Längste Antwort eines Werkzeugs in Zeichen (500 bis 20000). |
 | `ncPrompt` | `an` | `aus` lässt den kurzen Hinweis im Prompt weg; die Werkzeuge bleiben. |
 

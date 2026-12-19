@@ -11,16 +11,22 @@ Goodfire's release.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import re
+import sqlite3
+import stat
 import sys
 from pathlib import Path
 from typing import Annotated, Any
 
 import typer
 from pydantic import ValidationError
+from rich.cells import cell_len
 from rich.console import Console, Group, RenderableType
-from rich.markup import escape
+from rich.markup import escape as _markup_escape
+from rich.measure import Measurement
 from rich.progress import (
     BarColumn,
     MofNCompleteColumn,
@@ -36,6 +42,7 @@ from .catalog import NotFound
 from .config import Settings
 from .local import LOCAL_MIRROR_REFUSAL
 from .models import TAU_LAYER, CommunitySummary, display_name, fmt_gamma
+from .render import terminal_safe
 from .search import SearchQuery
 from .service import NO_DETAIL_FILE, Communities, MirrorRequest
 from .upstream import CommunitiesError, NotMirrored
@@ -50,6 +57,29 @@ app = typer.Typer(
 
 out = Console()
 err = Console(stderr=True)
+
+
+# Everything this module prints to the terminal goes through terminal_safe: text of the release or of a
+# local-release.json (and what a user typed) shows its control characters as ⟨U+001B⟩ instead of moving
+# the cursor, erasing lines or setting a title, a link or the clipboard.  --json and -o FILE stay exact.
+def _esc(text: object) -> str:
+    """Text for a Rich markup string: control characters made visible, then markup escaped."""
+    return _markup_escape(terminal_safe(str(text)))
+
+
+def _text(text: object = "", *args: Any, **kwargs: Any) -> Text:
+    """A Rich ``Text`` (never read as markup) of terminal-safe text."""
+    return Text(terminal_safe(str(text)), *args, **kwargs)
+
+
+#: What JSON keeps raw inside its strings although a terminal acts on it (C0 is escaped by JSON itself).
+_JSON_RAW = re.compile("[\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def _json_safe(text: str) -> str:
+    """JSON text with those characters written as ``\\u`` escapes: the same JSON for every parser."""
+    return _JSON_RAW.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
+
 
 _state: dict[str, Any] = {}
 
@@ -131,22 +161,85 @@ def _message(exc: BaseException) -> str:
 
 
 def _fail(message: str, code: int = 1) -> typer.Exit:
-    err.print(f"[red]error:[/red] {escape(' '.join(message.split()))}")
+    err.print(f"[red]error:[/red] {_esc(' '.join(message.split()))}")
     return typer.Exit(code)
 
 
-def _write(text: str, output: Path | None) -> None:
-    if output is None:
-        sys.stdout.write(text if text.endswith("\n") else text + "\n")
-    else:
+#: ``-o`` names that mean this process's own standard output: written byte for byte to the descriptor it has.
+#: Opened by name, /dev/stdout would be a file of its own (Linux reopens what fd 1 points to): it would
+#: truncate a file that ``>>`` appends to, start at offset 0 of one that stderr shares (``> f 2>&1``) and fail
+#: on a socket (a service's journal, a program that runs this one).
+_STDOUT_NAMES = frozenset({"-", "/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"})
+
+
+def _is_stdout(output: Path | None) -> bool:
+    return output is not None and str(output) in _STDOUT_NAMES
+
+
+def _open_output(output: Path) -> Any:
+    """A text stream that writes ``output`` byte for byte: the file (made with its directory), or for ``-`` and
+    /dev/stdout the descriptor of standard output as it is (its offset, ``>>``, a pipe or a socket).  A path
+    that cannot be written is one red line."""
+    try:
+        if _is_stdout(output):
+            sys.stdout.flush()
+            try:
+                fd = sys.stdout.fileno()
+            except (AttributeError, OSError, ValueError):
+                # no descriptor (a test runner's buffer, a notebook): the stream itself
+                return _Unclosed(sys.stdout)
+            return open(fd, "w", encoding="utf-8", closefd=False)  # noqa: SIM115 - the caller closes it
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(text, encoding="utf-8")
-        err.print(f"wrote {escape(str(output))} ({len(text.encode('utf-8')):,} bytes)")
+        return open(output, "w", encoding="utf-8")  # noqa: SIM115 - the caller closes it
+    except OSError as exc:
+        raise _fail(f"cannot write {output}: {exc.strerror or _message(exc)}") from None
+
+
+class _Unclosed:
+    """``stream`` (standard output without a descriptor), whose close() only flushes it."""
+
+    def __init__(self, stream: Any) -> None:
+        self.write = stream.write
+        self.close = stream.flush
+
+
+def _close_quietly(stream: Any) -> None:
+    """Close a stream that already failed (its error is the one to report)."""
+    with contextlib.suppress(OSError):
+        stream.close()
+
+
+def _write(text: str, output: Path | None, *, json_text: bool = False) -> None:
+    """Text to stdout, or byte for byte to the file ``output`` (``-`` or /dev/stdout: to stdout, byte for
+    byte).  On stdout control characters are made visible (:func:`terminal_safe`); JSON (``json_text``) keeps
+    its meaning with ``\\u`` escapes instead."""
+    if output is None:
+        text = _json_safe(text) if json_text else terminal_safe(text)
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+        return
+    stream = _open_output(output)
+    try:
+        stream.write(text)
+        stream.close()  # flushes: a disk that is full fails here
+    except OSError as exc:
+        _close_quietly(stream)
+        raise _fail(f"cannot write {output}: {exc.strerror or _message(exc)}") from None
+    if not _is_stdout(output):  # on stdout the line would land in the same file or pipe (> f 2>&1)
+        err.print(f"wrote {_esc(str(output))} ({len(text.encode('utf-8')):,} bytes)")
+
+
+def _regular_file(stream: Any) -> bool:
+    """Whether ``stream`` writes into a regular file (``> FILE``): only there does every byte stay as it is,
+    since a terminal or a pipe (``| head``, ``| less``, which end in a terminal) would act on control codes."""
+    try:
+        return stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
+    except (AttributeError, OSError, ValueError):  # no descriptor: a test runner's buffer, a notebook
+        return False
 
 
 def _json(obj: Any) -> None:
     data = obj.model_dump(mode="json") if hasattr(obj, "model_dump") else obj
-    sys.stdout.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    sys.stdout.write(_json_safe(json.dumps(data, ensure_ascii=False, indent=2)) + "\n")
 
 
 def _csv(value: str | None) -> list[str] | None:
@@ -161,58 +254,91 @@ def _kl(value: float | None) -> str:
 
 #: Below this terminal width a hit list is printed as two lines per community instead of a table.
 WIDE = 118
+#: A table needs room for this much of the name column (or for the longest name, if shorter): with less, the
+#: names would come out a few letters per line, so the hits are listed as lines instead.
+NAME_MIN = 20
+
+
+def _whole(rows: list[CommunitySummary]) -> dict[str, list[str]]:
+    """Columns for all of each community, next to its main span: a neuron look-up or an overlap counts every
+    neuron of a community, also those outside the main span (which the columns neurons and span describe)."""
+
+    def layers(c: CommunitySummary) -> str:
+        t = c.total
+        if t.layer_min is None or t.layer_max is None:
+            return "?"
+        return f"L{t.layer_min}" if t.layer_min == t.layer_max else f"L{t.layer_min}-L{t.layer_max}"
+
+    return {
+        "all neurons": [str(c.total.n_neurons) if c.total.n_neurons is not None else "?" for c in rows],
+        "all layers": [layers(c) for c in rows],
+    }
 
 
 def _table(
-    rows: list[CommunitySummary], *, title: str | None = None, extra: dict[str, list[str]] | None = None
+    rows: list[CommunitySummary],
+    *,
+    title: str | None = None,
+    extra: dict[str, list[str]] | None = None,
+    whole: bool = False,
 ) -> RenderableType:
-    """Hits as a table on a wide terminal, else as two readable lines each (the name never gets cut)."""
+    """Hits as a table on a wide terminal, else as two readable lines each (the name never gets cut).
+
+    A table is drawn only where every column fits whole beside :data:`NAME_MIN` characters of the name: the
+    columns other than the name are never cut (an id is what a reader copies), and the more columns a view
+    adds, the wider the terminal it needs.
+
+    ``whole``: the columns neurons and span are named as the main span's, followed by all of the community
+    (:func:`_whole`), for views that count every neuron of a community.
+    """
+    if whole:
+        extra = {**_whole(rows), **(extra or {})}
     if out.width < WIDE:
-        return _listing(rows, title=title, extra=extra)
+        return _listing(rows, title=title, extra=extra, whole=whole)
+    columns: list[tuple[str, list[str], dict[str, Any]]] = [
+        ("id", [c.id + (" ★" if c.curated else "") for c in rows], {"style": "cyan"}),
+        ("class", [c.class_id for c in rows], {}),
+        ("γ", [fmt_gamma(c.gamma) for c in rows], {"justify": "right"}),
+        ("span neurons" if whole else "neurons", [str(c.n_neurons) for c in rows], {"justify": "right"}),
+        ("main span" if whole else "span", [c.span_label for c in rows], {}),
+        ("prompts", [f"{c.n_prompts:,}" for c in rows], {"justify": "right"}),
+        ("nec", [_kl(c.nec_med) for c in rows], {"justify": "right"}),
+        ("suff", [_kl(c.suff_med) for c in rows], {"justify": "right"}),
+        *((name, vals, {"justify": "right"}) for name, vals in (extra or {}).items()),
+    ]
+    names = [display_name(c) for c in rows]
     # Text objects throughout: a title (the user's query) or a cell (the release's data) is never read as markup.
-    table = Table(title=Text(title) if title else None, show_lines=False, header_style="bold")
-    table.add_column("id", style="cyan", no_wrap=True)
-    table.add_column("class", no_wrap=True)
-    table.add_column("γ", justify="right", no_wrap=True)
-    table.add_column("neurons", justify="right", no_wrap=True)
-    table.add_column("span", no_wrap=True)
-    table.add_column("prompts", justify="right", no_wrap=True)
-    table.add_column("nec", justify="right", no_wrap=True)
-    table.add_column("suff", justify="right", no_wrap=True)
-    for name in extra or {}:
-        table.add_column(name, justify="right", no_wrap=True)
-    table.add_column("name", ratio=1, overflow="fold")
-    for i, c in enumerate(rows):
-        cells = [
-            c.id + (" ★" if c.curated else ""),
-            c.class_id,
-            fmt_gamma(c.gamma),
-            str(c.n_neurons),
-            c.span_label,
-            f"{c.n_prompts:,}",
-            _kl(c.nec_med),
-            _kl(c.suff_med),
-        ]
-        cells += [vals[i] for vals in (extra or {}).values()]
-        cells.append(display_name(c))
-        table.add_row(*(Text(cell) for cell in cells))
+    table = Table(title=_text(title) if title else None, show_lines=False, header_style="bold")
+    for header, cells, style in columns:
+        widest = max((cell_len(terminal_safe(v)) for v in [header, *cells]), default=1)
+        table.add_column(header, no_wrap=True, min_width=widest, **style)
+    longest = max((cell_len(terminal_safe(n)) for n in names), default=1)
+    table.add_column("name", ratio=1, overflow="fold", min_width=min(NAME_MIN, max(longest, 4)))
+    for i, name in enumerate(names):
+        table.add_row(*(_text(cells[i]) for _, cells, _ in columns), _text(name))
+    if Measurement.get(out, out.options.update_width(10_000), table).minimum > out.width:
+        return _listing(rows, title=title, extra=extra, whole=whole)
     return table
 
 
 def _listing(
-    rows: list[CommunitySummary], *, title: str | None = None, extra: dict[str, list[str]] | None = None
+    rows: list[CommunitySummary],
+    *,
+    title: str | None = None,
+    extra: dict[str, list[str]] | None = None,
+    whole: bool = False,
 ) -> RenderableType:
-    lines: list[RenderableType] = [Text(title, style="bold")] if title else []
+    lines: list[RenderableType] = [_text(title, style="bold")] if title else []
     for i, c in enumerate(rows):
-        head = Text(f"{c.id:>7}", style="cyan")
-        head.append("  " + display_name(c), style="bold")
+        head = _text(f"{c.id:>7}", style="cyan")
+        head.append("  " + terminal_safe(display_name(c)), style="bold")
         if c.curated:
             head.append(" ★")
         facts = [
             c.class_id,
             f"γ{fmt_gamma(c.gamma)}" if c.gamma else "",
-            f"{c.n_neurons} neuron{'' if c.n_neurons == 1 else 's'}",
-            c.span_label,
+            f"{c.n_neurons} neuron{'' if c.n_neurons == 1 else 's'}{' in the main span' if whole else ''}",
+            f"main span {c.span_label}" if whole else c.span_label,
             f"{c.n_prompts:,} prompts",
             f"nec {_kl(c.nec_med)}",
             f"suff {_kl(c.suff_med)}",
@@ -220,7 +346,7 @@ def _listing(
         facts += [f"{name} {vals[i]}" for name, vals in (extra or {}).items()]
         lines.append(head)
         for line in _pack([f for f in facts if f], max(20, out.width - 10)):  # a label stays with its value
-            lines.append(Text(" " * 9 + line, style="dim", no_wrap=True, overflow="ellipsis"))
+            lines.append(_text(" " * 9 + line, style="dim", no_wrap=True, overflow="ellipsis"))
     return Group(*lines)
 
 
@@ -237,6 +363,8 @@ def _pack(parts: list[str], width: int, sep: str = " · ") -> list[str]:
 
 #: The errors a command reports as one red line (pydantic's ValidationError is a ValueError).
 _EXPECTED = (NotFound, CommunitiesError, ValueError, PermissionError)
+#: Trouble with the data directory (its files, the manifest database): one red line as well, with its cause.
+_STORAGE = (OSError, sqlite3.OperationalError)
 
 
 def _guard(fn: Any) -> Any:
@@ -245,6 +373,8 @@ def _guard(fn: Any) -> Any:
         return fn()
     except _EXPECTED as exc:
         raise _fail(_message(exc)) from None
+    except _STORAGE as exc:
+        raise _fail(f"cannot read or write the data directory: {_message(exc)}") from None
 
 
 def _by_reason(reasons: dict[str, str]) -> list[tuple[list[str], str]]:
@@ -274,24 +404,27 @@ def info(as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = 
     stats = data.get("stats") or {}
     # Everything below comes from the release's index: printed as text, never read as markup.
     out.print(
-        Text.assemble((str(data.get("model", "?")), "bold"), f" · release {data.get('release_id', '?')}")
+        Text.assemble(
+            (terminal_safe(str(data.get("model", "?"))), "bold"),
+            terminal_safe(f" · release {data.get('release_id', '?')}"),
+        )
     )
     layers = data.get("layers") or ["?", "?"]
     out.print(
-        Text(
+        _text(
             f"{data.get('communities', 0):,} communities · gammas {', '.join(fmt_gamma(g) for g in data.get('gammas', []))} · "
             f"layers {layers[0]}–{layers[-1]} · {data.get('curated', 0):,} curated"
         )
     )
     if stats:
         out.print(
-            Text(
+            _text(
                 f"prompts explained {stats.get('prompts_explained', 0) or 0:,} · coverage any {_pct(stats, 'coverage_any')} "
                 f"· ≥4 layers {_pct(stats, 'coverage_4')} · ≥12 layers {_pct(stats, 'coverage_12')}"
             )
         )
     for c in data.get("classes", []):
-        out.print(Text(f"  {c['id']:<12} {c['count']:>5,}  {c['name']}"))
+        out.print(_text(f"  {c['id']:<12} {c['count']:>5,}  {c['name']}"))
     local = data.get("local")
     if isinstance(local, dict):
         decoded = (
@@ -299,13 +432,13 @@ def info(as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = 
             if local.get("decoded")
             else "prompts shown as token ids (built without a tokenizer)"
         )
-        out.print(Text(f"local release {local.get('name')} · built {local.get('built_at')} · {decoded}"))
-        out.print(Text(f"served read-only from {where} · nothing is downloaded"))
-        out.print(Text(f"note: {local.get('caps', '')}", style="dim"))
+        out.print(_text(f"local release {local.get('name')} · built {local.get('built_at')} · {decoded}"))
+        out.print(_text(f"served read-only from {where} · nothing is downloaded"))
+        out.print(_text(f"note: {local.get('caps', '')}", style="dim"))
         return
     m = data.get("mirror") or {}
     out.print(
-        Text(
+        _text(
             f"mirrored: {m.get('mirrored', 0):,} of {m.get('communities', 0):,} detail files · "
             f"data dir {_settings().data_dir}"
         )
@@ -329,11 +462,12 @@ def search(
     limit: Annotated[int, typer.Option("--limit", "-n")] = 20,
     offset: int = 0,
     sort: Annotated[
-        str,
+        str | None,
         typer.Option(
-            help="relevance | prompts | neurons | layers | layer | nec | suff | gamma | name | id | random"
+            help="relevance (the default) | prompts | neurons | layers | layer | nec | suff | gamma | name | id "
+            "| random; seed:N in the query with no --sort means random"
         ),
-    ] = "relevance",
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False,
     as_md: Annotated[bool, typer.Option("--md", help="Print Markdown.")] = False,
     examples: Annotated[
@@ -354,16 +488,19 @@ def search(
     shown = f"{res.offset + 1}–{res.offset + len(res.hits)} of " if res.hits else ""
     out.print(
         _table(
-            [h.community for h in res.hits], title=f"{shown}{res.total:,} communities for {query or '(all)'}"
+            [h.community for h in res.hits],
+            title=f"{shown}{res.total:,} communities for {query or '(all)'}",
+            # a community found by a neuron may hold it outside its main span: show the whole community too
+            whole=bool(res.query.neurons),
         )
     )
     for h in res.hits:
         if h.snippet and h.matched and h.matched[0] != "name":
-            out.print(Text(f"{h.community.id}: {h.snippet}", style="dim"))
+            out.print(_text(f"{h.community.id}: {h.snippet}", style="dim"))
     if res.next_offset is not None:
         err.print(f"[dim]more: --offset {res.next_offset}[/dim]")
     for note in res.notes:
-        err.print(f"[yellow]note:[/yellow] {escape(note)}")
+        err.print(f"[yellow]note:[/yellow] {_esc(note)}")
 
 
 @app.command()
@@ -375,7 +512,8 @@ def show(
     ] = None,
     fmt: Annotated[str, typer.Option("--format", "-f", help="md | txt | json | html | raw")] = "md",
     output: Annotated[
-        Path | None, typer.Option("--output", "-o", help="Write to a file instead of the terminal.")
+        Path | None,
+        typer.Option("--output", "-o", help="Write to a file instead of the terminal (-: stdout, as it is)."),
     ] = None,
     lang: Annotated[str, typer.Option(help="Language of the html page: en | de")] = "en",
 ) -> None:
@@ -385,14 +523,14 @@ def show(
     with _service() as nc:
         if fmt == "raw":
             raw = _guard(lambda: nc.raw(ref))
-            _write(json.dumps(raw, ensure_ascii=False, indent=2), output)
+            _write(json.dumps(raw, ensure_ascii=False, indent=2), output, json_text=True)
             return
         detail = _guard(lambda: nc.community(ref))
         source = nc.source_name
     chosen = _csv(sections)
     if fmt == "json":
         detail.prompts = detail.prompts[: max(0, prompts)]
-        _write(detail.model_dump_json(indent=2), output)
+        _write(detail.model_dump_json(indent=2), output, json_text=True)
     elif fmt == "md":
         _write(
             _guard(lambda: render.community_markdown(detail, sections=chosen, max_prompts=prompts)), output
@@ -422,11 +560,11 @@ def neuron(
         _json(rep)
         return
     hub = " · [bold]always-on hub[/bold]" if rep.always_on else ""
-    out.print(f"[bold]{escape(rep.neuron.id)}[/bold]: {len(rep.communities)} communities{hub}")
+    out.print(f"[bold]{_esc(rep.neuron.id)}[/bold]: {len(rep.communities)} communities{hub}")
     if rep.communities:
-        out.print(_table(rep.communities))
+        out.print(_table(rep.communities, whole=True))  # the neuron may lie outside the main span
     if rep.note:
-        err.print(f"[yellow]note:[/yellow] {escape(rep.note)}")
+        err.print(f"[yellow]note:[/yellow] {_esc(rep.note)}")
 
 
 @app.command()
@@ -441,20 +579,18 @@ def overlap(
     if as_json:
         _json(rep)
         return
-    out.print(
-        f"[bold]{escape(rep.community.id)}[/bold] {escape(rep.community.name)} · {rep.n_neurons} neurons"
-    )
+    out.print(f"[bold]{_esc(rep.community.id)}[/bold] {_esc(rep.community.name)} · {rep.n_neurons} neurons")
     if rep.neighbours:
         extra = {
             "shared": [str(n.shared) for n in rep.neighbours],
             "jaccard": [f"{n.jaccard:.2f}" for n in rep.neighbours],
             "contained": [f"{n.containment:.2f}" for n in rep.neighbours],
         }
-        out.print(_table([n.community for n in rep.neighbours], extra=extra))
+        out.print(_table([n.community for n in rep.neighbours], extra=extra, whole=True))
     else:
         out.print("no mirrored community shares a neuron with it")
     if rep.note:
-        err.print(f"[yellow]note:[/yellow] {escape(rep.note)}")
+        err.print(f"[yellow]note:[/yellow] {_esc(rep.note)}")
 
 
 @app.command()
@@ -470,19 +606,19 @@ def compare(
         return
     out.print(_table(rep.communities))
     for p in rep.pairs:
-        out.print(Text(f"{p['a']} × {p['b']}: {p['shared']} shared neurons (Jaccard {p['jaccard']:.2f})"))
+        out.print(_text(f"{p['a']} × {p['b']}: {p['shared']} shared neurons (Jaccard {p['jaccard']:.2f})"))
     if rep.shared_by_all:
         out.print(
-            Text(
+            _text(
                 "in all: " + ", ".join(rep.shared_by_all[:40]) + (" …" if len(rep.shared_by_all) > 40 else "")
             )
         )
     if rep.missing:
-        err.print(f"[yellow]not compared:[/yellow] {escape(', '.join(rep.missing))} (no such community)")
+        err.print(f"[yellow]not compared:[/yellow] {_esc(', '.join(rep.missing))} (no such community)")
     for cids, reason in _by_reason(rep.unavailable):
-        err.print(f"[yellow]not compared:[/yellow] {escape(_ids_text(cids))} ({escape(reason)})")
+        err.print(f"[yellow]not compared:[/yellow] {_esc(_ids_text(cids))} ({_esc(reason)})")
     if rep.note:
-        err.print(f"[yellow]note:[/yellow] {escape(rep.note)}")
+        err.print(f"[yellow]note:[/yellow] {_esc(rep.note)}")
 
 
 @app.command()
@@ -492,9 +628,18 @@ def similar(
     top: int = 10,
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
-    """Communities whose label and description read alike."""
+    """Communities whose label and description read alike (an empty answer says why on stderr)."""
     with _service() as nc:
-        hits = _guard(lambda: nc.similar(ref, text=text, top=top))
+        hits, note = _guard(lambda: nc.similar_with_note(ref, text=text, top=top))
+        # Labels of a local release come only from its build: say how, to the one who builds it.
+        unlabelled_local = nc.is_local and not any(c.name for c in nc.catalog)
+    if note:
+        hint = (
+            " (labels come into a local release with communities local build --labels)"
+            if unlabelled_local
+            else ""
+        )
+        err.print(f"[yellow]note:[/yellow] {_esc(note)}{hint}")
     if as_json:
         _json([h.model_dump(mode="json") for h in hits])
         return
@@ -504,7 +649,10 @@ def similar(
 @app.command("random")
 def random_(
     n: Annotated[int, typer.Option("--n", "-n")] = 5,
-    seed: int | None = None,
+    seed: Annotated[
+        int | None,
+        typer.Option(help="Draw the same communities again (without one, one is drawn and named)."),
+    ] = None,
     query: Annotated[
         str | None, typer.Option("--query", "-q", help="Pick among the hits of this search.")
     ] = None,
@@ -512,7 +660,9 @@ def random_(
 ) -> None:
     """A few random communities."""
     with _service() as nc:
-        picks = _guard(lambda: nc.random(n, seed=seed, query=query))
+        picks, used = _guard(lambda: nc.draw(n, seed=seed, query=query))
+    if seed is None:
+        err.print(f"[dim]seed {used}: --seed {used} draws the same communities again[/dim]")
     if as_json:
         _json([c.model_dump(mode="json") for c in picks])
         return
@@ -525,7 +675,7 @@ def glossary(lang: Annotated[str, typer.Option(help="en | de")] = "en") -> None:
     from .glossary import glossary as words
 
     for term in words(lang)["terms"]:
-        out.print(f"[bold]{escape(term['term'])}[/bold]: {escape(term['text'])}")
+        out.print(f"[bold]{_esc(term['term'])}[/bold]: {_esc(term['text'])}")
 
 
 @app.command()
@@ -541,7 +691,9 @@ def export(
             "every value as it is.",
         ),
     ] = "csv",
-    output: Annotated[Path | None, typer.Option("--output", "-o")] = None,
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Write to a file (-: stdout, as it is).")
+    ] = None,
     details: Annotated[
         bool, typer.Option("--details", help="ndjson/md: add the detail of mirrored communities.")
     ] = False,
@@ -550,6 +702,9 @@ def export(
     """Every hit of a search as CSV, NDJSON or Markdown (no downloads: details only from the mirror).
 
     CSV cells that a spreadsheet would compute (starting with = + - @ or a tab) start with an apostrophe.
+    -o FILE and stdout sent into a file (> FILE, >> FILE) get the text as it is; a terminal or a pipe gets
+    its control characters made visible (NDJSON: the same JSON with \\u escapes). For the text as it is on
+    stdout, also in a pipe to another program, use -o - (or -o /dev/stdout).
     """
     from . import render
 
@@ -557,22 +712,27 @@ def export(
         raise _fail("format must be one of csv, ndjson, md")
     with _service() as nc:
         q = _guard(lambda: SearchQuery(q=query, facets=False))
-        _guard(lambda: nc.search(q.model_copy(update={"limit": 0})))
-        if output:  # as `show -o` does
-            output.parent.mkdir(parents=True, exist_ok=True)
-        stream = open(output, "w", encoding="utf-8") if output else sys.stdout  # noqa: SIM115
+        # matched once: a bad or too slow query writes nothing
+        found, parsed = _guard(lambda: nc.matching_parsed(q))
+        whole = bool(parsed.neurons)  # hits found by a neuron: name the whole community, as a search does
+        stream = _open_output(output) if output else sys.stdout
+        write = stream.write  # a file gets every byte as it is (-o FILE, -o -, or stdout sent to a file)
+        if not output and not _regular_file(sys.stdout):  # a terminal, or a pipe (| head) that ends in one
+            if fmt == "ndjson":
+                write = lambda text: sys.stdout.write(_json_safe(text))  # noqa: E731 - the same JSON
+            else:
+                write = lambda text: sys.stdout.write(terminal_safe(text))  # noqa: E731
         n = 0
         summary_only: dict[str, str] = {}  # with --details: community -> why its detail is not in the export
         try:
             if fmt == "csv":
-                stream.write(render.csv_header())
+                write(render.csv_header())
             elif fmt == "md":
-                stream.write(f"# Neuron communities export\n\nQuery: {render.code(query or '(all)')}\n\n")
-            for hit in nc.iter_search(q):
-                c = hit.community
+                write(f"# Neuron communities export\n\nQuery: {render.code(query or '(all)')}\n\n")
+            for c in found:
                 n += 1
                 if fmt == "csv":
-                    stream.write(render.csv_line(c))
+                    write(render.csv_line(c))
                     continue
                 d = None
                 if details:
@@ -585,24 +745,30 @@ def export(
                     except Exception as exc:  # noqa: BLE001 - damaged, an odd shape: export the summary
                         summary_only[c.id] = _message(exc)
                 if fmt == "ndjson":
-                    stream.write(render.ndjson_line(d or c))
+                    write(render.ndjson_line(d or c))
                 elif d is not None:
-                    stream.write(
+                    write(
                         "#"
                         + render.community_markdown(d, max_prompts=prompts).replace("\n## ", "\n### ")
                         + "\n"
                     )
                 else:
-                    stream.write(f"- {render.summary_line(c)}\n")
-        except _EXPECTED as exc:  # e.g. a later page of a regex search that runs out of time
+                    write(f"- {render.summary_line(c, whole=whole)}\n")
+            if output:
+                stream.close()  # flushes: a disk that is full fails here
+        except _EXPECTED as exc:  # one red line, as everywhere (the query itself was matched before)
             raise _fail(_message(exc)) from None
+        except OSError as exc:
+            if not output:
+                raise
+            raise _fail(f"cannot write {output}: {exc.strerror or _message(exc)}") from None
         finally:
             if output:
-                stream.close()
-    if output:
-        err.print(f"wrote {n:,} communities to {escape(str(output))}")
+                _close_quietly(stream)
+    if output and not _is_stdout(output):  # on stdout the line would land in the same file (> f 2>&1)
+        err.print(f"wrote {n:,} communities to {_esc(str(output))}")
     for cids, reason in _by_reason(summary_only):
-        err.print(f"[yellow]summary only, no detail:[/yellow] {escape(_ids_text(cids))} ({escape(reason)})")
+        err.print(f"[yellow]summary only, no detail:[/yellow] {_esc(_ids_text(cids))} ({_esc(reason)})")
 
 
 # --------------------------------------------------------------------------- mirror
@@ -653,8 +819,15 @@ def mirror(
             return
         if nc.settings.offline:
             raise _fail("offline (--offline / NC_OFFLINE=1): nothing can be downloaded")
-        rate = nc.settings.requests_per_second
-        seconds = est["files_to_fetch"] / max(rate, 0.1)
+        read_only = (
+            f"the mirror in {nc.settings.data_dir} is read-only for this process: nothing downloaded could be "
+            "kept; mirror into a directory it may write (--data-dir / NC_DATA_DIR)"
+        )
+        if getattr(nc.source, "read_only", False):
+            # nothing downloaded could be stored: refused before the first request, not after each file
+            raise _fail(read_only)
+        rate = nc.settings.requests_per_second  # above 0: Settings refuses anything else
+        seconds = est["files_to_fetch"] / rate
         duration = f"{seconds / 60:,.0f} min" if seconds >= 90 else f"{max(1, round(seconds))} s"
         err.print(f"[dim]{POLITENESS}[/dim]")
         err.print(f"[dim]at {rate:g} requests/s this takes at least {duration}[/dim]")
@@ -687,10 +860,17 @@ def mirror(
             + (f", [red]{report.failed:,} failed[/red]" if report.failed else "")
         )
         for line in report.errors[:5]:
-            err.print(f"[red]{escape(line)}[/red]")
-        if report.stopped:
+            err.print(f"[red]{_esc(line)}[/red]")
+        if getattr(nc.source, "read_only", False):
+            # a write was refused for good (a directory of the mirror this process may not write): running
+            # the same command again cannot help
             err.print(
-                f"[red]stopped early: {escape(report.stopped)}[/red]\n"
+                f"[red]{_esc(read_only)}[/red]"
+                + (f"\n{report.not_attempted:,} files were not tried" if report.not_attempted else "")
+            )
+        elif report.stopped:
+            err.print(
+                f"[red]stopped early: {_esc(report.stopped)}[/red]\n"
                 f"{report.not_attempted:,} files were not tried; run the same command again later to continue"
             )
         elif report.failed:
@@ -720,20 +900,19 @@ def status(as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
         return
     per_job = data.pop("max_per_job", None)
     allowed = data.pop("allowed", None)
+    refusal = data.pop("refusal", None)
     for key, value in data.items():
+        if value is None:  # e.g. the release URL of a local release (JSON keeps it as null)
+            continue
         shown = f"{value:,}" if isinstance(value, int) and not isinstance(value, bool) else str(value)
-        out.print(Text(f"{key:>16}: {shown}"))  # paths and addresses are text, not markup
+        out.print(_text(f"{key:>16}: {shown}"))  # paths and addresses are text, not markup
     if per_job is not None:
         # What a server with these settings lets the API and MCP do; `mirror` here is not limited.
         if local:
             jobs = "none (a local release has nothing to download)"
         else:
-            jobs = (
-                f"at most {per_job:,} communities per job"
-                if allowed
-                else "none (NC_ALLOW_MIRROR=0, or offline)"
-            )
-        out.print(Text(f"{'API/MCP jobs':>16}: {jobs}"))
+            jobs = f"at most {per_job:,} communities per job" if allowed else f"none: {refusal or 'refused'}"
+        out.print(_text(f"{'API/MCP jobs':>16}: {jobs}"))
 
 
 # --------------------------------------------------------------------------- servers
@@ -802,9 +981,9 @@ def serve(
             )
     # The app mounts /mcp only when the MCP SDK imports (see api.create_app).
     endpoints = "API docs: /docs, " + ("MCP: /mcp, " if mcp_available() else "") + "guide: /llms.txt"
-    err.print(f"Neuron Communities Interface on http://{escape(host)}:{port}  ({endpoints})")
+    err.print(f"Neuron Communities Interface on http://{_esc(host)}:{port}  ({endpoints})")
     if local_name:
-        err.print(f"serving the local release {escape(local_name)} (read-only; nothing is downloaded)")
+        err.print(f"serving the local release {_esc(local_name)} (read-only; nothing is downloaded)")
     uvicorn.run(
         "nc_interface.api:create_app", factory=True, host=host, port=port, reload=reload, log_level=log_level
     )
@@ -865,7 +1044,8 @@ def local_build(
         typer.Option(
             "--tokenizer",
             help="tokenizer.json of the model (or a directory holding one) to show the prompts as text; "
-            "needs the package tokenizers. Without it the prompts show token ids.",
+            "needs the package tokenizers 0.x (pip install 'tokenizers>=0.15,<1'). Without it the prompts show "
+            "token ids.",
         ),
     ] = None,
     dataset_root: Annotated[
@@ -893,7 +1073,11 @@ def local_build(
         int, typer.Option("--max-prompts", help="Prompts stored per community (the most necessary first).")
     ] = 100,
     continuation: Annotated[
-        int, typer.Option("--continuation", help="Tokens of the original text shown after each prompt.")
+        int,
+        typer.Option(
+            "--continuation",
+            help="Tokens of the original text shown after each prompt (0: none; the next token is always kept).",
+        ),
     ] = 5,
     labels: Annotated[
         Path | None,
@@ -903,7 +1087,11 @@ def local_build(
         ),
     ] = None,
     force: Annotated[
-        bool, typer.Option("--force", help="Replace the local release already in --out.")
+        bool,
+        typer.Option(
+            "--force",
+            help="Replace the local release already in --out (refused when --out holds anything else).",
+        ),
     ] = False,
     tau_layer: Annotated[
         float,
@@ -958,27 +1146,27 @@ def local_build(
             raise _fail(f"could not write the release: {exc}") from None
     gamma_text = ", ".join(fmt_gamma(g) for g in result.gammas) or "none recorded"
     out.print(
-        Text(
+        _text(
             f"built the local release {result.name} ({result.release_id}) in {result.out} "
             f"({result.seconds:,.1f} s)"
         )
     )
     out.print(
-        Text(
+        _text(
             f"{result.communities:,} communities (of {result.candidates:,} in the dictionary) · gamma {gamma_text} · "
             f"{result.prompts_explained:,} prompts explained · geometry {result.geometry[0]}x{result.geometry[1]}"
         )
     )
     if result.decoded:
-        out.print(Text("prompts decoded with the tokenizer"))
+        out.print(_text("prompts decoded with the tokenizer"))
     else:
-        out.print(Text("prompts shown as token ids (not decoded: give --tokenizer to show them as text)"))
-    out.print(Text(f"labels: {result.labelled:,} of {result.communities:,} communities" if result.labelled else
+        out.print(_text("prompts shown as token ids (not decoded: give --tokenizer to show them as text)"))
+    out.print(_text(f"labels: {result.labelled:,} of {result.communities:,} communities" if result.labelled else
                    "no labels: the communities are 'unlabelled' (merge labels with --labels FILE)"))  # fmt: skip
     for note in result.notes[:10]:
-        err.print(Text(f"note: {note}", style="yellow"))
-    err.print(Text(f"note: {result.caps}", style="dim"))
-    out.print(Text(f"serve it: communities --local {result.out} serve"))
+        err.print(_text(f"note: {note}", style="yellow"))
+    err.print(_text(f"note: {result.caps}", style="dim"))
+    out.print(_text(f"serve it: communities --local {result.out} serve"))
 
 
 @local_app.command("check")
@@ -995,17 +1183,17 @@ def local_check(
     else:
         if report.get("name"):
             out.print(
-                Text(
+                _text(
                     f"local release {report['name']} ({report.get('release_id')}): "
                     f"{report.get('communities', 0):,} communities, {report.get('detail_files', 0):,} detail files read, "
                     f"prompts {'decoded' if report.get('decoded') else 'as token ids'}"
                 )
             )
         for warning in report["warnings"]:
-            err.print(Text(f"warning: {warning}", style="yellow"))
+            err.print(_text(f"warning: {warning}", style="yellow"))
         for problem in report["problems"]:
-            err.print(Text(f"problem: {problem}", style="red"))
-        out.print(Text("ok" if report["ok"] else f"{len(report['problems'])} problems"))
+            err.print(_text(f"problem: {problem}", style="red"))
+        out.print(_text("ok" if report["ok"] else f"{len(report['problems'])} problems"))
     if not report["ok"]:
         raise typer.Exit(1)
 

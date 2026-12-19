@@ -234,6 +234,7 @@ const S = {
   'card.clean': ['normal:', 'clean:'],
   'prompt.eod': ['Ende des Dokuments', 'end of document'],
   'strip.aria': ['Layer mit Neuronen: {layers}; Bereich {span}', 'Layers with neurons: {layers}; span {span}'],
+  'strip.ariaMain': ['Layer mit Neuronen des Hauptbereichs: {layers}; Bereich {span}', 'Layers with neurons of the main span: {layers}; span {span}'],
 
   // ---------------------------------------------------------------- charts
   'chart.explore': ['{title}: mit den Pfeiltasten erkunden', '{title}: explore with the arrow keys'],
@@ -288,7 +289,7 @@ const S = {
   'c.similarTip': ['Textähnlichkeit (Kosinus, 0 bis 1)', 'Text similarity (cosine, 0 to 1)'],
   'c.similarity': ['Ähnlichkeit', 'similarity'],
   'c.overlap': ['Überlappende Communities', 'Overlapping communities'],
-  'c.overlapIntro': ['Communities mit gemeinsamen Neuronen; Containment 1,0 heißt: die kleinere liegt ganz in der größeren.', 'Communities that share neurons; containment 1.0 means the smaller one lies entirely inside the larger.'],
+  'c.overlapIntro': ['Communities mit gemeinsamen Neuronen, gezählt über alle Neuronen beider, nicht nur über ihre Hauptbereiche; Containment 1,0 heißt: die kleinere liegt ganz in der größeren.', 'Communities that share neurons, counted over all neurons of both, not only those of their main spans; containment 1.0 means the smaller one lies entirely inside the larger.'],
   'c.overlapNone': ['Keine andere gespiegelte Community teilt Neuronen mit dieser.', 'No other mirrored community shares neurons with this one.'],
   'c.overlapNeedsDetail': ['Überlappungen brauchen die Detaildatei', 'Overlaps need the detail file'],
   'c.shared': [['{n} gemeinsames Neuron', '{n} gemeinsame Neuronen'], ['{n} shared neuron', '{n} shared neurons']],
@@ -306,6 +307,7 @@ const S = {
   'c.unlabelledName': ['Community {id} ohne Label', 'unlabelled community {id}'],
   'c.similarNoLabel': ['Diese Community hat kein Label: Es gibt keinen Text, mit dem sich andere vergleichen ließen.', 'This community has no label: there is no text to compare others with.'],
   'c.overlapNoneLocal': ['Keine andere Community teilt Neuronen mit dieser.', 'No other community shares neurons with this one.'],
+  'c.overlapNonePartialLocal': ['Keine andere Community, deren Detaildatei sich in diesem lokalen Release lesen lässt, teilt Neuronen mit dieser.', 'No other community whose detail file can be read in this local release shares neurons with this one.'],
   'c.noDetailLocal': ['Keine lesbare Detaildatei in der lokalen Welt', 'No readable detail file in the local world'],
   'c.noDetailLocalText': ['Der Index der lokalen Welt führt diese Community, ihr Verzeichnis enthält aber keine lesbare Detaildatei für sie. Gezeigt wird der Indexeintrag. Abhilfe: die Welt neu bauen (communities local build … --force) und danach den Server neu starten.', "The local world's index lists this community, but its directory holds no readable detail file for it. Shown is the index entry. To fix it, build the world again (communities local build … --force), then restart the server."],
   'c.noDetail': ['Detaildatei nicht verfügbar', 'Detail file not available'],
@@ -314,6 +316,8 @@ const S = {
   'c.noDetailReleaseText': ['Goodfires Release führt diese Community im Index, veröffentlicht aber keine Detaildatei für sie. Gezeigt wird der Indexeintrag; Tests, Neuronen, Teilbereiche und Prompts gibt es für sie nicht.', "Goodfire's release lists this community in its index but publishes no detail file for it. Shown is the index entry; there are no tests, neurons, sub-spans or prompts for it."],
   'c.notMirroredOffline': ['Die Detaildatei liegt nicht im lokalen Spiegel, und dieser Server ist offline (NC_OFFLINE=1): er lädt nichts herunter.', 'The detail file is not in the local mirror, and this server is offline (NC_OFFLINE=1): it downloads nothing.'],
   'c.notMirroredNoFetch': ['Die Detaildatei liegt nicht im lokalen Spiegel, und dieser Server lädt Detaildateien nicht beim Öffnen nach (NC_ALLOW_REMOTE_FETCH=0).', 'The detail file is not in the local mirror, and this server does not download detail files when they are opened (NC_ALLOW_REMOTE_FETCH=0).'],
+  'c.notMirroredReadOnly': ['Die Detaildatei liegt nicht im lokalen Spiegel, und das Datenverzeichnis dieses Servers ist schreibgeschützt: Er lädt nichts nach, weil er nichts Geladenes ablegen könnte.', "The detail file is not in the local mirror, and this server's data directory is read-only: nothing it downloaded could be kept, so it downloads nothing."],
+  'c.notMirrored': ['Die Detaildatei liegt nicht im lokalen Spiegel, und dieser Server lädt sie gerade nicht nach.', 'The detail file is not in the local mirror, and this server does not download it now.'],
   'c.mirrorAbsent': ['Das Release enthält keine Detaildatei für diese Community; es gibt nichts zu spiegeln.', 'The release has no detail file for this community; there is nothing to mirror.'],
   'c.overlapNoDetail': ['Ohne die Detaildatei dieser Community sind ihre Neuronen unbekannt.', "Without this community's detail file its neurons are unknown."],
   'c.mirrorThis': ['Diese Community spiegeln', 'Mirror this community'],
@@ -419,15 +423,28 @@ const S = {
   'n.communities': [['{n} Community enthält dieses Neuron', '{n} Communities enthalten dieses Neuron'], ['{n} community contains this neuron', '{n} communities contain this neuron']],
   'n.none': ['Keine Community enthält dieses Neuron.', 'No community contains this neuron.'],
   'n.nonePartial': ['Keine der gespiegelten Communities enthält dieses Neuron.', 'None of the mirrored communities contains this neuron.'],
-  'n.nonePartialLocal': ['Keine der Communities, deren Detaildatei im Verzeichnis der lokalen Welt liegt, enthält dieses Neuron.', "None of the communities whose detail file is in the local world's directory contains this neuron."],
+  'n.nonePartialLocal': ['Keine der Communities, deren Detaildatei sich in diesem lokalen Release lesen lässt, enthält dieses Neuron.', 'None of the communities whose detail file can be read in this local release contains this neuron.'],
   'n.noneHub': ['Als Always-on-Hub gehört es zu keiner Community.', 'As an always-on hub it belongs to no community.'],
-  'note.partial': ['Berücksichtigt sind nur die {n} von {total} Communities mit gespiegelter Detaildatei ({what}).', 'Only the {n} of {total} communities with a mirrored detail file are covered ({what}).'],
-  'note.partialLocal': ['Berücksichtigt sind nur die {n} von {total} Communities, deren Detaildatei im Verzeichnis der lokalen Welt liegt ({what}).', "Only the {n} of {total} communities whose detail file is in the local world's directory are covered ({what})."],
+  'n.wholeNote': ['Gezählt über alle Neuronen jeder Community, nicht nur über die ihres Hauptbereichs.', 'Counted over all neurons of each community, not only those of its main span.'],
+  // the server's coverage notes (serverNote below), in parts
+  'note.partial': [['Berücksichtigt ist nur {n} von {total} Communities, die einzige mit gespiegelter Detaildatei ({what}).', 'Berücksichtigt sind nur die {n} von {total} Communities mit gespiegelter Detaildatei ({what}).'], ['Only {n} of {total} communities is covered, the only one with a mirrored detail file ({what}).', 'Only the {n} of {total} communities with a mirrored detail file are covered ({what}).']],
+  'note.partialNone': ['Noch ist keine Detaildatei gespiegelt: Berücksichtigt ist keine der {total} Communities ({what}).', 'No detail file is mirrored yet: none of the {total} communities is covered ({what}).'],
+  'note.absent': [['{n} weitere Community hat keine Detaildatei im Release.', '{n} weitere Communities haben keine Detaildatei im Release.'], ['{n} more community has no detail file in the release.', '{n} more communities have no detail file in the release.']],
+  'note.partialAdvice': ['Eine vollständige Antwort braucht die Detaildateien aller Communities; sie alle zu spiegeln, entscheidet der Betreiber (auf der Kommandozeile), und es braucht Goodfires Zustimmung.', "A complete answer needs the detail files of all communities; mirroring all of them is the operator's decision (on the command line) and needs Goodfire's consent."],
+  'note.partialLocal': [['Berücksichtigt ist nur {n} von {total} Communities, die einzige, deren Detaildatei sich in diesem lokalen Release lesen lässt ({what}).', 'Berücksichtigt sind nur die {n} von {total} Communities, deren Detaildateien sich in diesem lokalen Release lesen lassen ({what}).'], ['Only {n} of {total} communities is covered, the only one whose detail file can be read in this local release ({what}).', 'Only the {n} of {total} communities whose detail files can be read in this local release are covered ({what}).']],
+  'note.partialLocalNone': ['In diesem lokalen Release lässt sich keine Detaildatei lesen: Berücksichtigt ist keine der {total} Communities ({what}).', 'No detail file can be read in this local release: none of the {total} communities is covered ({what}).'],
+  'note.partialLocalAdvice': ['Die übrigen brauchen einen neuen Build des Releases (communities local build).', 'The others need the release built again (communities local build).'],
   'note.overlaps': ['Überlappungen', 'overlaps'],
   'note.neurons': ['Neuron-Abfrage', 'neuron look-up'],
   'note.neuronFilters': ['Neuron-Filter', 'neuron filters'],
   'note.prompts': ['Prompt-Suche', 'prompt search'],
-  'note.seed': ['Zufällige Reihenfolge mit dem Startwert {seed}; seed:{seed} in der Suche wiederholt sie.', 'Random order, seed {seed}; add seed:{seed} to repeat it.'],
+  'note.seed': ['Zufällige Reihenfolge mit dem Startwert {seed}; mit seed:{seed} in der Suche bleibt sie beim Blättern erhalten und lässt sich wiederholen.', 'Random order, seed {seed}; add seed:{seed} to the query to page through or repeat this order.'],
+  'note.seedOtherSort': ['seed:{seed} bestimmt nur die Reihenfolge von sort:random; diese Antwort ist nach sort:{sort} sortiert (die andere Sortierung weglassen oder sort:random ergänzen, um in der zufälligen Reihenfolge zu blättern).', 'seed:{seed} orders only sort:random; this answer is sorted by {sort} (leave out the other sort, or add sort:random, to page through the random order).'],
+  // why the list of similar communities is empty (the server's X-NC-Note; serverNote below)
+  'similar.noWords': ['Community {id} hat weder Label noch Beschreibung, die sich vergleichen ließen (die Ähnlichkeit vergleicht ihre Wörter).', 'Community {id} has no label or description to compare (similarity compares their words).'],
+  'similar.noShared': ['Keine andere Community hat in Label oder Beschreibung ein Wort mit denen von Community {id} gemeinsam.', "No other community's label or description shares a word with those of community {id}."],
+  'similar.noSharedText': ['Label und Beschreibung keiner Community haben ein Wort mit diesem Text gemeinsam.', "No community's label or description shares a word with this text."],
+  'similar.unlabelled': ['Die Communities dieses Releases haben keine Labels; es gibt also noch nichts zu vergleichen.', 'The communities of this release are unlabelled, so there is nothing to compare yet.'],
 
   // ---------------------------------------------------------------- in a frame, or a window another site opened
   'gate.community': ['Community', 'Community'],
@@ -435,6 +452,16 @@ const S = {
   'gate.text': ['Eine andere Seite zeigt diese in einem Rahmen oder hat ihr Fenster geöffnet und kann ihre Adresse setzen. Communities und Neuronen aus der Adresse öffnen sich deshalb erst auf Klick: Die andere Seite soll diesen Server keine Daten laden lassen.', 'Another page shows this one in a frame or opened its window, and can set its address. Communities and neurons named in the address therefore open only when you click: the other page must not make this server load data.'],
   'gate.openCommunity': ['Community {id} öffnen', 'Open community {id}'],
   'gate.openNeuron': ['Neuron {ref} öffnen', 'Open neuron {ref}'],
+  'frame.noTab': ['Hat sich kein neuer Tab geöffnet, lässt dieser Rahmen (oder der Browser) die Seite keine neuen Fenster öffnen.', 'If no new tab opened, this frame (or the browser) does not let the page open new windows.'],
+  'frame.noPrint': ['Dieser Rahmen lässt die Seite nicht drucken.', 'This frame does not let the page print.'],
+  'frame.openOwn': ['Die Adresse kopieren und in einem eigenen Tab öffnen:', 'Copy the address and open it in a tab of its own:'],
+  'frame.address': ['Adresse', 'Address'],
+  'frame.copy': ['Adresse kopieren', 'Copy address'],
+  'frame.titleTab': ['Neuer Tab', 'New tab'],
+  'frame.titlePrint': ['Drucken', 'Print'],
+  'frame.titleReady': ['Dokument geladen', 'Document loaded'],
+  'frame.ready': ['Das Dokument ist da, hat aber zu lange gebraucht: Einen neuen Tab öffnet der Browser nur gleich nach einem Klick.', 'The document is here, but it took too long: the browser opens a new tab only right after a click.'],
+  'frame.openDoc': ['Dokument öffnen', 'Open document'],
 
   // ---------------------------------------------------------------- mirror
   'mirror.loading': ['Spiegel-Status wird geladen …', 'Loading the mirror status…'],
@@ -449,6 +476,7 @@ const S = {
   'mirror.consent': ['Goodfires Bedingungen erlauben die persönliche, nicht-kommerzielle Nutzung der Daten; vor einem vollständigen Spiegel bitte Goodfire um Zustimmung fragen.', "Goodfire's terms allow personal, non-commercial use of the data; ask Goodfire for consent before making a full mirror."],
   'mirror.offline': ['Der Server läuft offline (NC_OFFLINE=1); Downloads sind abgeschaltet.', 'The server runs offline (NC_OFFLINE=1); downloads are switched off.'],
   'mirror.notAllowed': ['Spiegeln ist auf diesem Server abgeschaltet (NC_ALLOW_MIRROR=0).', 'Mirroring is switched off on this server (NC_ALLOW_MIRROR=0).'],
+  'mirror.readOnly': ['Das Datenverzeichnis dieses Servers ist schreibgeschützt: Er spiegelt nichts und lädt nichts nach; er liest den vorhandenen Spiegel, wie er ist.', "This server's data directory is read-only: it mirrors and downloads nothing, and serves the existing mirror as it is."],
   'mirror.confirm': ['Alle fehlenden Detaildateien jetzt herunterladen?', 'Download all missing detail files now?'],
   'mirror.confirmPlan': [['{n} Detaildatei (etwa {size}) jetzt herunterladen?', '{n} Detaildateien (etwa {size}) jetzt herunterladen?'], ['Download {n} detail file (about {size}) now?', 'Download {n} detail files (about {size}) now?']],
   'mirror.download': ['Herunterladen', 'Download'],
@@ -510,24 +538,95 @@ export function className(id, fallback) {
   return t(`class.${id}`, null, fallback || id || '?');
 }
 
-const NOTE_RE = /^(.+?) cover(?:s)? only the ([\d,.]+) of ([\d,.]+) communities whose detail files are mirrored/i;
-const SEED_RE = /^random order, seed (\d{1,15}); add seed:\1 to repeat it\.?$/i;
+// The coverage notes of the server (service.py, _coverage_note), every wording it sends; <what> is
+// "neuron filters cover", "prompt search covers", "neuron look-ups cover" or "overlaps cover":
+//   Goodfire: "<what> only the N of M communities whose detail files are mirrored[ (K more have no
+//   detail file in the release)]; a complete answer needs the detail files of all communities, and
+//   mirroring all of them is the operator's decision (on the command line) and needs Goodfire's consent"
+//   local: "<what> only the N of M communities whose detail files can be read in this local release;
+//   the others need the release built again (`communities local build`)"
+// A note matches as a whole or not at all: any other wording is shown in the server's own words.
+const NUM = '(\\d{1,3}(?:,\\d{3})+|\\d+)';
+const NOTE_GOODFIRE = new RegExp(`^(.+?) covers? only the ${NUM} of ${NUM} communities whose detail files are mirrored(?: \\(${NUM} more have no detail file in the release\\))?; a complete answer needs the detail files of all communities, and mirroring all of them is the operator's decision \\(on the command line\\) and needs Goodfire's consent\\.?$`);
+const NOTE_LOCAL = new RegExp(`^(.+?) covers? only the ${NUM} of ${NUM} communities whose detail files can be read in this local release; the others need the release built again \\(\`communities local build\`\\)\\.?$`);
+const SEED_RE = /^random order, seed (\d{1,15}); add seed:\1 to (?:the query to page through or repeat this order|repeat it)\.?$/i;
+// seed:N next to another order (search.py, parse_query): the seed orders only sort:random
+const SEED_OTHER_SORT_RE = /^seed:(\d{1,15}) orders only sort:random; this answer is sorted by ([a-z]+) \(leave out the other sort, or add sort:random, to page through the random order\)\.?$/;
+// Why a list of similar communities is empty (X-NC-Note of api/v1/similar; service.py,
+// similar_with_note), with the remark of a release without labels at its end, or not.
+const SIMILAR_NOTES = [
+  [/^community (\d{1,12}) has no label or description to compare \(similarity compares their words\)$/, 'similar.noWords'],
+  [/^no other community's label or description shares a word with those of community (\d{1,12})$/, 'similar.noShared'],
+  [/^no community's label or description shares a word with this text()$/, 'similar.noSharedText'],
+];
+const UNLABELLED_RELEASE = '; the communities of this release are unlabelled, so there is nothing to compare yet';
 const NOTE_WHAT = {
   'prompt search': 'note.prompts', 'neuron look-ups': 'note.neurons', 'neuron look-up': 'note.neurons',
   'neuron filters': 'note.neuronFilters', 'neuron filter': 'note.neuronFilters', overlaps: 'note.overlaps',
 };
 
+// Why the server downloads nothing, every reason it gives: why a detail file that is not mirrored is not fetched
+// (upstream.py: OFFLINE_REASON, NO_REMOTE_FETCH_REASON, READ_ONLY_REASON; a not_mirrored error ends with it:
+// "<file> is not in the local mirror and <reason>"), and why it runs no mirror job (service.py,
+// mirror_job_refusal: the `refusal` of GET api/v1/mirror; a local release says its own).  A reason matches as a
+// whole or not at all; the page shows any other in the server's own words, so it never names a cause (a setting
+// the operator would change) that the server did not give.
+const FETCH_REASONS = new Map([
+  ['offline mode is on (NC_OFFLINE=1 / --offline): nothing is downloaded', 'c.notMirroredOffline'],
+  ['fetching files on demand is switched off on this server (NC_ALLOW_REMOTE_FETCH=0)', 'c.notMirroredNoFetch'],
+  ['the data directory is read-only for this server: nothing fetched could be kept', 'c.notMirroredReadOnly'],
+]);
+const MIRROR_REFUSALS = new Map([
+  ['mirror jobs are switched off on this server (NC_ALLOW_MIRROR=0)', 'mirror.notAllowed'],
+  ['the server is offline (NC_OFFLINE=1); nothing can be downloaded', 'mirror.offline'],
+  ['the data directory of this server is read-only: nothing downloaded could be kept (a finished mirror on a read-only mount is served as it is)', 'mirror.readOnly'],
+]);
+const NOT_MIRRORED_RE = /^\S+ is not in the local mirror and (.+)$/;
+
+/** A reason above, as the server says it on its own, in the interface language; null for any other wording. */
+function knownReason(s) {
+  const key = MIRROR_REFUSALS.get(s) ?? FETCH_REASONS.get(s);
+  return key ? t(key) : null;
+}
+
 /**
- * A note of the server (English) in the interface language, where its form is known; the
- * server's own words otherwise (never a sentence half in German, half in English).  `local`: the
- * server serves a local release, whose detail files are in its directory rather than mirrored.
+ * Why the server downloads nothing (above), in the interface language: a reason, the refusal of mirror jobs, or
+ * a not_mirrored error's detail, which names the file (the community's, which the page shows anyway) and ends
+ * with the reason; null for a wording the page does not know (the caller then shows the server's own words).
  */
-export function serverNote(text, { local = false } = {}) {
-  const seed = SEED_RE.exec(String(text || ''));
+export function serverReason(text) {
+  const s = String(text || '').trim();
+  const detail = NOT_MIRRORED_RE.exec(s);
+  return knownReason(s) ?? (detail && FETCH_REASONS.has(detail[1]) ? t(FETCH_REASONS.get(detail[1])) : null);
+}
+
+/**
+ * A note of the server (English) in the interface language, where its wording is known (the seed of a
+ * random order or a seed next to another order, why no community is similar, the coverage notes above,
+ * each whole, and the reasons for downloading nothing above, each on its own); the server's own
+ * words otherwise: never a sentence half in German, half in English, and nothing of it left out.
+ */
+export function serverNote(text) {
+  const s = String(text || '');
+  const reason = knownReason(s.trim());
+  if (reason) return reason;
+  const seed = SEED_RE.exec(s);
   if (seed) return t('note.seed', { seed: seed[1] }); // a string: a seed is not written as 650,704
-  const m = NOTE_RE.exec(String(text || ''));
-  const what = m && NOTE_WHAT[m[1].trim().toLowerCase()];
-  if (!what) return String(text || '');
-  const num = (s) => Number(String(s).replace(/[^\d]/g, ''));
-  return t(local ? 'note.partialLocal' : 'note.partial', { what: t(what), n: num(m[2]), total: num(m[3]) });
+  const otherSort = SEED_OTHER_SORT_RE.exec(s);
+  if (otherSort) return t('note.seedOtherSort', { seed: otherSort[1], sort: otherSort[2] });
+  const bare = s.endsWith(UNLABELLED_RELEASE) ? s.slice(0, -UNLABELLED_RELEASE.length) : s;
+  for (const [re, key] of SIMILAR_NOTES) {
+    const sim = re.exec(bare);
+    if (sim) return bare === s ? t(key, { id: sim[1] }) : `${t(key, { id: sim[1] })} ${t('similar.unlabelled')}`;
+  }
+  const goodfire = NOTE_GOODFIRE.exec(s);
+  const local = goodfire ? null : NOTE_LOCAL.exec(s);
+  const m = goodfire || local;
+  const whatKey = m && Object.hasOwn(NOTE_WHAT, m[1]) ? NOTE_WHAT[m[1]] : null;
+  if (!whatKey) return s;
+  const num = (v) => Number(String(v).replace(/,/g, ''));
+  const vars = { n: num(m[2]), total: num(m[3]), what: t(whatKey) };
+  if (local) return `${t(vars.n ? 'note.partialLocal' : 'note.partialLocalNone', vars)} ${t('note.partialLocalAdvice')}`;
+  const absent = goodfire[4] != null ? `${t('note.absent', { n: num(goodfire[4]) })} ` : '';
+  return `${t(vars.n ? 'note.partial' : 'note.partialNone', vars)} ${absent}${t('note.partialAdvice')}`;
 }

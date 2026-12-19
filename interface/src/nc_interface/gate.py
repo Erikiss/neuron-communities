@@ -5,9 +5,9 @@ request body is touched:
 
 * **Host check** - only host names this server is meant to answer to
   (DNS-rebinding protection for a server on ``localhost``).
-* **Cross-site check** - a request that a web page of another site makes is
+* **Cross-site check** - a request that a web page of another origin makes is
   refused (``Sec-Fetch-Site``, else ``Origin`` against ``Host``), unless that
-  site is listed in NC_CORS_ORIGINS or the request follows a link.  Otherwise
+  origin is listed in NC_CORS_ORIGINS or the request follows a link.  Otherwise
   any page the user visits could make a server on ``localhost`` download the
   whole release (``<img src=http://127.0.0.1:8000/c/ID>``).  Programs (curl,
   agents, the hive app) send neither header and pass.
@@ -48,8 +48,10 @@ LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 PROTECTED = ("/api/", "/mcp", "/c/")
 #: Largest request body accepted (batch requests included).
 MAX_BODY_BYTES = 2 * 1024 * 1024
-#: Sec-Fetch-Site values of requests a page makes to its own site, or a person makes (typed address, bookmark).
-FRIENDLY_SITES = frozenset({"same-origin", "same-site", "none"})
+#: Sec-Fetch-Site values of requests a page makes to its own origin, or a person makes (typed address, bookmark).
+#: Not ``same-site``: every other port of 127.0.0.1 or localhost is the same site, so a page of any other local
+#: web server would count as one of ours.
+FRIENDLY_SITES = frozenset({"same-origin", "none"})
 #: Sent with every response: no URL (which may carry ?api_key=) leaks to other sites; no type sniffing;
 #: and Colab's older port proxy must not store answers inside the notebook file.
 SECURITY_HEADERS = (
@@ -157,24 +159,35 @@ class _TooLarge(Exception):
     pass
 
 
-#: One query parameter: what comes before it, its name (possibly percent-encoded) and its value.  A value
-#: ends at a "?" too, so that a "=" in the path (``/x/a=b?api_key=…``) cannot swallow the query after it.
-_PARAM = re.compile(r"(?P<lead>^|[?&;\s])(?P<name>[^=&;#?\s\"']+)=(?P<value>[^&;#?\s\"']*)")
+#: Where a query parameter starts: what comes before it and its name (possibly percent-encoded), up to the "=".
+#: Only that much is matched, so a parameter may start inside the value of another (``/x/a=b?api_key=…``).
+_PARAM = re.compile(r"(?P<lead>^|[?&;\s])(?P<name>[^=&;#?\s\"']+)=")
+#: The value of a parameter as the gate reads it (``parse_qs`` ends it only at "&"; a log line at a space).
+_VALUE = re.compile(r"[^&\s]*")
 
 
 def redact(text: str) -> str:
     """``text`` with the value of every ``api_key`` parameter masked, however its name is spelt or encoded.
 
-    The gate reads the key from the decoded query (``api%5Fkey=…`` counts), so the
-    log has to recognise every spelling that decodes to ``api_key``.
+    The gate reads the key from the decoded query (``api%5Fkey=…`` counts), so the log has to recognise
+    every spelling that decodes to ``api_key``; and it reads the value up to the next "&", so the mask
+    covers it that far (a key may hold ``?``, ``;``, ``'``, ``"`` or ``#``).
     """
-
-    def mask(m: re.Match[str]) -> str:
-        if m.group("value") and unquote_plus(m.group("name")).lower() == "api_key":
-            return f"{m.group('lead')}{m.group('name')}=***"
-        return m.group(0)
-
-    return _PARAM.sub(mask, text) if "=" in text else text
+    if "=" not in text:
+        return text
+    out: list[str] = []
+    done = 0
+    for m in _PARAM.finditer(text):
+        if m.start("name") < done or unquote_plus(m.group("name")).lower() != "api_key":
+            continue
+        value = _VALUE.match(text, m.end())
+        if value is None or not value.group(0):
+            continue
+        out.append(text[done : m.end()])
+        out.append("***")
+        done = value.end()
+    out.append(text[done:])
+    return "".join(out)
 
 
 class RedactKeys(logging.Filter):
@@ -221,9 +234,10 @@ class Gate:
         """Whether this is a request that a web page of another site makes, and it is not let in.
 
         Browsers say where a request comes from in ``Sec-Fetch-Site``: requests of a
-        page to its own site (``same-origin`` even behind a proxy that serves the page
-        under another host name, as Colab's does), ``same-site`` ones and those a person
-        starts (``none``) pass.  A cross-site request passes when NC_CORS_ORIGINS lists
+        page to its own origin (``same-origin``, even behind a proxy that serves the page
+        under another host name, as Colab's does) and those a person starts (``none``)
+        pass.  ``same-site`` counts as another site: on 127.0.0.1 every other port is the
+        same site.  A cross-site request passes when NC_CORS_ORIGINS lists
         its origin, or when it is a navigation (GET or HEAD).  Pages without community
         data may be navigated to in any way, frames included (Colab and Jupyter show the
         start page in one).  Paths with community data only take a link the person
@@ -320,8 +334,8 @@ class Gate:
                 send,
                 403,
                 "cross_site",
-                "a web page of another site may not call this server; list that site's origin in "
-                "NC_CORS_ORIGINS to allow it",
+                "a web page of another origin (another site, or another port of this host) may not call "
+                "this server; list that origin in NC_CORS_ORIGINS to allow it",
             )
             return
 

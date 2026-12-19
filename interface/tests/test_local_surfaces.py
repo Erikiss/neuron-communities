@@ -13,15 +13,18 @@ build it).
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 import respx
+from typer.testing import CliRunner
 
 from nc_interface import notebook, render
 from nc_interface.api import LocalReleaseInfo, ServerInfo
+from nc_interface.cli import app as cli_app
 from nc_interface.config import Settings
 from nc_interface.glossary import glossary, llms_txt
 from nc_interface.local import LOCAL_MIRROR_REFUSAL
@@ -430,6 +433,8 @@ def no_notebook_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """No server or shared service of the notebook before the test, and none left behind."""
     monkeypatch.setattr(notebook, "_current", None)
     monkeypatch.setattr(notebook, "_nc", None)
+    monkeypatch.setattr(notebook, "_exported", {})
+    monkeypatch.setattr(notebook, "_users", {})
     yield
     if notebook._current is not None:
         notebook._current.stop()
@@ -469,6 +474,89 @@ def test_the_notebook_refuses_what_a_local_release_does_not_need(
     with pytest.raises(ValueError, match="leave out nc"):
         notebook.start(nc, local=built)
     assert notebook._current is None
+
+
+def test_shell_commands_in_the_notebook_read_the_same_release(
+    built, tmp_path, monkeypatch, no_http, no_notebook_state
+):
+    for name in ("NC_LOCAL_RELEASE", "NC_RELEASE_URL"):  # registered, so that monkeypatch removes them again
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("NC_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("NC_OFFLINE", "1")
+    nc = notebook.open_communities(local=built)
+    assert os.environ["NC_LOCAL_RELEASE"] == str(nc.settings.local_release)
+    # `!communities ...` is a process of its own: it reads the release from the environment.
+    shell = CliRunner().invoke(cli_app, ["info", "--json"], catch_exceptions=False)
+    assert shell.exit_code == 0 and json.loads(shell.output)["source"] == "local:fx"
+    # A later service keeps to it, until local= names another (None: Goodfire's release).
+    assert notebook.open_communities(offline=True).is_local
+    assert not notebook.open_communities(local=None).is_local and "NC_LOCAL_RELEASE" not in os.environ
+
+
+def test_goodfires_release_after_a_local_release_is_your_own_release_url_again(
+    built, tmp_path, monkeypatch, no_http, no_notebook_state
+):
+    # Before: local=DIR removed your own NC_RELEASE_URL from the environment and nothing kept it, so
+    # release_url=None or local=None (Goodfire's release as you set it up) served the current release instead,
+    # for the cells and for shell commands.
+    monkeypatch.setenv("NC_LOCAL_RELEASE", "")  # registered, so that monkeypatch removes it again
+    monkeypatch.delenv("NC_LOCAL_RELEASE")
+    monkeypatch.setenv("NC_RELEASE_URL", fr.RELEASE_URL)  # yours, set before the notebook ran (%env)
+    monkeypatch.setenv("NC_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("NC_OFFLINE", "1")
+    for back in ({"release_url": None}, {"local": None}):
+        assert notebook.open_communities(local=built).is_local and "NC_RELEASE_URL" not in os.environ
+        nc = notebook.open_communities(**back)
+        assert not nc.is_local and nc.settings.release_url == fr.RELEASE_URL
+        assert os.environ["NC_RELEASE_URL"] == fr.RELEASE_URL and not notebook._ours("NC_RELEASE_URL")
+        assert Settings.from_env().release_url == fr.RELEASE_URL  # what `!communities ...` reads
+
+
+def test_a_release_url_after_a_local_release_is_goodfires_release(
+    built, tmp_path, monkeypatch, no_http, no_notebook_state
+):
+    # Before: the NC_LOCAL_RELEASE the notebook had set itself made open_communities(release_url=URL) fail with
+    # "a local release ... and a release URL ... are both set", and a release URL never reached shell commands.
+    for name in ("NC_LOCAL_RELEASE", "NC_RELEASE_URL"):  # registered, so that monkeypatch removes them again
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("NC_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("NC_OFFLINE", "1")
+    assert notebook.open_communities(local=built).is_local
+    url = fr.RELEASE_URL
+    nc = notebook.open_communities(release_url=url)
+    assert not nc.is_local and nc.settings.release_url == url
+    shell = Settings.from_env()  # what `!communities ...` reads
+    assert shell.release_url == url and shell.local_release is None
+    assert notebook.open_communities().settings.release_url == url  # later services keep to it
+    # and back: the release URL handed to the shell does not stand in the way of a local release
+    again = notebook.open_communities(local=built)
+    assert again.is_local and "NC_RELEASE_URL" not in os.environ
+    assert notebook.open_communities(local=None).settings.release_url is None
+    assert notebook.open_communities(local=built).is_local
+    goodfires = notebook.open_communities(release_url=None)  # names Goodfire's release, as local=None does
+    assert not goodfires.is_local and "NC_LOCAL_RELEASE" not in os.environ
+    with pytest.raises(ValueError, match=r"local=None: Goodfire's release"):
+        notebook.open_communities(local=built, release_url=url)
+
+
+def test_mcp_info_for_a_local_world_names_its_directory(
+    built, tmp_path, monkeypatch, no_http, no_notebook_state, capsys
+):
+    monkeypatch.setenv("NC_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(notebook, "in_colab", lambda: True)
+    notebook.open_communities(local=built)
+    info = notebook.mcp_info()
+    assert info["local"] == "fx" and info["stdio"] == {
+        "command": "communities",
+        "args": ["--local", "DIR", "mcp"],
+    }
+    out = capsys.readouterr().out
+    assert "communities --local DIR mcp" in out and "communities --local DIR serve" in out
+    assert "lokalen Welt fx" in out and "local world fx" in out
+    assert "Tunnel" in out and "NC_API_KEYS" in out and "Goodfire" not in out
+    no_path(out + json.dumps(info), built, tmp_path)
 
 
 def test_the_notebook_says_when_goodfires_release_is_served(nc, no_notebook_state, capsys):

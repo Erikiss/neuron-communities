@@ -4,7 +4,7 @@
 
 import { api, isAbort } from './api.js';
 import { h, icon, replace, skeleton, showControls } from './dom.js';
-import { t } from './i18n.js';
+import { t, serverNote } from './i18n.js';
 import { notice, errorBox, copyButton } from './ui.js';
 import { card } from './search.js';
 import { defaultState, searchHash } from './state.js';
@@ -58,7 +58,10 @@ export function neuronPage(ref, ctx) {
     const info = ctx.getInfo() || {};
     const nLayers = Array.isArray(info.layers) ? info.layers[1] - info.layers[0] + 1 : 30;
     const list = res.communities || [];
-    const partial = res.indexed != null && res.total != null && res.indexed < res.total;
+    // the server's note on how much of the release the answer covers (none when it covers all; for
+    // a hub that no community holds, its note says so, as the hub notice below does already)
+    const cover = res.note && !(res.always_on && !list.length) ? String(res.note) : null;
+    const partial = !!cover;
     const search = searchHash({ ...defaultState(), q: n.id || ref }) || '#';
     const local = isLocal();
     const where = { layer: String(n.layer ?? '?'), index: String(n.index ?? '?') };
@@ -74,11 +77,14 @@ export function neuronPage(ref, ctx) {
           copyButton(t('act.copyRef'), () => String(n.id || ref)),
           h('a', { class: 'btn btn-small', href: search }, icon('search', 15), h('span', null, t('n.search'))))),
       res.always_on ? notice('info', t('n.hubTitle'), h('p', null, t('n.hubText'))) : null,
-      partial ? notice('info', null, h('p', null, t(local ? 'note.partialLocal' : 'note.partial', { what: t('note.neurons'), n: Number(res.indexed), total: Number(res.total) }))) : null,
+      cover ? notice('info', null, h('p', null, serverNote(cover))) : null,
       h('section', { class: 'c-sec', 'aria-labelledby': 'n-list-h' },
         h('h2', { class: 'sec-title', id: 'n-list-h' }, t('n.communities', { n: list.length })),
+        // membership counts over all neurons of a community: each card names its main span's
+        // figures as such and adds the whole community's
+        list.length ? h('p', { class: 'sec-intro' }, t('n.wholeNote')) : null,
         list.length
-          ? h('ol', { class: 'cards cards-compact' }, list.map((c) => card({ community: c, matched: [], snippet: null, prompts: [] }, nLayers)))
+          ? h('ol', { class: 'cards cards-compact' }, list.map((c) => card({ community: c, matched: [], snippet: null, prompts: [] }, nLayers, { whole: true })))
           : h('p', { class: 'muted' }, res.always_on ? t('n.noneHub') : partial ? t(local ? 'n.nonePartialLocal' : 'n.nonePartial') : t('n.none'))));
   }
 

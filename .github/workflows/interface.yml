@@ -40,6 +40,13 @@ jobs:
         run: ruff check .
       - name: ruff format
         run: ruff format --check .
+      # The page's scripts are served as they are, with no build step: a syntax error in one would ship a blank
+      # page.  Checked as the pages load them, and nothing is run (Node comes with the runner image): every
+      # script a page names is there, a classic script (js/boot.js) parses as one, and the ES modules parse and
+      # link as a browser links them before it runs any (an import of a file that is not there, or of a name
+      # its module does not export, leaves the page without its scripts as well).
+      - name: The web page's scripts parse and link
+        run: node --experimental-vm-modules --no-warnings tests/web_modules.mjs
 
   test:
     runs-on: ubuntu-latest
@@ -47,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.12", "3.13"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -61,8 +68,66 @@ jobs:
       # resolves, which is a later release.
       - name: Install
         run: python -m pip install -e ".[dev]" "opentelemetry-api!=1.46.0"
-      # The dev extra brings numpy for the tests of `communities local build` (a synthetic world written
-      # by the tests); pyproject's addopts deselect the tests marked live (they would talk to
-      # static.goodfire.ai) and slow (they run the pipeline's smoke test, which needs torch).
+      # What pip resolved for the optional test dependencies: a new upstream release that breaks a test shows
+      # here at once (tokenizers 1.0, with another API, is why the extras say <1).
+      - name: Versions of the optional test dependencies
+        run: python -m pip list 2>/dev/null | grep -iE '^(tokenizers|numpy|nbformat|cmarkgfm) ' || true
+      # The dev extra brings numpy and tokenizers for the tests of `communities local build` (a synthetic
+      # world written by the tests), nbformat for the check of the Colab notebook and cmarkgfm for the check
+      # of the Markdown that GitHub-flavoured views show; pyproject's addopts deselect the tests marked live
+      # (they would talk to static.goodfire.ai) and slow (they run the pipeline's smoke test, which needs
+      # torch).  Node (on the runner image) runs the page's own translation of every note wording of the
+      # service (tests/test_web_notes.py with tests/web_notes.mjs), the note js/boot.js shows when the
+      # page's scripts failed or hang (tests/test_web_boot.py with tests/web_boot.mjs) and the decisions of
+      # js/ui.js about its messages in a frame (tests/test_web_ui.py with tests/web_ui.mjs).  The contract
+      # tests of the hive and of PeTTa need checkouts of those projects (OMEGAHIVE_SRC, OMEGA_SRC, PETTA_PATH)
+      # and are skipped here.
       - name: Test
         run: python -m pytest
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build the sdist and the wheel
+        run: python -m pip install build && python -m build
+      # The wheel must carry the whole page (it has no build step of its own).
+      - name: The wheel carries the web page
+        run: |
+          python - <<'EOF'
+          import pathlib, sys, zipfile
+          web = pathlib.Path("src/nc_interface/web")
+          need = {"nc_interface/web/" + p.relative_to(web).as_posix() for p in web.rglob("*") if p.is_file()}
+          wheel = next(pathlib.Path("dist").glob("*.whl"))
+          missing = sorted(need - set(zipfile.ZipFile(wheel).namelist()))
+          sys.exit(f"{wheel.name} lacks {missing}" if missing else 0)
+          EOF
+      # The sdist carries the tests and every file they read (Dockerfile, docker-compose.yml, the notebook).
+      - name: The tests pass from the sdist
+        run: |
+          mkdir ../sdist && tar -xzf dist/*.tar.gz -C ../sdist --strip-components=1
+          cd ../sdist && python -m pip install ".[dev]" && python -m pytest -p no:cacheprovider
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build the image
+        run: docker build -t neuron-communities-interface:ci .
+      # Offline, so that the container asks Goodfire for nothing; /healthz answers without the release.
+      - name: The container becomes healthy
+        run: |
+          docker run -d --name nc -e NC_OFFLINE=1 neuron-communities-interface:ci
+          for _ in $(seq 1 36); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' nc)
+            echo "health: $status"
+            if [ "$status" = healthy ]; then exit 0; fi
+            sleep 5
+          done
+          docker logs nc
+          exit 1

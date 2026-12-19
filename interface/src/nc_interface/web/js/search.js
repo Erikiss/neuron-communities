@@ -144,6 +144,9 @@ export function createSearchView({ getInfo }) {
   // sort:random without a seed: the server draws one for the first page and names it in res.query.seed;
   // later pages of the list on screen send it back, or each page would be another shuffle
   let seed = null;
+  // the query names neurons: a community is listed for a neuron it holds, anywhere in it (the cards
+  // name the main span's figures as such and add the whole community's)
+  let byNeuron = false;
 
   const el = h('section', { class: 'view view-search', 'aria-labelledby': 'search-title' });
 
@@ -291,6 +294,7 @@ export function createSearchView({ getInfo }) {
       hasResults = true;
       const drawn = res.query ? res.query.seed : null;
       seed = Number.isSafeInteger(drawn) ? drawn : null;
+      byNeuron = !!(res.query && Array.isArray(res.query.neurons) && res.query.neurons.length);
       total = res.total;
       nextOffset = res.next_offset;
       facets = {
@@ -315,6 +319,7 @@ export function createSearchView({ getInfo }) {
       loadedKey = null;
       hasResults = false;
       seed = null;
+      byNeuron = false;
       hitsShown = [];
       notes = [];
       facets = { classes: {}, gammas: {} }; // the counts of an earlier search would mislead
@@ -375,7 +380,7 @@ export function createSearchView({ getInfo }) {
         h('a', { href: neuronHash(ref) }, t('search.openNeuron', { ref }))));
     }
     for (const note of notes) {
-      notesBox.appendChild(notice('info', null, h('p', null, serverNote(note, { local: isLocal() }))));
+      notesBox.appendChild(notice('info', null, h('p', null, serverNote(note))));
     }
   }
 
@@ -412,7 +417,7 @@ export function createSearchView({ getInfo }) {
     const nLayers = info && Array.isArray(info.layers) ? info.layers[1] - info.layers[0] + 1 : 30;
     let first = null;
     for (const hit of hits) {
-      const li = card(hit, nLayers);
+      const li = card(hit, nLayers, { whole: byNeuron });
       list.appendChild(li);
       first = first || li;
       shown += 1;
@@ -658,8 +663,9 @@ export function createSearchView({ getInfo }) {
       if (!lastOpened) return null;
       return list.querySelector(`a.card-link[data-id="${CSS.escape(lastOpened)}"]`);
     },
-    refresh() {
-      if (hasResults) run({ sameOrder: true });
+    /** Search again, keeping the order of the list on screen; `retry`: also after a failed search (a new API key). */
+    refresh({ retry = false } = {}) {
+      if (hasResults || retry) run({ sameOrder: true });
     },
     onLang() {
       texts();
@@ -672,7 +678,12 @@ export function createSearchView({ getInfo }) {
 
 const FIELD_KEYS = { name: 'field.name', description: 'field.description', taxonomy: 'field.taxonomy', class: 'field.class', example: 'field.example', prompts: 'field.prompts', id: 'field.id', neurons: 'field.neurons' };
 
-export function card(hit, nLayers = 30) {
+/**
+ * A result card.  `whole`: the community is listed for a neuron it holds, which counts over all its
+ * neurons (a neuron look-up, a neuron filter): the main span's figures are named as such, and the
+ * whole community's follow (as the CLI and the API's total do).
+ */
+export function card(hit, nLayers = 30, { whole = false } = {}) {
   const c = hit.community;
   // a community without a label (a local release) is named after its id: "unlabelled community 7"
   const name = displayName(c);
@@ -710,12 +721,21 @@ export function card(hit, nLayers = 30) {
     li.appendChild(h('p', { class: 'card-found' }, t('card.foundIn'), ' ', matched.map((f) => t(FIELD_KEYS[f] || f, null, f)).join(', ')));
   }
 
+  const all = whole && c.total && c.total.n_neurons != null ? c.total : null;
+  const figures = (n, layers, lo, hi) => [
+    h('span', null, h('strong', null, fmtInt(n)), ' ', t('unit.neurons', { n })),
+    h('span', null, h('strong', null, fmtInt(layers)), ' ', t('unit.layers', { n: layers }), ' ', h('span', { class: 'mono' }, spanText(lo, hi)))];
   li.appendChild(h('p', { class: 'card-stats' },
-    h('span', null, h('strong', null, fmtInt(c.n_neurons)), ' ', t('unit.neurons', { n: c.n_neurons })),
-    h('span', null, h('strong', null, fmtInt(c.n_layers)), ' ', t('unit.layers', { n: c.n_layers }), ' ', h('span', { class: 'mono' }, spanText(c.layer_min, c.layer_max))),
+    all ? h('span', { class: 'card-stats-label' }, `${t('stats.main')}:`) : null,
+    ...figures(c.n_neurons, c.n_layers, c.layer_min, c.layer_max),
     h('span', null, h('strong', null, fmtInt(c.n_prompts)), ' ', t('unit.prompts', { n: c.n_prompts }))));
+  if (all) {
+    li.appendChild(h('p', { class: 'card-stats card-whole' },
+      h('span', { class: 'card-stats-label' }, `${t('stats.whole')}:`),
+      ...figures(all.n_neurons, all.n_layers, all.layer_min, all.layer_max)));
+  }
 
-  li.appendChild(h('div', { class: 'card-strip' }, layerStrip(c, nLayers),
+  li.appendChild(h('div', { class: 'card-strip' }, layerStrip(c, nLayers, { main: !!all }),
     h('span', { class: 'card-kl', 'data-tip': t('card.klTip') },
       `${t('card.nec')} ${fmtKL(c.nec_med)} · ${t('card.suff')} ${fmtKL(c.suff_med)}`)));
 

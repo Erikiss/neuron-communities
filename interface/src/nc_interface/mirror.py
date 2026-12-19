@@ -12,6 +12,7 @@ descriptions and prompts.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import uuid
@@ -21,6 +22,17 @@ from typing import Any
 
 from .catalog import Catalog
 from .upstream import ABSENT, INDEX_FILES, PRESENT, CommunitySource, FetchResult, community_path
+
+_log = logging.getLogger("nc_interface")
+
+
+def _error_text(exc: BaseException) -> str:
+    """What the client of a job reads about the exception that ended it: an error of the operating system
+    without the path it names (the log has it); job errors reach every API and MCP client."""
+    if isinstance(exc, OSError):
+        _log.error("mirror job: %s", exc)
+        return f"{type(exc).__name__}: {exc.strerror or 'the operating system refused'} (see the server log)"
+    return f"{type(exc).__name__}: {exc}"
 
 
 class QueueFull(ValueError):
@@ -334,7 +346,7 @@ class MirrorJobs:
                 try:
                     after(job)
                 except Exception as exc:  # noqa: BLE001 - a job must never kill the worker
-                    state, error = "failed", f"{type(exc).__name__}: {exc}"
+                    state, error = "failed", _error_text(exc)
             if state == "done" and job._stop.is_set():
                 state = "cancelled"
             job.error = error
@@ -351,7 +363,7 @@ class MirrorJobs:
                 should_stop=job._stop.is_set,
             )
         except Exception as exc:  # noqa: BLE001 - a job must never kill the worker
-            return "failed", f"{type(exc).__name__}: {exc}"
+            return "failed", _error_text(exc)
         if job._stop.is_set():
             return "cancelled", ""
         if job.report.nothing_worked:  # not one file came through: no success to report

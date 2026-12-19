@@ -133,7 +133,7 @@ def test_communities_of_a_neuron(mirrored):
     assert cids(report.communities) == [fr.BIG, fr.INNER]
     assert (report.neuron.layer, report.neuron.index, report.always_on) == (1, 77, False)
     assert (report.indexed, report.total) == (13, 14)
-    assert report.note and "13 of 14" in report.note
+    assert report.note is None  # 9001 has no detail file upstream: the answer is complete
     assert cids(mirrored.neuron("L2/N4321").communities) == [fr.BIG, fr.INNER]
     assert cids(mirrored.neuron("L29:100").communities) == [fr.SUPPRESS, fr.SUPPRESS_TWIN]
     assert mirrored.neuron("L4:2").communities == []
@@ -146,8 +146,8 @@ def test_hub_neurons_are_marked_and_belong_to_no_community(mirrored):
         # No advice to mirror more: no detail file can ever list a hub as a member.
         assert report.note and "removed from every community" in report.note
         assert "no community contains it" in report.note and "mirror" not in report.note.lower()
-    # an ordinary neuron: 13 of 14 searched
-    assert "cover only the 13 of 14 communities" in mirrored.neuron("L1:77").note
+    # an ordinary neuron: every published detail file is searched (9001 has none), so no note either
+    assert mirrored.neuron("L1:77").note is None
 
 
 def test_bad_neurons_are_value_errors(nc):
@@ -155,6 +155,16 @@ def test_bad_neurons_are_value_errors(nc):
         nc.neuron("L2")
     with pytest.raises(ValueError, match="out of range"):
         nc.neuron("L99:1")
+
+
+@pytest.mark.parametrize("ref", ["L32:0", "L40:5", "L2:14336", "L2:20000"])
+def test_neurons_outside_llama_are_refused_for_goodfires_release(mirrored, ref):
+    # Llama-3.1-8B has 32 layers of 14,336 MLP neurons: no answer (and no advice to mirror more) for others
+    with pytest.raises(
+        ValueError, match=r"out of range: the model of this release has 32 layers \(L0-L31\) of "
+    ):
+        mirrored.neuron(ref)
+    assert mirrored.neuron("L31:14335").communities == []
 
 
 def test_without_a_mirror_a_neuron_look_up_says_so(nc):
@@ -251,6 +261,19 @@ def test_random_picks(nc):
     assert sorted(cids(topic)) == sorted([fr.CASTLES, fr.CAFE])
 
 
+def test_a_seed_draws_the_same_communities_whatever_order_the_search_gives(nc, monkeypatch):
+    # sort:random orders the hits anew on every call: the draw does not follow that order
+    picks = cids(nc.random(4, seed=7, query="sort:random"))
+    assert all(cids(nc.random(4, seed=7, query="sort:random")) == picks for _ in range(6))
+    # nor any other order of the same hits (the ranking changes as descriptions are mirrored)
+    assert picks == cids(nc.random(4, seed=7)) == cids(nc.random(4, seed=7, query=SearchQuery(sort="name")))
+    assert picks == cids(nc.random(4, seed=7, query=SearchQuery(sort="prompts", desc=False)))
+    # without a seed one is drawn and named, so the draw can be repeated
+    monkeypatch.setattr(service_module.secrets, "randbelow", lambda _: 4242)
+    drawn, seed = nc.draw(4, query="class:grammar")
+    assert seed == 4242 and cids(drawn) == cids(nc.random(4, seed=4242, query="class:grammar"))
+
+
 def test_search_sees_details_fetched_on_demand(nc):
     assert nc.search("defences").total == 0  # descriptions come with the detail file
     nc.community(fr.CASTLES)
@@ -306,7 +329,9 @@ def test_a_mirror_can_be_stopped(nc, release):
 
 def test_mirror_status(mirrored):
     status = mirrored.mirror_status()
-    assert (status["communities"], status["mirrored"], status["complete"]) == (14, 13, False)
+    # 9001 has no detail file upstream: nothing is left to mirror, so the mirror is complete
+    assert (status["communities"], status["mirrored"], status["complete"]) == (14, 13, True)
+    assert status["no_detail_file"] == 1
     assert 0 < status["stored_bytes"] < status["raw_bytes"] and status["damaged_files"] == 0
 
 
@@ -666,23 +691,40 @@ def test_upstream_failures_reach_the_caller(nc, release):
 
 # --------------------------------------------------------------------------- second review round
 
-#: How the web page reads a coverage note (web/js/i18n.js NOTE_RE): the notes must keep this beginning.
+#: The answer a coverage note of Goodfire's release names and its counts (only the start of the wording).  The web
+#: page translates a note only when its whole wording matches (web/js/i18n.js serverNote): a change of a wording
+#: in service.py (_coverage_note, similar_with_note) needs the same change there, which tests/test_web_notes.py
+#: checks for every wording the page translates.
 NOTE_RE = re.compile(
     r"^(.+?) cover(?:s)? only the ([\d,.]+) of ([\d,.]+) communities whose detail files are mirrored", re.I
 )
 
 
-def test_coverage_notes_leave_a_full_mirror_to_the_operator(mirrored):
-    note = mirrored.neuron("L1:77").note
-    assert NOTE_RE.match(note).groups() == ("neuron look-ups", "13", "14")
+def test_coverage_notes_leave_a_full_mirror_to_the_operator(nc):
+    nc.mirror(MirrorRequest(ids=[fr.BIG, fr.INNER]))
+    note = nc.neuron("L1:77").note
+    assert NOTE_RE.match(note).groups() == ("neuron look-ups", "2", "14")
     assert note.endswith(
         "; a complete answer needs the detail files of all communities, and mirroring all of them is the "
         "operator's decision (on the command line) and needs Goodfire's consent"
     )
     for advice in ("POST", "/api/v1/mirror", "MCP", "mirror_communities", "--all"):
         assert advice not in note  # no person or agent is told to mirror everything through the API or MCP
-    prompt_note = mirrored.search(SearchQuery(q="plural in:prompts")).notes[0]
-    assert NOTE_RE.match(prompt_note).groups() == ("prompt search", "13", "14")
+    prompt_note = nc.search(SearchQuery(q="plural in:prompts")).notes[0]
+    assert NOTE_RE.match(prompt_note).groups() == ("prompt search", "2", "14")
+    assert prompt_note.startswith("prompt search covers only")  # one search, so "covers"
+
+
+def test_detail_files_the_release_does_not_publish_leave_nothing_to_mirror(nc):
+    nc.mirror(MirrorRequest(ids=[fr.BIG, fr.PERCENT]))  # 9001 has no detail file upstream
+    note = nc.neuron("L1:77").note
+    assert NOTE_RE.match(note).groups() == ("neuron look-ups", "1", "14")
+    assert "(1 more have no detail file in the release)" in note
+    assert (nc.mirror_status()["no_detail_file"], nc.mirror_status()["complete"]) == (1, False)
+    nc.mirror(MirrorRequest(all=True))
+    assert nc.neuron("L1:77").note is None and nc.overlap(fr.BIG).note is None
+    assert nc.search("plural in:prompts").notes == [] and nc.search("L1:77").notes == []
+    assert (nc.mirror_status()["mirrored"], nc.mirror_status()["complete"]) == (13, True)
 
 
 def test_the_mirror_status_says_what_a_mirror_job_may_do(nc, settings):
@@ -757,14 +799,16 @@ def test_a_random_order_says_its_seed(nc, monkeypatch):
     monkeypatch.setattr(search_module.secrets, "randbelow", lambda _n: 4242)
     res = nc.search("sort:random")
     assert res.query.seed == 4242
-    assert res.notes == ["random order, seed 4242; add seed:4242 to repeat it"]
+    assert res.notes == [
+        "random order, seed 4242; add seed:4242 to the query to page through or repeat this order"
+    ]
     assert nc.search("sort:random seed:7").notes == []  # a given seed needs no note
 
 
 def test_every_page_of_a_random_export_keeps_one_order(nc, monkeypatch):
     seeds = iter(range(100, 200))
     monkeypatch.setattr(search_module.secrets, "randbelow", lambda _n: next(seeds))
-    ids = [h.community.id for h in nc.iter_search("sort:random", page=3)]
+    ids = [h.community.id for h in nc.iter_search("sort:random")]
     assert len(ids) == len(set(ids)) == 14  # no community twice, none left out
     one_page = nc.search(SearchQuery(q="sort:random", seed=100, limit=100))
     assert ids == [h.community.id for h in one_page.hits]  # the order of the first page's seed
@@ -789,6 +833,91 @@ def test_a_batch_shares_one_regex_time(nc, settings, monkeypatch):
     assert nc.search(query).total == 1 and nc.batch_search([query])[0].total == 1  # one search fits
     with pytest.raises(ValueError, match=r"one batch of searches may match for"):
         nc.batch_search([query, query])  # two do not: the batch shares one search's time
+
+
+def test_exports_draws_and_mirror_plans_match_once_within_one_regex_time(mirrored, monkeypatch, tmp_path):
+    # before, every 500-hit page of an export, a draw or a plan by query matched the whole release again with
+    # a regex budget of its own (and an export ran a search of its own first): several times NC_REGEX_SECONDS
+    from typer.testing import CliRunner
+
+    from nc_interface import notebook
+    from nc_interface.cli import app
+
+    from .conftest import serve
+
+    budgets: list[object] = []
+    runs: list[object] = []
+    made = search_module.RegexBudget.__init__
+    run = search_module.SearchIndex.run
+
+    def counted_budget(self, *args, **kwargs):
+        budgets.append(self)
+        made(self, *args, **kwargs)
+
+    def counted_run(self, *args, **kwargs):
+        runs.append(self)
+        return run(self, *args, **kwargs)
+
+    monkeypatch.setattr(search_module.RegexBudget, "__init__", counted_budget)
+    monkeypatch.setattr(search_module.SearchIndex, "run", counted_run)
+    query = "match:regex ^(plural|suppress|medieval)"
+
+    def once(what, action):
+        budgets.clear()
+        runs.clear()
+        result = action()
+        assert (len(budgets), len(runs)) == (1, 1), what
+        return result
+
+    hits = once("iter_search", lambda: list(mirrored.iter_search(query)))
+    assert len(hits) == 6 and all(h.snippet for h in hits)  # the snippets share that one budget
+    assert [c.id for c in once("matching", lambda: mirrored.matching(query))] == [
+        h.community.id for h in hits
+    ]
+    picks, _seed = once("draw", lambda: mirrored.draw(3, seed=1, query=query))
+    assert len(picks) == 3
+    once("plan", lambda: mirrored.select(MirrorRequest(query=query)))
+    once("notebook export", lambda: notebook.export(query, tmp_path / "x.csv", nc=mirrored))
+    with serve(mirrored) as client:
+        text = once(
+            "REST export", lambda: client.get("/api/v1/export", params={"q": query, "format": "csv"}).text
+        )
+    assert len(text.splitlines()) == 7
+    mirrored.deep.save()
+    env = {
+        "NC_DATA_DIR": str(mirrored.settings.data_dir),
+        "NC_RELEASE_URL": fr.RELEASE_URL,
+        "NC_OFFLINE": "1",
+    }
+    out = once(
+        "CLI export", lambda: CliRunner().invoke(app, ["export", query], env=env, catch_exceptions=False)
+    )
+    assert out.exit_code == 0 and len(out.stdout.splitlines()) == 7
+
+
+def test_a_regex_export_that_runs_out_of_time_fails_before_it_starts(mirrored, settings, monkeypatch):
+    def charged(self, rx, text):  # every match costs one "second", whatever it really takes
+        if self.seconds - self.spent <= 0:
+            raise self._too_slow(rx)
+        self.spent += 1.0
+        return rx.search(text)
+
+    monkeypatch.setattr(search_module.RegexBudget, "search", charged)
+    mirrored.settings = settings.with_overrides(regex_seconds=3)
+    with pytest.raises(ValueError, match="one search may match for 3 s in total"):
+        mirrored.matching("match:regex plural")  # 14 communities, several fields each: far more than 3
+    with pytest.raises(ValueError, match="one search may match for 3 s in total"):
+        mirrored.iter_search("match:regex plural")  # raises when called, not after the first hits
+
+
+@pytest.mark.parametrize("query", ["L40:5", "neuron:L2:99999", "L31:14336", "plural L63:999999"])
+def test_a_search_for_a_neuron_the_model_cannot_have_is_refused(nc, query):
+    # before: 0 hits and the advice that mirroring more detail files might find it
+    with pytest.raises(ValueError, match="is out of range: the model of this release has 32 layers"):
+        nc.search(query)
+    with pytest.raises(ValueError, match="out of range"):
+        nc.search(SearchQuery(neurons=["L40:5"]))
+    assert nc.search("L31:14335").total == 0  # the last neuron of Llama-3.1-8B is a question, not a mistake
 
 
 def test_a_new_detail_file_joins_the_search_without_a_rebuild(nc, monkeypatch):

@@ -18,8 +18,8 @@ neuron-communities interface (``nc-interface serve``; its REST API, by default h
 
 Configuration (the hive process's environment; never passed to minds, never taken from a request):
 
-  NEURON_COMMUNITIES_API      base URL of the interface's REST API (default http://127.0.0.1:8000); for a
-                              local world, the interface process that serves it (e.g. http://127.0.0.1:8001)
+  NEURON_COMMUNITIES_API      base URL of the interface, without /api/v1 (default http://127.0.0.1:8000); for
+                              a local world, the interface process that serves it (e.g. http://127.0.0.1:8001)
   NEURON_COMMUNITIES_API_KEY  optional key for that API (when the interface runs with NC_API_KEYS)
   NEURON_COMMUNITIES_SWARMS   optional comma-separated home swarms (advertised homes, not authority: the
                               hive's policy decides who may act)
@@ -42,6 +42,7 @@ import asyncio
 import hashlib
 import http.client
 import json
+import logging
 import math
 import os
 import re
@@ -61,6 +62,15 @@ API = os.environ.get("NEURON_COMMUNITIES_API", "http://127.0.0.1:8000").rstrip("
 TIMEOUT = 8.0  # one request: given up after this long without data (urllib times each socket operation)
 DEADLINE = 12.0  # all requests of one action (a mind's membrane waits 15 s for the round trip)
 MAX_WIRE = 4 * 1024 * 1024  # never read more than this from the interface
+#: Where the hive logs what a mind is not told (the interface's address, for one).
+LOG = logging.getLogger("omegahive.neuron-communities")
+#: Why an empty similarity answer is empty: the interface says it in this header (the body stays a list).
+NOTE_HEADER = "X-NC-Note"
+#: What a 404 of a route the interface has, or an info answer that names no release, means: the URL is wrong.
+MISPLACED = (
+    "the interface did not answer as the neuron-communities interface: NEURON_COMMUNITIES_API must be its "
+    "base URL (e.g. http://127.0.0.1:8000), without /api/v1"
+)
 
 INFO = "/api/v1/info"
 SEARCH = "/api/v1/search"
@@ -116,10 +126,12 @@ def describe():
                 "Search communities",
                 ["search"],
                 {
-                    "q": "words, ids, neurons and filters, e.g. plural class:grammar layer:0..6 neurons:<=16",
+                    "q": "words, ids, neurons and filters, e.g. plural class:grammar layer:0..6 neurons:<=16 "
+                    "(sort random: keep the seed the answer names as seed:N in q while paging; seed:N with "
+                    "no sort given means random)",
                     "limit": f"hits to return, 1-{LIMIT_MAX} (default {LIMIT_DEFAULT})",
                     "offset": "hits to skip",
-                    "sort": "relevance | prompts | neurons | layers | layer | nec | suff | name | id",
+                    "sort": "relevance | prompts | neurons | layers | layer | nec | suff | gamma | name | id | random",
                 },
             ),
             action("community", "Open community", ["community"], {"id": "a community id, e.g. 228121"}),
@@ -162,17 +174,24 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
-def _error_text(exc):
+def _error_body(exc):
+    """The interface's ``{"error", "detail"}`` of an HTTP error, each as one short line ("" if absent)."""
     try:
         body = json.loads(exc.read(65536).decode("utf-8", "replace"))
-        detail = body.get("detail") if isinstance(body, dict) else None
-    except (ValueError, OSError):
-        detail = None
-    return " ".join(str(detail or "").split())[:300]
+    except (ValueError, OSError, AttributeError):
+        body = None
+    body = body if isinstance(body, dict) else {}
+    return (
+        " ".join(str(body.get("error") or "").split())[:40],
+        " ".join(str(body.get("detail") or "").split())[:300],
+    )
 
 
-def _get(path, query=None):
-    """GET one JSON document from the interface.  Returns None for 404 (unknown id)."""
+def _get(path, query=None, note=False):
+    """GET one JSON document from the interface.  Returns None for an id the release does not have.
+
+    With ``note``, returns ``(document, note)``: the interface's :data:`NOTE_HEADER` ("" without one).
+    """
     url = API + path + ("?" + urllib.parse.urlencode(query) if query else "")
     headers = {"Accept": "application/json", "User-Agent": "omegahive-neuron-communities/0.1"}
     key = os.environ.get("NEURON_COMMUNITIES_API_KEY")
@@ -181,19 +200,51 @@ def _get(path, query=None):
     try:
         with _OPENER.open(urllib.request.Request(url, headers=headers), timeout=TIMEOUT) as response:
             wire = response.read(MAX_WIRE + 1)
+            said = " ".join(str(response.headers.get(NOTE_HEADER) or "").split())[:300]
     except urllib.error.HTTPError as exc:
-        detail = _error_text(exc)
+        error, detail = _error_body(exc)
         if exc.code == 404:
-            return None
+            # The interface's own "not_found" names what is missing; a route it does not have ("Not Found")
+            # or another server's 404 means NEURON_COMMUNITIES_API is not the interface's base URL.
+            if error != "not_found" or not detail or detail == "Not Found":
+                raise Unavailable(MISPLACED) from None
+            if detail.startswith("no community "):
+                return (None, "") if note else None  # an id the release does not have: the action says so
+            raise Refused(detail) from None  # e.g. "the release has no detail file for community 900004"
         if exc.code in (400, 409):
             raise Refused(detail or f"the interface refused the request (HTTP {exc.code})") from None
         if exc.code == 401:
             raise Unavailable(
-                "the interface needs an API key (set NEURON_COMMUNITIES_API_KEY for the hive)"
+                "the interface refused the API key (check NEURON_COMMUNITIES_API_KEY of the hive)"
+                if key
+                else "the interface needs an API key (set NEURON_COMMUNITIES_API_KEY for the hive)"
             ) from None
         if exc.code == 421:
             raise Unavailable(
                 "the interface does not answer to this host name (set NC_ALLOWED_HOSTS there)"
+            ) from None
+        if exc.code == 503 and error == "damaged":
+            raise Unavailable(
+                "a data file on the interface is damaged (not a mistake in this call); tell the operator: "
+                + (detail or "see the interface's log")
+            ) from None
+        if exc.code == 503 and error == "storage":
+            raise Unavailable(
+                "the interface cannot read or write its data directory or local release (not a mistake in "
+                "this call); tell the operator"
+            ) from None
+        # The interface runs; the server of the release it reads through (Goodfire's) did not answer as it
+        # should, or asked for a pause.  A gateway's own 502 or 503 says neither and keeps the generic words.
+        if exc.code == 502 and error == "upstream":
+            raise Unavailable(
+                "the release server (Goodfire's) cannot be read right now (the interface runs; not a mistake "
+                "in this call); try again later" + (f": {detail}" if detail else "")
+            ) from None
+        if exc.code == 503 and error == "upstream_busy":
+            # The detail names the wait (upstream's pause runs from seconds to many minutes).
+            raise Unavailable(
+                "the release server (Goodfire's) asks to wait (the interface runs; not a mistake in this "
+                "call); try again later" + (f": {detail}" if detail else "")
             ) from None
         if exc.code in (429, 503):
             raise Unavailable(f"the interface is busy (HTTP {exc.code}); try again in a minute") from None
@@ -205,18 +256,42 @@ def _get(path, query=None):
         raise Unavailable(
             f"the interface answered HTTP {exc.code}" + (f": {detail}" if detail else "")
         ) from None
+    except TimeoutError:
+        # Connected, but no answer in time (a connection that never opens is a URLError: unreachable).  The
+        # interface may be reading a file through from the release server, retrying a while if that fails.
+        raise Unavailable(
+            f"the interface did not answer within {TIMEOUT:g} s (it may be waiting for the release server; "
+            "not a mistake in this call); try again in a minute"
+        ) from None
     except (OSError, ValueError, http.client.HTTPException) as exc:
-        raise Unavailable(f"the interface at {API} is unreachable ({type(exc).__name__})") from None
+        # The address stays in the hive's log (without a password in it): configuration, never passed to minds.
+        LOG.warning(
+            "neuron-communities: the interface at %s is unreachable: %r",
+            re.sub(r"(?<=//)[^/?#]*@", "", API),
+            exc,
+        )
+        raise Unavailable(
+            f"the neuron-communities interface is unreachable ({type(exc).__name__}); ask the operator"
+        ) from None
     if len(wire) > MAX_WIRE:
         raise Unavailable("the interface's answer is too large")
     try:
-        return json.loads(wire)
+        data = json.loads(wire)
     except ValueError:
         raise Unavailable("the interface did not answer JSON") from None
+    return (data, said) if note else data
 
 
-async def _fetch(path, query=None):
-    return await asyncio.to_thread(_get, path, query)  # never block the hive's event loop
+async def _fetch(path, query=None, note=False):
+    return await asyncio.to_thread(_get, path, query, note)  # never block the hive's event loop
+
+
+async def _info():
+    """``GET /api/v1/info``; an answer that names no release is not the interface's (:data:`MISPLACED`)."""
+    info = await _fetch(INFO)
+    if not isinstance(info, dict) or not any(info.get(k) for k in ("release_id", "release_url", "source")):
+        raise Unavailable(MISPLACED)
+    return info
 
 
 # --------------------------------------------------------------------------- shaping
@@ -292,9 +367,16 @@ def _summary(c, release, snippet=None):
         "suff": c.get("suff_med"),
         "url": url,
     }
+    # span and neurons are the main span's; a neuron look-up or an overlap counts every neuron of a community,
+    # also those outside it, so the whole community's layers and neurons go with them where they differ
     total = c.get("total") if isinstance(c.get("total"), dict) else {}
     if isinstance(total.get("n_neurons"), int) and total["n_neurons"] != c.get("n_neurons"):
-        out["neurons_whole"] = total["n_neurons"]  # the figures above are the main span's
+        out["neurons_whole"] = total["n_neurons"]
+    low, high = total.get("layer_min"), total.get("layer_max")
+    if isinstance(low, int) and isinstance(high, int):
+        whole = _span({"layer_min": low, "layer_max": high})
+        if whole != out["span"]:
+            out["span_whole"] = whole
     if c.get("curated"):
         out["curated"] = True
     # The snippet marks the matched words with «»; it adds nothing when it is just the name again.
@@ -385,12 +467,20 @@ def _community_item(hit, release):
         "status": "retrieved",
         "origin": release.origin or GOODFIRE,
     }
+    # The main span's layers and neurons, each followed by the whole community's where it differs:
+    # "L17-L26 (whole L11-L29) | 34 neurons (whole 49)".
+    span = hit.get("span")
+    if span and hit.get("span_whole"):
+        span = f"{span} (whole {hit['span_whole']})"
+    neurons = f"{hit.get('neurons')} neurons"
+    if hit.get("neurons_whole") is not None:
+        neurons += f" (whole {hit['neurons_whole']})"
     text = " | ".join(
         str(x)
         for x in (
             hit.get("class"),
-            hit.get("span"),
-            f"{hit.get('neurons')} neurons",
+            span,
+            neurons,
             f"{hit.get('prompts')} prompts",
             f"nec {hit.get('nec')} suff {hit.get('suff')}",
             hit.get("snippet"),
@@ -438,7 +528,7 @@ def _hits_graph(release, hits, title, rel, anchor=None, note=None):
 
 async def view(ctx, focus, stage):
     try:
-        release = Release(await _fetch(INFO))
+        release = Release(await _info())
         note = None
     except (Unavailable, Refused) as exc:
         release, note = Release.unknown(), str(exc)
@@ -494,10 +584,10 @@ async def act(ctx, action, items, params):
 
 async def _answer(handler, params, items, mind):
     try:
-        info = await _fetch(INFO)
+        info = await _info()
         release = Release(info)
         if handler is _stats:
-            return _stats(info if isinstance(info, dict) else {}, release, mind)
+            return _stats(info, release, mind)
         return await handler(release, params, items, mind)
     except Refused as exc:
         return {"status": "refused", "message": str(exc)}
@@ -534,6 +624,10 @@ async def _search(release, params, items, mind):
     raw = await _fetch(SEARCH, query) or {}
     hits = [_summary(h.get("community") or {}, release, h.get("snippet")) for h in raw.get("hits") or []]
     hits = hits[:limit]
+    # sort random draws a seed when the query names none; a mind keeps seed:N in q while paging, or every
+    # page is shuffled anew (the interface's note says so too)
+    echo = raw.get("query") if isinstance(raw.get("query"), dict) else {}
+    seed = echo.get("seed") if echo.get("sort") == "random" and isinstance(echo.get("seed"), int) else None
     detail = {
         "kind": "search",
         "release": release.id,
@@ -543,6 +637,7 @@ async def _search(release, params, items, mind):
         "offset": offset,
         "limit": limit,
         "next_offset": raw.get("next_offset"),
+        **({"seed": seed} if seed is not None else {}),
         "hits": hits,
         "notes": [_short(n, 300) for n in raw.get("notes") or []],
     }
@@ -669,13 +764,21 @@ async def _similar(release, params, items, mind):
             "message": "give a community id or a text",
             "needs": {"id": "or text"},
         }
-    raw = await _fetch(SIMILAR, query)
+    raw, note = await _fetch(SIMILAR, query, note=True)
     if raw is None:
         return {"status": "refused", "message": f"no community {ref} in release {release.id}"}
     hits = [dict(_summary(h.get("community") or {}, release), score=h.get("score")) for h in raw or []][
         :limit
     ]
-    detail = {"kind": "similar", "release": release.id, "anchor": ref or text, "items": hits}
+    detail = {
+        "kind": "similar",
+        "release": release.id,
+        "source": release.where("index.json"),  # similarity reads the labels of the index
+        "anchor": ref or text,
+        "items": hits,
+        # Why an empty answer is empty (no label to compare, or no shared word), as the interface says it.
+        "note": note or None,
+    }
     graph = None
     if not mind:
         anchor = (
@@ -707,6 +810,7 @@ async def _overlap(release, params, items, mind):
     detail = {
         "kind": "overlap",
         "release": release.id,
+        "source": release.where("communities/"),
         "community": me,
         "n_neurons": raw.get("n_neurons"),
         "neighbours": hits,

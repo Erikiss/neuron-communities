@@ -59,6 +59,11 @@ LOCAL_FORMAT = "nc-local-release/1"
 MANIFEST_FILE = "local-release.json"
 #: Name of a local release (``local-<name>`` is its release id): letters, digits, ``_`` and ``-``.
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+#: Control characters (C0, DEL and C1) that no one-line text of a local release holds: they could move a
+#: terminal's cursor or set its title, link or clipboard where the text is printed.
+CONTROL_LINE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+#: The same for a longer text (a description, a prompt), which may hold tabs and line breaks.
+CONTROL_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 #: The refusal of every mirror job and plan while a local release is served.
 LOCAL_MIRROR_REFUSAL = (
     "a local release is served from its directory and has nothing to download (no mirror jobs or plans)"
@@ -103,6 +108,9 @@ def validate_manifest(raw: Any) -> list[str]:
         problems.append(f"{MANIFEST_FILE}: release_id {raw.get('release_id')!r} is not 'local-{name}'")
     if not isinstance(raw.get("built_at"), str) or not raw["built_at"]:
         problems.append(f"{MANIFEST_FILE}: built_at is missing")
+    for key, pattern in (("built_at", CONTROL_LINE), ("model", CONTROL_LINE), ("caps", CONTROL_TEXT)):
+        if isinstance(raw.get(key), str) and pattern.search(raw[key]):
+            problems.append(f"{MANIFEST_FILE}: {key} holds control characters (`local build` writes none)")
     geometry = raw.get("geometry")
     if (
         not isinstance(geometry, dict)
@@ -338,7 +346,9 @@ class LocalSource:
             real = path.resolve(strict=True)
         except FileNotFoundError:
             return None
-        except (OSError, RuntimeError) as exc:  # a loop of links, no permission
+        except PermissionError:  # this server's user may not enter the directory: storage trouble, no link
+            raise
+        except (OSError, RuntimeError) as exc:  # a loop of links
             raise self._outside(relpath) from exc
         if real.parent != home:
             raise self._outside(relpath)
@@ -367,6 +377,8 @@ class LocalSource:
             fd = os.open(real, flags)
         except FileNotFoundError:
             return None
+        except PermissionError:  # this server's user may not read it (in Docker: uid 10001): storage trouble
+            raise
         except OSError as exc:  # ELOOP: replaced by a link since it was resolved
             raise self._outside(relpath) from exc
         with os.fdopen(fd, "rb") as fh:
@@ -523,11 +535,17 @@ class LocalSource:
 # --------------------------------------------------------------------------- checking a directory
 
 
+#: What a detail file says about its community that its entry in index.json says too: `local build` writes both
+#: from one record, so a difference means files of two builds (a release moved into --out in parts).
+_SHARED_WITH_INDEX = ("name", "class", "gamma", "n_neurons")
+
+
 def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> dict[str, Any]:
     """Validate a local release directory (``communities local check DIR``).
 
     Reads ``local-release.json``, ``index.json`` and every detail file and checks them against the
-    models of :mod:`nc_interface.models` (what the server, the MCP server and the surfaces parse).
+    models of :mod:`nc_interface.models` (what the server, the MCP server and the surfaces parse), and each
+    detail file against its entry in the index (a detail file of another build is a problem).
     The answer: ``ok``, ``problems`` (at most ``max_problems``, then a count of the rest),
     ``warnings``, and what was found (name, release id, communities, detail files, decoded).
     """
@@ -554,11 +572,17 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
     except DamagedFile as exc:
         problem(str(exc))
         return report
+    except OSError as exc:  # no permission: what the server would report as storage trouble
+        problem(f"{_INDEX} cannot be read: {exc.strerror or exc}")
+        return report
     if not isinstance(index, dict) or not isinstance(index.get("communities"), list):
         problem(f"{_INDEX} has no 'communities' list")
         return report
     catalog = Catalog.from_index(index, release_url=None, release_id=source.release_id, explorer_links=False)
+    entries = {str(e.get("id")): e for e in index["communities"] if isinstance(e, dict)}
     report["communities"] = len(catalog)
+    if isinstance(index.get("model"), str) and CONTROL_LINE.search(index["model"]):
+        problem(f"{_INDEX}: model holds control characters (`local build` writes none)")
     if catalog.skipped:
         problem(f"{_INDEX}: {catalog.skipped} entries cannot be read")
     if len(catalog) != len(index["communities"]) - catalog.skipped:
@@ -575,7 +599,11 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
         for h in manifest.get("hubs") or []
         if isinstance(h, dict) and h.get("layer") is not None
     }
-    files = {info.relpath: info for info in source.files(_DETAIL_PREFIX, None)}
+    try:
+        files = {info.relpath: info for info in source.files(_DETAIL_PREFIX, None)}
+    except OSError as exc:
+        problem(f"{_DETAIL_PREFIX} cannot be read: {exc.strerror or exc}")
+        return report
     for info in files.values():
         if info.status == DAMAGED:
             problem(str(source._outside(info.relpath)))
@@ -584,12 +612,16 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
         warnings.append(f"communities/{extra}.json is not in {_INDEX}")
     keys: dict[str, str] = {}
     read = 0
+    prompts_with_controls = 0
     for summary in catalog:
         relpath = community_path(summary.id)
         try:
             raw = source.get_json(relpath)
         except DamagedFile as exc:
             problem(str(exc))
+            continue
+        except OSError as exc:
+            problem(f"{relpath} cannot be read: {exc.strerror or exc}")
             continue
         if raw is None:
             problem(f"{relpath} is missing (the community is in {_INDEX})")
@@ -607,6 +639,14 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
             continue
         if raw.get("format") != "compact-v2":
             problem(f"{relpath}: format is {raw.get('format')!r}, expected 'compact-v2'")
+        entry = entries.get(summary.id) or {}
+        differs = [k for k in _SHARED_WITH_INDEX if k in entry and k in raw and entry[k] != raw[k]]
+        if differs:
+            what = " and ".join([", ".join(differs[:-1]), differs[-1]] if len(differs) > 1 else differs)
+            problem(
+                f"{relpath} and its entry in {_INDEX} differ in {what}: files of two builds (a release moves into "
+                f"a directory whole: {_INDEX}, communities/ and {MANIFEST_FILE} together)"
+            )
         key = raw.get("member_key")
         if not isinstance(key, str) or not key:
             problem(f"{relpath}: member_key is missing")
@@ -614,6 +654,20 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
             problem(f"{relpath}: the same members as community {keys[key]} (member_key {key[:12]})")
         else:
             keys[key] = summary.id
+        tax = detail.taxonomy
+        texts = [("name", detail.name, CONTROL_LINE), ("description", detail.description, CONTROL_TEXT)]
+        if tax is not None:
+            texts += [
+                (f"taxonomy.{k}", getattr(tax, k), CONTROL_LINE)
+                for k in ("level1", "primary", "secondary", "function")
+            ]
+        for what, text, pattern in texts:
+            if text and pattern.search(text):
+                problem(
+                    f"{relpath}: {what} holds control characters (a labels file of `local build` may not)"
+                )
+        # Corpus text may hold them (Goodfire's release does too); every surface shows them as ⟨U+…⟩.
+        prompts_with_controls += sum(1 for p in detail.prompts if CONTROL_TEXT.search(p.text or ""))
         for n in detail.neurons:
             if not (0 <= n.layer < n_layers and 0 <= n.index < d_mlp):
                 problem(f"{relpath}: neuron {n.id} lies outside the geometry {n_layers}x{d_mlp}")
@@ -624,6 +678,11 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
         if len(problems) > max_problems:
             break
     report["detail_files"] = read
+    if prompts_with_controls:
+        warnings.append(
+            f"{prompts_with_controls:,} prompts hold control characters (from the corpus); the surfaces show "
+            "them as ⟨U+…⟩ and the command line never prints them raw"
+        )
     if len(problems) > max_problems:
         rest = len(problems) - max_problems
         del problems[max_problems:]

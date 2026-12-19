@@ -1,6 +1,10 @@
 import dataclasses
+import errno
 import gzip
 import json
+import os
+import shutil
+import sqlite3
 import threading
 import time
 
@@ -272,6 +276,192 @@ def test_a_damaged_manifest_is_set_aside_and_rebuilt(tmp_path):
     assert list(root.glob("manifest.sqlite.damaged-*"))
     assert rebuilt.status("communities/7.json") == PRESENT  # adopted again
     rebuilt.close()
+
+
+def test_a_finished_mirror_in_a_directory_it_may_not_write_is_read_through_a_copy_of_its_manifest(
+    tmp_path, monkeypatch
+):
+    # Before: SQLite has to write next to a manifest in WAL mode even to read it, so a cleanly closed mirror
+    # (no -wal/-shm files) on a read-only mount failed on every statement: /healthz and every route said 503.
+    root = tmp_path / "rel"
+    first = Store(root)
+    first.write("communities/7.json", b'{"id": "7"}')
+    first.mark_absent("communities/8.json")
+    first.close()
+    assert not list(root.glob("manifest.sqlite-*"))
+    prepare = Store._prepare
+
+    def read_only_disk(db: sqlite3.Connection) -> None:  # what SQLite says in a directory it may not write
+        if db.execute("PRAGMA database_list").fetchone()[2]:  # a file, not a database in memory
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+        prepare(db)
+
+    with monkeypatch.context() as m:
+        m.setattr(Store, "_prepare", staticmethod(read_only_disk))
+        store = Store(root)
+        assert store.read_only
+        statuses = store.statuses(["communities/7.json", "communities/8.json", "communities/9.json"])
+        assert statuses == {
+            "communities/7.json": PRESENT,
+            "communities/8.json": ABSENT,
+            "communities/9.json": UNKNOWN,
+        }
+        assert store.read("communities/7.json") == b'{"id": "7"}'
+        store.mark_absent("communities/9.json")  # remembered while the process runs
+        assert store.status("communities/9.json") == ABSENT
+        store.close()
+
+        def locked(db: sqlite3.Connection) -> None:
+            raise sqlite3.OperationalError("database is locked")
+
+        # other trouble is still raised: a lock is a problem of the moment, not a read-only directory
+        m.setattr(Store, "_prepare", staticmethod(locked))
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            Store(root)
+    again = Store(root)  # the file itself was never changed
+    assert not again.read_only and again.status("communities/9.json") == UNKNOWN
+    again.close()
+
+
+def _copy_of_an_open_mirror(tmp_path):
+    """A copy of a mirror taken while its manifest was open (a server that crashed, or still runs): the rows
+    are in manifest.sqlite-wal, the -shm file is next to it, and one stored file has no row at all."""
+    root = tmp_path / "rel"
+    store = Store(root)
+    store.write("communities/7.json", b'{"id": "7"}')
+    store.mark_absent("communities/8.json")
+    other = Store(tmp_path / "other")
+    other.write("communities/9.json", b'{"id": "9"}')
+    other.close()
+    (tmp_path / "other" / "files" / "communities" / "9.json.gz").replace(
+        root / "files" / "communities" / "9.json.gz"
+    )
+    copy = tmp_path / "copy"
+    shutil.copytree(root, copy)
+    store.close()
+    assert (copy / "manifest.sqlite-wal").stat().st_size > 0 and (copy / "manifest.sqlite-shm").is_file()
+    return copy
+
+
+def _write_protect(root, writable: bool) -> None:
+    for path in [root, *root.rglob("*")]:
+        mode = path.stat().st_mode
+        path.chmod(mode | 0o200 if writable else mode & ~0o222)
+
+
+@pytest.mark.parametrize("how", ["permissions", "simulated"])
+def test_a_manifest_left_with_its_wal_in_a_read_only_directory_is_read_with_the_wal(
+    tmp_path, monkeypatch, how
+):
+    # Before: such a manifest opened fine (SQLite needs to write nothing to open it with its -wal and -shm) and
+    # failed at its first write, here adopting the file without a row: the release did not load, every data
+    # route answered 503 storage.  The copy in memory was made as immutable, which leaves the -wal file out.
+    copy = _copy_of_an_open_mirror(tmp_path)
+    if how == "simulated":  # root may write a directory without write permission
+        monkeypatch.setattr(Store, "_writable", lambda self, path: False)
+    else:
+        _write_protect(copy, writable=False)
+        try:
+            (copy / "probe").write_text("x")
+        except PermissionError:
+            pass
+        else:
+            _write_protect(copy, writable=True)
+            pytest.skip("this user may write a read-only directory (root with CAP_DAC_OVERRIDE)")
+    try:
+        store = Store(copy)
+        assert store.read_only
+        assert store.status("communities/7.json") == PRESENT  # rows of the -wal file are kept
+        assert store.status("communities/8.json") == ABSENT
+        assert store.status("communities/9.json") == PRESENT  # adopted, in memory
+        assert store.read("communities/9.json") == b'{"id": "9"}'
+        store.close()
+        if how == "permissions":
+            # without the -shm file SQLite cannot read the -wal file read-only: the manifest itself is read
+            _write_protect(copy, writable=True)
+            (copy / "manifest.sqlite-shm").unlink()
+            _write_protect(copy, writable=False)
+            bare = Store(copy)
+            assert bare.read_only and bare.status("communities/9.json") == PRESENT
+            bare.close()
+    finally:
+        _write_protect(copy, writable=True)
+
+
+def test_a_manifest_that_turns_out_read_only_at_a_write_goes_on_in_memory(tmp_path):
+    # The permissions said yes, SQLite says no at the first write (a read-only mount the permissions do not
+    # show): the copy in memory takes over there, instead of the request failing on bookkeeping.
+    root = tmp_path / "rel"
+    first = Store(root)
+    first.write("communities/7.json", b'{"id": "7"}')
+    first.close()
+    store = Store(root)
+    real = store._db
+
+    class Refusing:  # a connection that reads, but whose every write SQLite refuses
+        def execute(self, sql, args=()):
+            if not sql.lstrip().upper().startswith("SELECT"):
+                raise sqlite3.OperationalError("attempt to write a readonly database")
+            return real.execute(sql, args)
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+    store._db = Refusing()
+    assert not store.read_only
+    store.mark_absent("communities/8.json")
+    assert store.read_only and store.status("communities/8.json") == ABSENT
+    assert store.status("communities/7.json") == PRESENT  # copied from the refused connection
+    store.close()
+    again = Store(root)  # the file was never changed
+    assert not again.read_only and again.status("communities/8.json") == UNKNOWN
+    again.close()
+
+
+def test_files_that_cannot_be_stored_make_the_store_read_only_for_files(tmp_path, monkeypatch):
+    # Before: only the release directory and the manifest decided "read-only"; with files/ the only part this
+    # process may not write, every request fetched again what it could not keep.
+    root = tmp_path / "rel"
+    store = Store(root)
+    store.write("communities/7.json", b'{"id": "7"}')
+    assert store.can_store and not store.files_read_only
+    real_replace = upstream_module.os.replace
+
+    def refused(src, dst):
+        if "communities" in str(dst):
+            raise PermissionError(errno.EACCES, "Permission denied", str(dst))
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(upstream_module.os, "replace", refused)
+        with pytest.raises(PermissionError):
+            store.write("communities/8.json", b'{"id": "8"}')
+    assert store.files_read_only and not store.can_store
+    assert not store.read_only  # the manifest is still written: it remembers what it learns
+    assert not list((root / "files" / "communities").glob(".*.tmp"))  # nothing half written is left
+    store.close()
+    again = Store(root)  # a new process looks at the directories again
+    assert again.can_store
+    again.close()
+
+
+def test_a_directory_of_files_this_process_may_not_write_is_found_when_the_store_opens(tmp_path):
+    root = tmp_path / "rel"
+    store = Store(root)
+    store.write("communities/7.json", b'{"id": "7"}')
+    store.close()
+    communities = root / "files" / "communities"
+    communities.chmod(0o555)  # a directory another user made (root in a container), or protected on purpose
+    try:
+        protected = Store(root)
+        if not protected.files_read_only and os.access(communities, os.W_OK):
+            protected.close()
+            pytest.skip("this user may write a read-only directory (root with CAP_DAC_OVERRIDE)")
+        assert protected.files_read_only and not protected.can_store and not protected.read_only
+        assert protected.read("communities/7.json") == b'{"id": "7"}'  # what is there is read
+        protected.close()
+    finally:
+        communities.chmod(0o755)
 
 
 def test_missing_files_are_remembered_as_absent(settings, router, release):
@@ -569,3 +759,40 @@ def test_the_rate_limiter_spaces_requests():
     for _ in range(4):
         limited.acquire()
     assert time.monotonic() - started >= 0.05  # three waits of 20 ms after the first token
+
+
+def test_the_rate_is_kept_from_the_first_request_on():
+    """No burst at the start: "20 requests per second" never sends several at once."""
+    limiter = RateLimiter(20)
+    started = time.monotonic()
+    for _ in range(4):
+        limiter.acquire()
+    assert time.monotonic() - started >= 0.14  # three waits of 50 ms after the first token
+    time.sleep(0.3)  # a quiet spell saves up no burst either
+    started = time.monotonic()
+    for _ in range(3):
+        limiter.acquire()
+    assert time.monotonic() - started >= 0.09
+
+
+def test_a_pause_that_begins_while_a_request_waits_for_its_token_holds_it_too(source, release, monkeypatch):
+    acquire, sent = source._limiter.acquire, []
+
+    def acquire_while_upstream_asks_for_a_pause() -> None:
+        acquire()
+        if not sent:
+            source._pause(0.4)  # another request of this source got a 503 with Retry-After meanwhile
+        sent.append(None)
+
+    get = source.http.get
+    times: list[float] = []
+
+    def timed_get(*args, **kwargs):
+        times.append(time.monotonic())
+        return get(*args, **kwargs)
+
+    monkeypatch.setattr(source._limiter, "acquire", acquire_while_upstream_asks_for_a_pause)
+    monkeypatch.setattr(source.http, "get", timed_get)
+    started = time.monotonic()
+    assert source.get_bytes(DETAIL) == release.files[DETAIL]
+    assert len(times) == 1 and times[0] - started >= 0.35  # sent after the pause, not into it

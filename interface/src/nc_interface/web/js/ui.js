@@ -1,5 +1,5 @@
 // Shared widgets: toasts, dialogs, the help popover, the one tooltip, clipboard, links that
-// need the API key, notices and segmented controls.
+// need the API key, new tabs and printing in a frame, notices and segmented controls.
 
 import { api, getApiKey } from './api.js';
 import { h, icon, replace, showControls } from './dom.js';
@@ -7,14 +7,11 @@ import { t } from './i18n.js';
 
 // --------------------------------------------------------------------------- toasts
 
-export function toast(message, { kind = 'info', timeout = 3500 } = {}) {
+/** Show a message in the host of the toasts (in the top layer: above an open modal dialog too). */
+function showToast(el) {
   const host = document.getElementById('toasts');
-  if (!host) return;
-  const el = h('div', { class: `toast toast-${kind}`, role: kind === 'error' ? 'alert' : 'status' },
-    icon(kind === 'ok' ? 'check' : kind === 'error' || kind === 'warn' ? 'warn' : 'info', 16),
-    h('span', null, message));
+  if (!host) return false;
   host.appendChild(el);
-  // In the top layer, messages stay visible above an open modal dialog.
   if (typeof host.showPopover === 'function') {
     try {
       host.setAttribute('popover', 'manual');
@@ -24,21 +21,43 @@ export function toast(message, { kind = 'info', timeout = 3500 } = {}) {
       /* fixed positioning still works */
     }
   }
-  const remove = () => {
-    el.remove();
-    if (!host.firstChild && typeof host.hidePopover === 'function') {
-      try {
-        if (host.matches(':popover-open')) host.hidePopover();
-      } catch {
-        /* ignore */
-      }
+  return true;
+}
+
+function removeToast(el) {
+  const host = el.parentElement;
+  el.remove();
+  if (host && !host.firstChild && typeof host.hidePopover === 'function') {
+    try {
+      if (host.matches(':popover-open')) host.hidePopover();
+    } catch {
+      /* ignore */
     }
-  };
+  }
+}
+
+/**
+ * A message that closes by itself after `timeout` ms (or on a click), in the corner of the window.  `anchor`: the
+ * control it is about (a button whose action failed): in a frame it shows right at that control while the control
+ * is in the frame's view, since the corner of a frame taller than the window around it (a notebook's) is out of
+ * sight; elsewhere, and when the control left the view, in the corner.
+ */
+export function toast(message, { kind = 'info', timeout = 3500, anchor = null } = {}) {
+  const at = inFrame() && inView(anchor) ? anchor : null;
+  const el = h('div', { class: `toast toast-${kind}${at ? ' toast-near' : ''}`, role: kind === 'error' ? 'alert' : 'status' },
+    icon(kind === 'ok' ? 'check' : kind === 'error' || kind === 'warn' ? 'warn' : 'info', 16),
+    h('span', null, message));
+  if (!showToast(el)) return;
+  if (at) placeAt(el, at);
+  const remove = () => removeToast(el);
   if (timeout) setTimeout(remove, timeout);
   el.addEventListener('click', remove);
 }
 
 // --------------------------------------------------------------------------- dialogs
+
+let modals = 0; // modal dialogs open (all of them come from openDialog)
+let afterModals = null; // a message that waits until they are closed (stickyNote)
 
 /** A modal <dialog>: Esc and the backdrop close it, focus returns to the opener.  -> { el, body, close } */
 export function openDialog({ title, cls = '', onClose } = {}) {
@@ -51,9 +70,11 @@ export function openDialog({ title, cls = '', onClose } = {}) {
     body);
   document.body.appendChild(el);
   let closed = false;
+  let counted = false; // in `modals`
   const close = () => {
     if (closed) return;
     closed = true;
+    if (counted) modals -= 1;
     try {
       el.close();
     } catch {
@@ -62,6 +83,11 @@ export function openDialog({ title, cls = '', onClose } = {}) {
     el.remove();
     onClose?.();
     if (opener && document.contains(opener)) opener.focus?.({ preventScroll: true });
+    if (!modals && afterModals) {
+      const show = afterModals;
+      afterModals = null;
+      show();
+    }
   };
   closeBtn.addEventListener('click', close);
   el.addEventListener('cancel', (ev) => {
@@ -72,6 +98,8 @@ export function openDialog({ title, cls = '', onClose } = {}) {
     if (ev.target === el) close(); // a click on the backdrop
   });
   el.showModal();
+  modals += 1;
+  counted = true;
   return { el, body, close };
 }
 
@@ -136,6 +164,7 @@ export function popover(button, build, { cls = '', align = 'start', label } = {}
     button.setAttribute('aria-expanded', 'false');
     document.removeEventListener('mousedown', onDocDown, true);
     document.removeEventListener('keydown', onKey, true);
+    document.removeEventListener('focusin', onFocusIn, true);
     window.removeEventListener('resize', place);
     if (openPopover === close) openPopover = null;
     if (refocus) button.focus();
@@ -149,6 +178,13 @@ export function popover(button, build, { cls = '', align = 'start', label } = {}
       close(true);
     }
   };
+  // The focus went to something outside the panel and its button (Tab past the panel's last item,
+  // Shift+Tab before the button): the panel closes, as it would cover what has the focus now.  A click
+  // into the panel's text focuses the panel itself (tabindex -1), or else a box around it (main): not out.
+  const onFocusIn = (ev) => {
+    const to = ev.target;
+    if (panel && to instanceof Node && !panel.contains(to) && !button.contains(to) && !to.contains(panel)) close();
+  };
   const place = () => {
     if (!panel) return;
     const r = button.getBoundingClientRect();
@@ -156,20 +192,27 @@ export function popover(button, build, { cls = '', align = 'start', label } = {}
     const vw = document.documentElement.clientWidth;
     let left = align === 'end' ? r.right - pw : r.left;
     left = Math.max(8, Math.min(left, vw - pw - 8));
-    panel.style.left = `${left + window.scrollX}px`;
-    panel.style.top = `${r.bottom + window.scrollY + 6}px`;
+    // left and top count from the box that holds the panel (the page, or a positioned box around the button)
+    panel.style.left = '0px';
+    panel.style.top = '0px';
+    const origin = panel.getBoundingClientRect();
+    panel.style.left = `${left - origin.left}px`;
+    panel.style.top = `${r.bottom + 6 - origin.top}px`;
     // use the room below the button (the panel scrolls only when the window is short)
     panel.style.maxHeight = `${Math.max(240, window.innerHeight - r.bottom - 6 - 12)}px`;
   };
   const open = () => {
     openPopover?.();
-    panel = h('div', { class: `popover ${cls}`.trim(), id, role: 'dialog', 'aria-label': label || button.getAttribute('aria-label') || '' });
+    panel = h('div', { class: `popover ${cls}`.trim(), id, role: 'dialog', tabindex: '-1', 'aria-label': label || button.getAttribute('aria-label') || '' });
     build(panel, close);
-    document.body.appendChild(panel);
+    // right after its button, so the focus order is the order on screen: Tab goes from the button into
+    // the panel, Shift+Tab from its first item back to the button
+    button.after(panel);
     button.setAttribute('aria-expanded', 'true');
     place();
     document.addEventListener('mousedown', onDocDown, true);
     document.addEventListener('keydown', onKey, true);
+    document.addEventListener('focusin', onFocusIn, true);
     window.addEventListener('resize', place);
     openPopover = close;
     panel.querySelector('button, a[href], input, select, textarea')?.focus({ preventScroll: true });
@@ -237,6 +280,7 @@ export function hideTip() {
 // --------------------------------------------------------------------------- clipboard
 
 function legacyCopy(text) {
+  const active = document.activeElement; // select() takes the focus to the text area: it comes back
   const ta = h('textarea', { class: 'offscreen', readonly: true, 'aria-hidden': 'true' });
   ta.value = text;
   document.body.appendChild(ta);
@@ -248,6 +292,7 @@ function legacyCopy(text) {
     done = false;
   }
   ta.remove();
+  if (active instanceof HTMLElement && active !== document.body && active.isConnected) active.focus({ preventScroll: true });
   return done;
 }
 
@@ -291,8 +336,12 @@ export function copyButton(label, getText, { cls = 'btn btn-small', iconName = '
   const ico = h('span', { class: 'btn-ico' }, icon(iconName, 15));
   const btn = h('button', { type: 'button', class: cls, title: title || null }, ico, span);
   let timer = 0;
+  let busy = false;
   btn.addEventListener('click', async () => {
-    btn.disabled = true;
+    // busy while it copies, not disabled: a disabled button loses the keyboard focus (to the page itself)
+    if (busy) return;
+    busy = true;
+    btn.setAttribute('aria-disabled', 'true');
     try {
       const done = await copyText(getText());
       if (done) {
@@ -301,9 +350,10 @@ export function copyButton(label, getText, { cls = 'btn btn-small', iconName = '
         btn.classList.add('is-done');
       }
     } catch (err) {
-      toast(`${t('copy.failed')}: ${(err && (err.detail || err.message)) || err}`, { kind: 'error', timeout: 6000 });
+      toast(`${t('copy.failed')}: ${(err && (err.detail || err.message)) || err}`, { kind: 'error', timeout: 6000, anchor: btn });
     } finally {
-      btn.disabled = false;
+      busy = false;
+      btn.removeAttribute('aria-disabled');
       clearTimeout(timer);
       timer = setTimeout(() => {
         span.textContent = label;
@@ -324,19 +374,341 @@ export function keyedLink(a, { as = 'blob' } = {}) {
   a.addEventListener('click', async (ev) => {
     if (!getApiKey() || ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
     ev.preventDefault();
-    const win = window.open('', '_blank');
+    // In a tab of its own, the window opens at once, while the click still counts (no popup blocker
+    // stops it), and shows the document when it is there.  In a frame, the document opens once it is
+    // there: a page that frames this one with Cross-Origin-Opener-Policy: same-origin does not hand
+    // the window to it (window.open returns null), which would leave an empty tab behind.  A document
+    // that comes after the click stopped counting (5 s in Chromium) would meet the popup blocker: a
+    // message then offers it with a button, whose click counts anew.
+    const framed = inFrame();
+    const since = performance.now();
+    const win = framed ? null : window.open('', '_blank');
     try {
       const blob = await api(a.getAttribute('href'), { as });
-      const url = URL.createObjectURL(blob);
-      if (win) win.location.href = url;
-      else window.location.href = url;
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      const how = keyedOpen({ framed, counts: clickCounts(since) });
+      if (how === 'window') {
+        const url = blobUrl(blob);
+        if (win) win.location.href = url;
+        else window.location.href = url;
+      } else if (how === 'tab') openTab(blobUrl(blob), { address: location.href, anchor: a }); // the page itself: the document needs the key
+      else documentReady(blob, a);
     } catch (err) {
       win?.close();
-      toast(`${t('error.generic')}: ${err.detail || err.message || err}`, { kind: 'error', timeout: 6000 });
+      toast(`${t('error.generic')}: ${err.detail || err.message || err}`, { kind: 'error', timeout: 6000, anchor: a });
     }
   });
   return a;
+}
+
+/** An address for `blob`, for a minute (time enough for a new tab to read it). */
+function blobUrl(blob) {
+  const url = URL.createObjectURL(blob);
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  return url;
+}
+
+/** Whether the click at `since` (performance.now()) still lets the page open a window (clickStillCounts). */
+function clickCounts(since) {
+  const ua = navigator.userActivation;
+  return clickStillCounts({ active: ua ? ua.isActive : undefined, elapsed: performance.now() - since });
+}
+
+// --------------------------------------------------------------------------- frames: new tabs, printing
+
+/** Whether the page is shown in a frame (a notebook's output, another web page). */
+export function inFrame() {
+  try {
+    return window.top !== window;
+  } catch {
+    return true; // a browser that does not say counts as a frame
+  }
+}
+
+/**
+ * How long a null from window.open waits for a sign that a tab opened all the same (openTab), in ms:
+ * the focus leaves this page some 20 ms after a tab opened in front (Chromium).
+ */
+const TAB_WAIT = 300;
+
+let closeNote = null; // closes the message on screen (stickyNote)
+
+/** An element with a box on the page (not removed, not hidden), other than the page itself. */
+function isShown(x) {
+  if (!(x instanceof Element) || !x.isConnected || x === document.body || x === document.documentElement) return false;
+  const r = x.getBoundingClientRect();
+  return r.width > 0 || r.height > 0;
+}
+
+/**
+ * Whether `x` is a control in the view of this page (of the frame it is shown in): shown, the size of a control
+ * (not a box such as <main>, whose end may be far from where the reader is) and reaching into the viewport.  A
+ * message about a control shows right at it only then: one used a while ago may have been scrolled away, or
+ * gone with the page it was on.
+ */
+function inView(x) {
+  return isShown(x) && inViewRect(x.getBoundingClientRect(), view());
+}
+
+/** The size of this page's view (of the frame it is shown in). */
+function view() {
+  return { innerHeight: window.innerHeight, clientWidth: document.documentElement.clientWidth };
+}
+
+/** Put `el` (position: absolute or fixed) right below `anchor`, or above it where the frame has no room below. */
+function placeAt(el, anchor) {
+  // left and top count from the box that holds the message (the page, a dialog, or the window)
+  el.style.left = '0px';
+  el.style.top = '0px';
+  const origin = el.getBoundingClientRect();
+  const { left, top } = placeNear(anchor.getBoundingClientRect(), origin, view());
+  el.style.left = `${left - origin.left}px`;
+  el.style.top = `${top - origin.top}px`;
+}
+
+/** Put `el` (position: absolute) at the top right of the view (of `box`, a dialog, where it shows in one). */
+function placeTop(el, box = null) {
+  const b = box ? box.getBoundingClientRect() : { left: 0, top: 0, right: document.documentElement.clientWidth };
+  el.style.left = '0px';
+  el.style.top = '0px';
+  const origin = el.getBoundingClientRect();
+  const left = Math.max(b.left + 8, b.right - origin.width - 16);
+  el.style.left = `${left - origin.left}px`;
+  el.style.top = `${Math.max(b.top, 0) + 8 - origin.top}px`;
+}
+
+/**
+ * A message that stays until it is closed (its button, Escape): an alert dialog, not modal, named
+ * `title`, with `text` and the controls `row`, of which `focus` takes the focus; when it closes,
+ * the focus goes back to where it was (to a popover's button when the popover closed meanwhile, as
+ * a popover does when the focus leaves it).  It shows right at `anchor`, the link or button it is
+ * about, while that is in view (inView), else at the control that has the focus; a corner of the
+ * frame need not be in view (a notebook's frame may be taller than the window around it).  A message
+ * that comes after the reader moved on (a document that took long, and meanwhile the reader went back
+ * to the list or scrolled away) shows in a frame at the top of its view instead: the page stays where
+ * the reader is.  Then the message scrolls into view by the least it takes, which in a frame is the
+ * window around it, where that window does not show this part of the frame (the page cannot tell
+ * which part it shows).  While a modal dialog is open everything else is inert: the message shows in
+ * the dialog when `anchor` is in it, otherwise once the dialog has closed.  -> its close function, or
+ * null while it waits
+ */
+function stickyNote({ title, text, row, focus, anchor }) {
+  const dialog = anchor instanceof Element ? anchor.closest('dialog[open]') : null;
+  if (waitsForModals({ modals, inDialog: !!dialog })) {
+    afterModals = () => stickyNote({ title, text, row, focus, anchor });
+    return null;
+  }
+  closeNote?.();
+  const opener = document.activeElement;
+  const panel = opener instanceof Element ? opener.closest('.popover[id]') : null;
+  const toggle = panel ? document.querySelector(`[aria-controls="${panel.id}"]`) : null;
+  const { at, place: spot } = noteSpot([anchor, opener], { inView, dialog: !!dialog, framed: inFrame() });
+  const inPage = spot !== 'corner'; // in the page (scrolls with it), else in the corner of the window
+  const textId = `note-${Math.random().toString(36).slice(2, 8)}`;
+  const closeBtn = h('button', { type: 'button', class: 'iconbtn toast-close', 'aria-label': t('close'), title: t('close') }, icon('close', 16));
+  const el = h('div', { class: inPage ? 'toast toast-warn toast-sticky toast-at' : 'toast toast-warn toast-sticky', role: 'alertdialog', 'aria-label': title, 'aria-describedby': textId },
+    icon('warn', 16),
+    h('div', { class: 'toast-body' }, h('p', { id: textId }, text), h('div', { class: 'toast-row' }, row)),
+    closeBtn);
+  const place = () => {
+    if (!at) placeTop(el, dialog);
+    else if (at.isConnected) placeAt(el, at);
+  };
+  const close = () => {
+    if (closeNote !== close) return;
+    closeNote = null;
+    if (inPage) window.removeEventListener('resize', place);
+    const hadFocus = el.contains(document.activeElement);
+    if (inPage) el.remove();
+    else removeToast(el);
+    if (hadFocus) focusBack([opener, toggle, at], (x) => x instanceof HTMLElement && x !== document.body && x.isConnected)?.focus({ preventScroll: true });
+  };
+  el.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape') return;
+    ev.stopPropagation();
+    close();
+  });
+  closeBtn.addEventListener('click', close);
+  if (inPage) {
+    (dialog || document.body).appendChild(el);
+    place();
+    window.addEventListener('resize', place);
+  } else if (!showToast(el)) return null;
+  closeNote = close;
+  focus.focus({ preventScroll: true });
+  if (inPage) el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); // in the corner it is in view as it is
+  return close;
+}
+
+/**
+ * Say that no tab opened or that the frame does not let the page print (`what`: 'tab' | 'print'),
+ * and offer `address` to copy and open in a tab of its own: a message right at `anchor`, the link
+ * or button that was used (stickyNote), with the focus on the address.
+ */
+export function frameRefused(what, address = location.href, anchor = null) {
+  const field = h('input', { type: 'text', class: 'input toast-address', readonly: true, value: address, spellcheck: 'false', 'aria-label': t('frame.address') });
+  field.addEventListener('focus', () => field.select());
+  return stickyNote({
+    title: t(what === 'print' ? 'frame.titlePrint' : 'frame.titleTab'),
+    text: `${t(what === 'print' ? 'frame.noPrint' : 'frame.noTab')} ${t('frame.openOwn')}`,
+    row: [field, copyButton(t('frame.copy'), () => address)],
+    focus: field,
+    anchor,
+  });
+}
+
+/** A document that came after the click stopped counting: a button opens it, with a click of its own. */
+function documentReady(blob, anchor) {
+  const open = h('button', { type: 'button', class: 'btn btn-small btn-primary' }, icon('external', 15), h('span', null, t('frame.openDoc')));
+  open.addEventListener('click', () => {
+    closeNote?.(); // this message
+    openTab(blobUrl(blob), { address: location.href, anchor });
+  });
+  return stickyNote({ title: t('frame.titleReady'), text: t('frame.ready'), row: [open], focus: open, anchor });
+}
+
+/**
+ * Open `url` in a new tab.  window.open returns null when no tab opened (a frame sandboxed without
+ * allow-popups, the popup blocker), but also when a page of another site frames this one with
+ * Cross-Origin-Opener-Policy: same-origin: the tab opens, and this page gets no handle on it.  A
+ * tab that opens in front takes the focus from this page at once (within a few dozen ms) and hides
+ * it; where neither happened, frameRefused says so and offers `address`, right at `anchor`.  Only a
+ * change counts: a page that was hidden or had lost the focus before the call (the reader went to
+ * another tab while a document loaded) gives no sign either way, and gets the message, whose words
+ * ("if no new tab opened") also fit a tab that opened.  -> the window or null
+ */
+export function openTab(url, { address = url, anchor = null } = {}) {
+  const hadFocus = document.hasFocus();
+  const wasHidden = document.hidden;
+  let win = null;
+  try {
+    win = window.open(url, '_blank');
+  } catch {
+    win = null;
+  }
+  if (win) {
+    try {
+      win.opener = null; // the page in the new tab cannot reach back to this one
+    } catch {
+      /* already elsewhere */
+    }
+    return win;
+  }
+  let left = false;
+  const onBlur = () => {
+    left = true;
+  };
+  window.addEventListener('blur', onBlur);
+  setTimeout(() => {
+    window.removeEventListener('blur', onBlur);
+    if (!tabOpened({ left, hidden: document.hidden, wasHidden, hadFocus, hasFocus: document.hasFocus() })) frameRefused('tab', address, anchor);
+  }, TAB_WAIT);
+  return null;
+}
+
+/**
+ * Print the page.  A frame sandboxed without allow-modals ignores window.print() without a word,
+ * and no beforeprint follows: the page then says so, right at `anchor` (the Print button), and
+ * offers its address for a tab of its own.
+ */
+export function printPage(anchor = null) {
+  let started = false;
+  const mark = () => {
+    started = true;
+  };
+  window.addEventListener('beforeprint', mark);
+  try {
+    window.print();
+  } catch {
+    /* refused */
+  }
+  // print() returns once the dialog is closed, or at once with beforeprint already fired; a
+  // browser that prepares the page a moment later has a second for it
+  setTimeout(() => {
+    window.removeEventListener('beforeprint', mark);
+    if (!started && inFrame()) frameRefused('print', location.href, anchor);
+  }, 1000);
+}
+
+// --------------------------------------------------------------------------- decisions
+// What the messages about frames decide, as functions of what the browser says (tests/web_ui.mjs checks them
+// without a browser; the code above calls each of them).
+
+/**
+ * Whether a box `r` (getBoundingClientRect) is a control in a view of `innerHeight` x `clientWidth`: the size
+ * of a control, under a third of the view's height (not a box such as <main>, whose end may be far from where
+ * the reader is), and reaching into the view.
+ */
+export function inViewRect(r, { innerHeight, clientWidth }) {
+  return r.height < innerHeight / 3 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < clientWidth;
+}
+
+/**
+ * Where a message of `size` ({ width, height }) goes at a control whose box is `r`, in a view of `innerHeight`
+ * x `clientWidth` (view coordinates): 6 px below the control, or 6 px above it where there is no room below
+ * and there is room above; its left edge at the control's, but at least 8 px from either side.  -> { left, top }
+ */
+export function placeNear(r, size, { innerHeight, clientWidth }) {
+  const left = Math.max(8, Math.min(r.left, clientWidth - size.width - 8));
+  const above = r.top - 6 - size.height;
+  const top = r.bottom + 6 + size.height > innerHeight - 8 && above >= 8 ? above : r.bottom + 6;
+  return { left, top };
+}
+
+/**
+ * Where a message that stays shows (stickyNote): at the first of `candidates` (the control it is about, then
+ * the one that has the focus) that is in view (`inView`); with none in view, at the top of the view of the
+ * dialog it belongs to (`dialog`) or of the frame (`framed`), where the reader is: 'top'; else in the corner of
+ * the window, which is in view as it is: 'corner'.  -> { at, place: 'at' | 'top' | 'corner' }
+ */
+export function noteSpot(candidates, { inView, dialog = false, framed = false }) {
+  const at = candidates.find(inView) || null;
+  return { at, place: at ? 'at' : dialog || framed ? 'top' : 'corner' };
+}
+
+/**
+ * Whether a message waits until the modal dialogs have closed (stickyNote): while one is open (`modals`)
+ * everything else is inert, so a message about something outside it (`inDialog` false) would be out of reach.
+ */
+export function waitsForModals({ modals, inDialog }) {
+  return modals > 0 && !inDialog;
+}
+
+/**
+ * Where the focus goes back when a message that had it closes: the first of `candidates` (the control that had
+ * the focus before, the button of the popover it was in, the control the message is about) that `usable` takes
+ * (still on the page): a popover closes when the focus leaves it, and its button is then the way back.
+ */
+export function focusBack(candidates, usable) {
+  return candidates.find(usable) || null;
+}
+
+/**
+ * Whether a click `elapsed` ms ago still lets the page open a window: the browser's own answer where it gives
+ * one (navigator.userActivation.isActive: `active`; 5 s after the click in Chromium), else under a second.
+ */
+export function clickStillCounts({ active, elapsed }) {
+  return typeof active === 'boolean' ? active : elapsed < 1000;
+}
+
+/**
+ * How a document that needs the API key opens (keyedLink): in a tab of its own, the window that opened at the
+ * click shows it ('window'); in a frame, a new tab while the click still counts (`counts`: 'tab'), after that a
+ * message with a button, whose click counts anew ('ready': documentReady), since the popup blocker would stop
+ * the tab.
+ */
+export function keyedOpen({ framed, counts }) {
+  if (!framed) return 'window';
+  return counts ? 'tab' : 'ready';
+}
+
+/**
+ * Whether a tab opened in front, where window.open gave no handle on it (openTab): within TAB_WAIT this page
+ * lost the focus (`left`: a blur came, or it `hadFocus` and has none now) or was hidden (`hidden`, where it was
+ * not before: `wasHidden`).  Only a change counts: a page that was hidden or without the focus before the call
+ * gives no sign either way, and gets the message.
+ */
+export function tabOpened({ left, hidden, wasHidden, hadFocus, hasFocus }) {
+  return !!(left || (hidden && !wasHidden) || (hadFocus && !hasFocus));
 }
 
 // --------------------------------------------------------------------------- notices

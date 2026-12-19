@@ -90,9 +90,10 @@ function detailText(data) {
 
 /**
  * Call the API.  `path` is relative ("api/v1/search").  `as`: json (default) | text | blob.
+ * `onHeaders(headers)`: called with the headers of the answer, when it succeeds (X-NC-Note).
  * Throws ApiError with the server's `detail`; an AbortError passes through untouched.
  */
-export async function api(path, { params, method = 'GET', body, signal, as = 'json', retried = false } = {}) {
+export async function api(path, { params, method = 'GET', body, signal, as = 'json', onHeaders, retried = false } = {}) {
   const qs = toQuery(params);
   const url = qs ? `${path}?${qs}` : path;
   const headers = { Accept: as === 'json' ? 'application/json' : '*/*' };
@@ -113,7 +114,7 @@ export async function api(path, { params, method = 'GET', body, signal, as = 'js
     const key = await promptForKey();
     if (key) {
       setApiKey(key);
-      return api(path, { params, method, body, signal, as, retried: true });
+      return api(path, { params, method, body, signal, as, onHeaders, retried: true });
     }
   }
   if (!res.ok) {
@@ -130,6 +131,7 @@ export async function api(path, { params, method = 'GET', body, signal, as = 'js
     if (res.status === 429) hooks.onRateLimit?.(retryAfter);
     throw new ApiError(res.status, detail, { code, retryAfter });
   }
+  onHeaders?.(res.headers);
   if (as === 'json') return res.json();
   if (as === 'blob') return res.blob();
   return res.text();

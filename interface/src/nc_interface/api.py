@@ -16,6 +16,8 @@ All handlers are thin wrappers around :class:`nc_interface.service.Communities`.
 
 import contextlib
 import json
+import math
+import sqlite3
 import threading
 import time
 from collections.abc import Iterator
@@ -58,8 +60,9 @@ from .service import (
     NeuronReport,
     OverlapReport,
     SimilarHit,
+    storage_trouble,
 )
-from .upstream import DamagedFile, NotMirrored, UpstreamBusy, UpstreamError
+from .upstream import STORAGE_TROUBLE, DamagedFile, NotMirrored, Refused, UpstreamBusy, UpstreamError
 
 WEB_DIR = Path(__file__).parent / "web"
 
@@ -96,7 +99,7 @@ class ErrorBody(BaseModel):
 ERRORS: dict[int, str] = {
     400: "An unknown parameter or body field, or a value that is not allowed (`bad_request`).",
     401: "A missing or wrong API key, when the server sets NC_API_KEYS (`unauthorized`).",
-    403: "A request that a web page of another site made (`cross_site`; see NC_CORS_ORIGINS), or something "
+    403: "A request that a web page of another origin made (`cross_site`; see NC_CORS_ORIGINS), or something "
     "this server does not do (`forbidden`).",
     404: "No such community, detail file, job or route (`not_found`).",
     409: "The detail file is not in the local mirror, and this server may not download it (`not_mirrored`).",
@@ -104,8 +107,39 @@ ERRORS: dict[int, str] = {
     421: "The server does not answer to this host name (`misdirected`; see NC_ALLOWED_HOSTS).",
     429: "Too many requests from this client (`rate_limited`; see Retry-After).",
     502: "The release could not be read upstream, or one of its files has an unexpected shape (`upstream`).",
-    503: "Upstream asks to wait (`upstream_busy`; see Retry-After), or a mirrored file is damaged (`damaged`).",
+    503: "Upstream asks to wait (`upstream_busy`; see Retry-After), a mirrored file is damaged (`damaged`), or "
+    "the server cannot read or write its data directory or local release (`storage`; the server log names "
+    "the path).",
 }
+
+
+#: Content-Security-Policy of the start page: only this server's own scripts, styles and requests run there.
+SPA_CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+    "base-uri 'none'; form-action 'none'"
+)
+#: A window that a page of another site opened keeps no handle on the HTML pages (frames are not affected, so
+#: Colab and Jupyter still show the start page).
+ISOLATED = {"Cross-Origin-Opener-Policy": "same-origin"}
+#: Why an answer that is a plain list came back empty (``/api/v1/similar``): one line of ASCII.
+NOTE_HEADER = "X-NC-Note"
+#: Most unknown ids a mirror plan names in ``not_in_release`` (``not_in_release_more`` counts the rest).
+MAX_UNKNOWN = 100
+#: The ``gfm`` parameter of the Markdown answers.  Without it they hold no word joiners, so that a phrase quoted
+#: from them finds its text again (a query also ignores the backslashes that escape Markdown's special
+#: characters); the page asks for it where people copy Markdown.
+GFM_HELP = (
+    "For md: Markdown for a GFM view (GitHub, Jupyter) that people read: an invisible word joiner (U+2060) "
+    "goes into each address and e-mail address of the data, so that the view makes no link of it. Off by "
+    "default: the text is then the release's, with Markdown's special characters escaped by a backslash "
+    "(a query ignores those backslashes and the joiners, so a quoted phrase finds its text either way)."
+)
+
+
+def _page_headers() -> dict[str, str]:
+    from .render import PAGE_CSP
+
+    return {"Content-Security-Policy": PAGE_CSP, **ISOLATED}
 
 
 def _errors(*codes: int) -> dict[int | str, dict[str, Any]]:
@@ -160,7 +194,11 @@ class BatchCommunitiesResponse(BaseModel):
 
 class RandomResponse(BaseModel):
     communities: list[CommunitySummary]
-    seed: int | None = None
+    seed: int | None = Field(
+        default=None,
+        description="the seed of this draw (the one given, or one drawn here): give it as `seed` to draw the "
+        "same communities again",
+    )
 
 
 class LocalReleaseInfo(BaseModel):
@@ -233,16 +271,35 @@ class ServerInfo(BaseModel):
     mcp: bool = Field(description="whether `/mcp` serves the MCP endpoint")
 
 
-def _csv(value: str | None) -> list[str] | None:
-    if value is None:
+#: How each comma-list parameter is written, for the message when one lists nothing (``class=,``).
+_CSV_EXAMPLES = {
+    "ids": "ids=228121,213330",
+    "class": "class=grammar,topic",
+    "exclude_class": "exclude_class=topic",
+    "gamma": "gamma=64,256",
+    "neuron": "neuron=L2:1857",
+    "scope": "scope=prompts",
+    "sections": "sections=overview,prompts",
+}
+
+
+def _csv(value: str | None, name: str) -> list[str] | None:
+    """A comma-list parameter: its items, or None when it is not given or empty (``class=``).
+
+    A value that lists no item (``class=,``) is refused, as the inline ``class:,`` is: read as no filter, it
+    would widen the search to everything.
+    """
+    if value is None or not value.strip():
         return None
     items = [v.strip() for v in value.split(",") if v.strip()]
-    return items or None
+    if not items:
+        raise HTTPException(400, f"{name}: no value given (e.g. {_CSV_EXAMPLES.get(name, name + '=…')})")
+    return items
 
 
 def _csv_gamma(value: str | None) -> list[int | float] | None:
     """The ``gamma`` parameter: whole (64) and fractional (0.5) resolutions; the search checks the rest."""
-    items = _csv(value)
+    items = _csv(value, "gamma")
     if items is None:
         return None
     gammas = [as_gamma(v) for v in items]
@@ -356,6 +413,26 @@ def create_app(
     nc = service or Communities(settings)
     settings = nc.settings
     redact_access_log()  # keys sent as ?api_key= must not end up in log files
+    #: "storage": the release could not be loaded because the data directory is not usable (see /healthz)
+    health: dict[str, bool] = {"storage": False}
+    #: The warm-up /healthz tries again in the background (the operator may have fixed the storage; a probe
+    #: sends no search that would load the rest): from the local data only, one at a time, at most every
+    #: HEALTH_RETRY_SECONDS.
+    retry: dict[str, Any] = {"at": None, "thread": None}
+    retry_lock = threading.Lock()
+
+    def warm_again() -> None:
+        with retry_lock:
+            now = time.monotonic()
+            running = retry["thread"] is not None and retry["thread"].is_alive()
+            if running or (retry["at"] is not None and now - retry["at"] < HEALTH_RETRY_SECONDS):
+                return
+            retry["at"] = now
+            thread = threading.Thread(
+                target=_warm, args=(nc, health), kwargs={"local_only": True}, name="nc-warm", daemon=True
+            )
+            retry["thread"] = thread
+        thread.start()
 
     mcp_server = None
     mcp_app = None
@@ -370,7 +447,7 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI):  # noqa: ANN202
-        warm = threading.Thread(target=_warm, args=(nc,), name="nc-warm", daemon=True)
+        warm = threading.Thread(target=_warm, args=(nc, health), name="nc-warm", daemon=True)
         warm.start()
         try:
             if mcp_server is not None:
@@ -427,7 +504,7 @@ def create_app(
             allow_origins=list(settings.cors_origins),
             allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
             allow_headers=["*"],
-            expose_headers=["Retry-After", "Mcp-Session-Id"],
+            expose_headers=["Retry-After", "Mcp-Session-Id", NOTE_HEADER],
         )
 
     # The gate enforces the key; this only tells /docs and the OpenAPI document how to send it.
@@ -487,8 +564,14 @@ def create_app(
 
     @app.exception_handler(UpstreamBusy)
     async def _upstream_busy(_request: Request, exc: UpstreamBusy) -> JSONResponse:
+        # Retry-After is what is left of the pause upstream asked for: every request waits for it, so a
+        # client that asks sooner asks in vain (60 s where that is not known).
+        wait = exc.retry_after
+        known = wait is not None and math.isfinite(wait) and wait > 0
         return JSONResponse(
-            {"error": "upstream_busy", "detail": str(exc)}, status_code=503, headers={"Retry-After": "60"}
+            {"error": "upstream_busy", "detail": str(exc)},
+            status_code=503,
+            headers={"Retry-After": str(math.ceil(wait)) if known else "60"},
         )
 
     @app.exception_handler(UpstreamError)
@@ -499,9 +582,20 @@ def create_app(
     async def _damaged(_request: Request, exc: DamagedFile) -> JSONResponse:
         return JSONResponse({"error": "damaged", "detail": str(exc)}, status_code=503)
 
-    @app.exception_handler(PermissionError)
-    async def _forbidden(_request: Request, exc: PermissionError) -> JSONResponse:
+    @app.exception_handler(Refused)
+    async def _forbidden(_request: Request, exc: Refused) -> JSONResponse:
         return JSONResponse({"error": "forbidden", "detail": str(exc)}, status_code=403)
+
+    # The operating system refused a file or directory of the data directory (or the manifest database cannot
+    # be opened): trouble of this server, not a refusal and not the client's mistake.  The path goes to the log.
+    async def _storage(request: Request, exc: Exception) -> JSONResponse:
+        storage_trouble(exc, f"{request.method} {request.url.path}")
+        if not nc.warmed:
+            health["storage"] = True  # /healthz says so until the release loads
+        return JSONResponse({"error": "storage", "detail": STORAGE_TROUBLE}, status_code=503)
+
+    app.add_exception_handler(OSError, _storage)
+    app.add_exception_handler(sqlite3.OperationalError, _storage)
 
     @app.exception_handler(MirrorTooLarge)
     async def _too_large_a_job(_request: Request, exc: MirrorTooLarge) -> JSONResponse:
@@ -520,9 +614,21 @@ def create_app(
 
     # ------------------------------------------------------------------ meta
 
-    @app.get("/healthz", include_in_schema=False)
-    async def healthz() -> dict[str, Any]:
-        # async on purpose: it must answer even when every worker thread is busy.
+    @app.get("/healthz", include_in_schema=False, response_model=None)
+    async def healthz() -> Any:
+        # async on purpose: it must answer even when every worker thread is busy.  It fails while the
+        # release cannot be loaded because the server may not read or write its data directory (a read-only
+        # directory that holds a mirror is fine); other failures (Goodfire unreachable) show on the routes.
+        # "Loaded" is all of the warm-up (the index, the mirrored details, the search index): a release whose
+        # index loads while the rest fails on its storage answers every data route with 503 as well.  The
+        # warm-up is tried again in the background (from the local data only), so that a probe sees the
+        # server recover once the storage is fixed, without a search or a restart.
+        if health["storage"] and not nc.warmed:
+            warm_again()
+            return JSONResponse(
+                {"ok": False, "error": "storage", "detail": STORAGE_TROUBLE, "version": __version__},
+                status_code=503,
+            )
         return {"ok": True, "version": __version__}
 
     #: Errors of routes that read the release (the index is fetched on first use).
@@ -619,11 +725,13 @@ def create_app(
         scope: Annotated[str | None, Query(description="Comma list of labels, prompts.")] = None,
         match: Annotated[str, Query(description="words | substring | regex")] = "words",
         sort: Annotated[
-            str,
+            str | None,
             Query(
-                description="relevance | prompts | neurons | layers | layer | nec | suff | gamma | name | id | random"
+                description="relevance (the default) | prompts | neurons | layers | layer | nec | suff | gamma | "
+                "name | id | random.  seed:N with no sort given means random; next to a sort given here, even "
+                "relevance, the seed orders nothing (a note says so)."
             ),
-        ] = "relevance",
+        ] = None,
         desc: Annotated[
             bool | None, Query(description="Largest first (default depends on the sort key).")
         ] = None,
@@ -633,13 +741,15 @@ def create_app(
         facets: bool = True,
     ) -> SearchQuery:
         data: dict[str, Any] = {
-            "q": q, "ids": _csv(ids), "classes": _csv(cls), "exclude_classes": _csv(exclude_class),
+            "q": q, "ids": _csv(ids, "ids"), "classes": _csv(cls, "class"),
+            "exclude_classes": _csv(exclude_class, "exclude_class"),
             "gammas": _csv_gamma(gamma),
             "min_neurons": min_neurons, "max_neurons": max_neurons, "min_layers": min_layers, "max_layers": max_layers,
             "layer_from": layer_from, "layer_to": layer_to, "span_within": span_within,
             "min_prompts": min_prompts, "max_prompts": max_prompts, "min_nec": min_nec, "max_nec": max_nec,
             "min_suff": min_suff, "max_suff": max_suff, "curated": curated, "mirrored": mirrored,
-            "neurons": _csv(neuron), "scopes": _csv(scope), "match": match, "sort": sort, "desc": desc,
+            "neurons": _csv(neuron, "neuron"), "scopes": _csv(scope, "scope"), "match": match, "sort": sort,
+            "desc": desc,
             "limit": limit, "offset": offset, "seed": seed, "facets": facets,
         }  # fmt: skip
         try:
@@ -655,13 +765,14 @@ def create_app(
     )  # fmt: skip
 
     @app.get(
-        "/api/v1/search", tags=["search"], dependencies=[api, _known(*SEARCH_PARAMS, "format")],
+        "/api/v1/search", tags=["search"], dependencies=[api, _known(*SEARCH_PARAMS, "format", "gfm")],
         response_model=SearchResponse, summary="Search the communities",
         responses={200: {"content": {"text/markdown": {}}}, **DATA},
     )  # fmt: skip
     def search_get(
         query: Annotated[SearchQuery, Depends(_query_from_params)],
         format: Annotated[str, Query(description="json | md (a compact Markdown list)")] = "json",
+        gfm: Annotated[bool, Query(description=GFM_HELP)] = False,
     ) -> Any:
         res = nc.search(query)
         fmt = format.lower()
@@ -670,7 +781,7 @@ def create_app(
         if fmt in ("md", "markdown"):
             from .render import search_markdown
 
-            return PlainTextResponse(search_markdown(res), media_type="text/markdown; charset=utf-8")
+            return PlainTextResponse(search_markdown(res, gfm=gfm), media_type="text/markdown; charset=utf-8")
         raise HTTPException(400, "format must be json or md")
 
     @app.post(
@@ -697,13 +808,19 @@ def create_app(
         "/api/v1/similar", tags=["search"], dependencies=[api, _known("community", "text", "top")],
         response_model=list[SimilarHit], responses={**_errors(404), **DATA},
         summary="Communities whose label and description read alike",
+        description=f"An empty list names its reason in the `{NOTE_HEADER}` header (a community without a "
+        "label or description has nothing to compare; an unlabelled local release has no labels at all).",
     )  # fmt: skip
     def similar(
+        response: Response,
         community: Annotated[str | None, Query(description="Community id to start from.")] = None,
         text: Annotated[str | None, Query(description="Or: free text (English).")] = None,
         top: Annotated[int, Query(ge=1, le=200)] = 10,
     ) -> list[SimilarHit]:
-        return nc.similar(community, text=text, top=top)
+        hits, note = nc.similar_with_note(community, text=text, top=top)
+        if note:  # an empty list says why in a header (the body stays a list)
+            response.headers[NOTE_HEADER] = note.encode("ascii", "replace").decode()
+        return hits
 
     @app.get(
         "/api/v1/random", tags=["search"], dependencies=[api, _known("n", "seed", "q")],
@@ -712,15 +829,24 @@ def create_app(
     )  # fmt: skip
     def random_communities(
         n: Annotated[int, Query(ge=1, le=50)] = 5,
-        seed: Annotated[int | None, Query(description="Give a seed to get the same picks again.")] = None,
-        q: Annotated[str | None, Query(description="Pick among the hits of this search.")] = None,
+        seed: Annotated[
+            int | None,
+            Query(
+                description="Give a seed to get the same picks again; without one, one is drawn and returned."
+            ),
+        ] = None,
+        q: Annotated[
+            str | None,
+            Query(description="Pick among the hits of this search (its order and `sort:` do not matter)."),
+        ] = None,
     ) -> RandomResponse:
-        return RandomResponse(communities=nc.random(n, seed=seed, query=q or None), seed=seed)
+        picks, used = nc.draw(n, seed=seed, query=q or None)
+        return RandomResponse(communities=picks, seed=used)
 
     # ------------------------------------------------------------------ communities
 
     def _sections(value: str | None) -> list[str] | None:
-        items = _csv(value)
+        items = _csv(value, "sections")
         if items is None or items == ["all"]:
             return None
         unknown = sorted(set(items) - set(SECTIONS))
@@ -731,7 +857,7 @@ def create_app(
         return items
 
     @app.get(
-        "/api/v1/communities/{ref}", tags=["communities"], dependencies=[api, _known("max_prompts", "format", "sections", "lang")],
+        "/api/v1/communities/{ref}", tags=["communities"], dependencies=[api, _known("max_prompts", "format", "sections", "lang", "gfm")],
         response_model=CommunityDetail, summary="One community: tests, neurons, family, coverage and prompts",
         responses={200: {"content": {"text/markdown": {}, "text/plain": {}, "text/html": {}}}, **_errors(404, 409), **DATA},
     )  # fmt: skip
@@ -749,6 +875,7 @@ def create_app(
             ),
         ] = None,
         lang: Annotated[str, Query(description="For html: en | de")] = "en",
+        gfm: Annotated[bool, Query(description=GFM_HELP)] = False,
     ) -> Any:
         fmt = format.lower()
         if fmt not in ("json", "md", "markdown", "txt", "text", "html"):
@@ -760,13 +887,14 @@ def create_app(
         from . import render
 
         if fmt in ("md", "markdown"):
-            text = render.community_markdown(detail, sections=chosen, max_prompts=None)
+            text = render.community_markdown(detail, sections=chosen, max_prompts=None, gfm=gfm)
             return PlainTextResponse(text, media_type="text/markdown; charset=utf-8")
         if fmt in ("txt", "text"):
             return PlainTextResponse(render.community_text(detail, sections=chosen, max_prompts=None))
         # links: the page's own links (start page, Markdown, JSON, family) lead from where it is served
         return HTMLResponse(
-            render.community_html(detail, max_prompts=None, lang=lang, links="api", source=nc.source_name)
+            render.community_html(detail, max_prompts=None, lang=lang, links="api", source=nc.source_name),
+            headers=_page_headers(),
         )
 
     @app.get(
@@ -823,20 +951,23 @@ def create_app(
     def compare(
         ids: Annotated[str, Query(description="Comma list of 2 to 12 community ids.")],
     ) -> CompareReport:
-        return nc.compare(_csv(ids) or [])
+        return nc.compare(_csv(ids, "ids") or [])
 
     # ------------------------------------------------------------------ export
 
-    def _export(query: SearchQuery, fmt: str, details: bool, per_community: int) -> StreamingResponse:
+    def _export(
+        query: SearchQuery, fmt: str, details: bool, per_community: int, gfm: bool = False
+    ) -> StreamingResponse:
         from . import render
 
         fmt = fmt.lower()
         if fmt not in ("ndjson", "csv", "md"):
             raise HTTPException(400, "format must be one of ndjson, csv, md")
         query = query.model_copy(update={"facets": False, "offset": 0})
-        # Run the query once before the response starts, so that a bad query is a 400 and not
-        # a broken file that arrived with status 200.
-        nc.search(query.model_copy(update={"limit": 0}))
+        # Match the query before the response starts (once, within one search's regex time), so that a bad
+        # or too slow query is a 400 and not a broken file that arrived with status 200.
+        found, parsed = nc.matching_parsed(query)
+        whole = bool(parsed.neurons)  # hits found by a neuron: name the whole community, as a search does
 
         def detail_of(cid: str) -> CommunityDetail | None:
             # Exports never trigger upstream downloads: details come from the mirror only.
@@ -853,8 +984,7 @@ def create_app(
             elif fmt == "md":
                 shown = json.dumps(query.model_dump(exclude_defaults=True), ensure_ascii=False)
                 yield f"# Neuron communities export\n\nQuery: {render.code(shown)}\n\n"
-            for hit in nc.iter_search(query):
-                c = hit.community
+            for c in found:
                 if fmt == "csv":
                     yield render.csv_line(c)
                     continue
@@ -862,10 +992,10 @@ def create_app(
                 if fmt == "ndjson":
                     yield render.ndjson_line(d or c)
                 elif d is not None:
-                    text = render.community_markdown(d, max_prompts=per_community)
+                    text = render.community_markdown(d, max_prompts=per_community, gfm=gfm)
                     yield "#" + text.replace("\n## ", "\n### ") + "\n"
                 else:
-                    yield f"- {render.summary_line(c)}\n"
+                    yield f"- {render.summary_line(c, gfm=gfm, whole=whole)}\n"
 
         media = {
             "ndjson": "application/x-ndjson",
@@ -881,7 +1011,7 @@ def create_app(
         return StreamingResponse(lines(), media_type=media, headers=headers)
 
     @app.get(
-        "/api/v1/export", tags=["export"], dependencies=[api, _known(*SEARCH_PARAMS, "format", "details", "prompts_per_community")],
+        "/api/v1/export", tags=["export"], dependencies=[api, _known(*SEARCH_PARAMS, "format", "details", "prompts_per_community", "gfm")],
         responses=DATA, summary="Stream every hit of a search (paging parameters are ignored: everything is exported)",
     )  # fmt: skip
     def export_get(
@@ -893,13 +1023,14 @@ def create_app(
         prompts_per_community: Annotated[
             int, Query(ge=0, le=100, description="With details: prompts per community (not a search filter).")
         ] = 3,
+        gfm: Annotated[bool, Query(description=GFM_HELP)] = False,
     ) -> StreamingResponse:
-        return _export(query, format, details, prompts_per_community)
+        return _export(query, format, details, prompts_per_community, gfm)
 
     @app.post(
         "/api/v1/export",
         tags=["export"],
-        dependencies=[api, _known("format", "details", "prompts_per_community")],
+        dependencies=[api, _known("format", "details", "prompts_per_community", "gfm")],
         responses={**_errors(413), **DATA},
         summary="Stream every hit of a search (JSON body)",
     )
@@ -910,8 +1041,9 @@ def create_app(
         prompts_per_community: Annotated[
             int, Query(ge=0, le=100, description="With details: prompts per community (not a search filter).")
         ] = 3,
+        gfm: Annotated[bool, Query(description=GFM_HELP)] = False,
     ) -> StreamingResponse:
-        return _export(query, format, details, prompts_per_community)
+        return _export(query, format, details, prompts_per_community, gfm)
 
     # ------------------------------------------------------------------ mirror
 
@@ -925,16 +1057,18 @@ def create_app(
         MIRROR_LIMIT = (
             "A job may cover at most NC_MAX_MIRROR_COMMUNITIES communities (default 200; this server: "
             f"{limit:,}); a request for more is refused with 403, and so is every job while mirror jobs are "
-            "switched off (NC_ALLOW_MIRROR=0) or the server is offline (`GET /api/v1/mirror` says `allowed` "
-            "and `max_per_job`). A full mirror of the release is the operator's decision (command line "
-            "`communities mirror --all`, or a higher limit) and needs Goodfire's consent."
+            "switched off (NC_ALLOW_MIRROR=0), the server is offline or its data directory is read-only "
+            "(`GET /api/v1/mirror` says `allowed`, `refusal` and `max_per_job`). A full mirror of the release is "
+            "the operator's decision (command line `communities mirror --all`, or a higher limit) and needs "
+            "Goodfire's consent."
         )
 
     @app.get(
         "/api/v1/mirror", tags=["mirror"], dependencies=[api, _known()], responses=DATA,
         summary="How much of the release is mirrored",
-        description="Also what a mirror job may do here: `allowed` (mirror jobs are switched on and the server "
-        "is online) and `max_per_job` (NC_MAX_MIRROR_COMMUNITIES).",
+        description="Also what a mirror job may do here: `allowed` (mirror jobs are switched on, the server is "
+        "online and may write its data directory; a local release: never), `refusal` (only where `allowed` is "
+        "false: why, in one sentence) and `max_per_job` (NC_MAX_MIRROR_COMMUNITIES).",
     )  # fmt: skip
     def mirror_status() -> dict[str, Any]:
         return nc.mirror_status()
@@ -945,12 +1079,22 @@ def create_app(
         dependencies=[api, _known()],
         responses={**_errors(413), **DATA},
         summary="What a mirror request would download",
-        description=f"Answers like a mirror job would: a request this server would refuse is refused. {MIRROR_LIMIT}",
+        description="Answers like a mirror job would: a request this server would refuse is refused. The answer: "
+        "`estimate` (communities of the plan, its files, how many are present, known to be absent or still "
+        "to fetch, and the estimated bytes), `sample` (the first 20 communities of the plan) and, when some "
+        "requested ids name no community of this release, `not_in_release` (the first 100 of them, left out "
+        f"of the plan; `not_in_release_more` counts the rest). {MIRROR_LIMIT}",
     )
     def mirror_plan(request: MirrorRequest) -> dict[str, Any]:
         # The refusals of a job (switched off, offline, too large: 403) come from the same place.
         plan = nc.mirror_job_plan(request)
-        return {"estimate": plan.estimate(), "sample": plan.communities[:20]}
+        out: dict[str, Any] = {"estimate": plan.estimate(), "sample": plan.communities[:20]}
+        unknown = nc.unknown_ids(request)
+        if unknown:  # left out of the plan: named rather than planned away without a word
+            out["not_in_release"] = unknown[:MAX_UNKNOWN]
+            if len(unknown) > MAX_UNKNOWN:  # the same shape as MCP's mirror_communities, which names fewer
+                out["not_in_release_more"] = len(unknown) - MAX_UNKNOWN
+        return out
 
     @app.post(
         "/api/v1/mirror",
@@ -961,7 +1105,15 @@ def create_app(
         description=f"Answers 429 when too many jobs are waiting already. {MIRROR_LIMIT}",
     )
     def mirror_start(
-        request: MirrorRequest, label: Annotated[str, Query(max_length=200)] = ""
+        request: MirrorRequest,
+        label: Annotated[
+            str,
+            Query(
+                max_length=80,
+                description="A name for the job: one line of letters, digits, spaces and . : , / ( ) + # - "
+                "(agents that ask for the progress of mirror jobs read it).",
+            ),
+        ] = "",
     ) -> dict[str, Any]:
         # Switched off, offline, too large: 403; too many jobs waiting: 429; a bad request: 400 (handlers).
         return nc.mirror_in_background(request, label).as_dict()
@@ -1023,19 +1175,26 @@ def create_app(
         page = render.community_html(
             nc.community(ref), max_prompts=max_prompts, lang=lang, links="page", source=nc.source_name
         )
-        return HTMLResponse(page)
+        return HTMLResponse(page, headers=_page_headers())
 
     if WEB_DIR.is_dir():
         app.mount("/static", _RevalidatedStatic(directory=WEB_DIR), name="static")
 
         @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
         def index() -> Response:
-            return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+            return FileResponse(
+                WEB_DIR / "index.html",
+                headers={"Cache-Control": "no-cache", "Content-Security-Policy": SPA_CSP, **ISOLATED},
+            )
 
         @app.api_route("/docs", methods=["GET", "HEAD"], include_in_schema=False)
         def api_docs() -> Response:
-            # Lists and tries the operations of openapi.json; loads only this server's own files.
-            return FileResponse(WEB_DIR / "docs.html", headers={"Cache-Control": "no-cache"})
+            # Lists and tries the operations of openapi.json; loads only this server's own files.  It keeps
+            # the API key, so a window another site opened keeps no handle on it either (no tabnabbing).
+            return FileResponse(
+                WEB_DIR / "docs.html",
+                headers={"Cache-Control": "no-cache", "Content-Security-Policy": SPA_CSP, **ISOLATED},
+            )
 
         @app.api_route("/docs/", methods=["GET", "HEAD"], include_in_schema=False)
         def api_docs_slash() -> Response:
@@ -1065,7 +1224,19 @@ class _RevalidatedStatic(StaticFiles):
         return response
 
 
-def _warm(nc: Communities) -> None:
-    # A failure here is not fatal: the first request will report the real problem.
-    with contextlib.suppress(Exception):
-        nc.warm()
+#: How often /healthz may try the warm-up again while the storage keeps the release from loading (seconds).
+HEALTH_RETRY_SECONDS = 30.0
+
+
+def _warm(nc: Communities, health: dict[str, bool], *, local_only: bool = False) -> None:
+    # A failure here is not fatal: the first request will report the real problem.  When the server may not
+    # read or write its data directory, /healthz fails as well (until the release loads, see create_app).
+    try:
+        nc.warm(local_only=local_only)
+    except (OSError, sqlite3.OperationalError) as exc:
+        storage_trouble(exc, "loading the release")
+        health["storage"] = True
+    except Exception:  # noqa: S110 - reported by the first request
+        pass
+    else:
+        health["storage"] = False

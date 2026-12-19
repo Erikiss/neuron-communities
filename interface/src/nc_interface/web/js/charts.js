@@ -306,10 +306,11 @@ export function coverageMap(cov, opts = {}) {
   };
 
   // drawn at 1.15x its units on wide screens; on narrow ones it shrinks to 0.75x, then scrolls
+  // (the minimum width goes through the CSSOM: the page's CSP refuses style attributes)
   const plotSvg = svg('svg', {
     viewBox: `0 0 ${W} ${H}`, class: 'cov-svg', role: 'img',
     width: Math.round(W * 1.15), height: Math.round(H * 1.15),
-    style: `min-width: ${Math.round(W * 0.75)}px`,
+    style: { minWidth: `${Math.round(W * 0.75)}px` },
     'aria-label': t('cov.aria', { n, max: fmtInt(max), main: hasMain ? spanLabel(mainI, mainJ) : '–' }),
   });
   // axis titles and labels (text inks, never the data colour)
@@ -452,8 +453,9 @@ export function coverageMap(cov, opts = {}) {
 /**
  * The card's layer strip: one segment per layer of the model; the layers that hold the main
  * span's neurons are filled, the rest of the span tinted.  The span is also printed as text.
+ * `main`: the label names the main span (a card that also shows the whole community).
  */
-export function layerStrip(c, nLayers = 30) {
+export function layerStrip(c, nLayers = 30, { main = false } = {}) {
   const own = new Set(c.main_span && c.main_span.layers ? c.main_span.layers : []);
   const lo = c.layer_min;
   const hi = c.layer_max;
@@ -461,7 +463,7 @@ export function layerStrip(c, nLayers = 30) {
   const count = Math.max(nLayers, hi != null ? hi + 1 : 0);
   const strip = h('span', {
     class: 'strip', role: 'img',
-    'aria-label': t('strip.aria', { layers: [...own].sort((a, b) => a - b).map((l) => `L${l}`).join(', ') || '–', span: spanText(lo, hi) }),
+    'aria-label': t(main ? 'strip.ariaMain' : 'strip.aria', { layers: [...own].sort((a, b) => a - b).map((l) => `L${l}`).join(', ') || '–', span: spanText(lo, hi) }),
   });
   for (let l = 0; l < count; l++) {
     const state = own.has(l) ? 'on' : lo != null && l >= lo && l <= hi ? 'in' : 'off';

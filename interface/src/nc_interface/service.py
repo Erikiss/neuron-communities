@@ -19,9 +19,11 @@ are refused for it (:data:`~nc_interface.local.LOCAL_MIRROR_REFUSAL`).
 from __future__ import annotations
 
 import contextlib
+import logging
 import math
 import random as _random
 import re
+import secrets
 import threading
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
@@ -47,18 +49,28 @@ from .models import (
 )
 from .search import (
     Doc,
+    ParsedQuery,
     RegexBudget,
     SearchHit,
     SearchIndex,
     SearchQuery,
     SearchResponse,
+    _id_key,
     facets,
     filter_communities,
     fold,
     parse_query,
     sort_hits,
 )
-from .upstream import CommunitiesError, CommunitySource, FetchResult, UpstreamError
+from .upstream import (
+    ABSENT,
+    STORAGE_TROUBLE,
+    CommunitiesError,
+    CommunitySource,
+    FetchResult,
+    Refused,
+    UpstreamError,
+)
 
 __all__ = [
     "Communities",
@@ -142,6 +154,17 @@ class CompareReport(BaseModel):
     note: str | None = None
 
 
+class _Matched(NamedTuple):
+    """Every hit of one search in its order, with what makes their snippets (:meth:`Communities._match`)."""
+
+    query: SearchQuery
+    parsed: ParsedQuery
+    index: SearchIndex
+    ordered: list[tuple[CommunitySummary, float | None, list[str]]]
+    notes: list[str]
+    with_prompts: bool
+
+
 class BatchResult(NamedTuple):
     found: list[CommunityDetail]
     #: Ids that are not in this release.
@@ -153,6 +176,19 @@ class BatchResult(NamedTuple):
 
 #: Reason given for a community of the index that upstream publishes no detail file for.
 NO_DETAIL_FILE = "no detail file in the release"
+
+_log = logging.getLogger("nc_interface")
+
+
+def storage_trouble(exc: Exception, what: str) -> str:
+    """Log an error of the operating system (with its path, for the operator) and return what a client
+    learns about it: :data:`~nc_interface.upstream.STORAGE_TROUBLE`, which names no path."""
+    _log.error("cannot read or write the data directory or local release (%s): %s", what, exc)
+    return STORAGE_TROUBLE
+
+
+#: (layers, MLP neurons per layer) of Llama-3.1-8B, the model of Goodfire's release (the glossary says so too).
+GOODFIRE_GEOMETRY = (32, 14336)
 
 
 class MirrorTooLarge(ValueError):
@@ -310,8 +346,14 @@ class Communities:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def warm(self) -> None:
-        """Load everything a first request would load (catalog, mirrored details, search index)."""
+    def warm(self, *, local_only: bool = False) -> None:
+        """Load everything a first request would load (catalog, mirrored details, search index).
+
+        ``local_only``: the index only from the data this server already has, never downloaded (a warm-up
+        that /healthz tries again, see :func:`nc_interface.api.create_app`, must not fetch Goodfire's index
+        again and again while the storage cannot keep it)."""
+        if local_only:
+            self._holder.get(remote=False)
         self.catalog  # noqa: B018 - property with side effects
         self.deep.load()
         self._search_index()
@@ -321,6 +363,18 @@ class Communities:
     @property
     def catalog(self) -> Catalog:
         return self._holder.get()
+
+    @property
+    def catalog_loaded(self) -> bool:
+        """The index of the release is loaded: no request has to fetch or read it first."""
+        return self._holder.loaded()
+
+    @property
+    def warmed(self) -> bool:
+        """Everything :meth:`warm` loads is loaded: the index, the mirrored details and the search index."""
+        return (
+            self.catalog_loaded and self._deep is not None and self._deep.loaded and self._search is not None
+        )
 
     @property
     def is_local(self) -> bool:
@@ -504,6 +558,8 @@ class Communities:
                 unavailable[cid] = NO_DETAIL_FILE
             except CommunitiesError as exc:
                 unavailable[cid] = str(exc)
+            except OSError as exc:  # a file the server may not read: the path goes to the log only
+                unavailable[cid] = storage_trouble(exc, f"community {cid}")
         return BatchResult(out, missing, unavailable)
 
     # ------------------------------------------------------------------ search
@@ -512,12 +568,14 @@ class Communities:
         limit = min(max(0, query.limit), self.settings.max_page_size)
         return query if limit == query.limit else query.model_copy(update={"limit": limit})
 
-    def search(self, query: SearchQuery | str, *, regex_budget: RegexBudget | None = None) -> SearchResponse:
-        """One page of hits.  Regular expressions may match for ``Settings.regex_seconds`` in total;
-        ``regex_budget`` shares that time with other searches (a batch)."""
+    def _match(self, query: SearchQuery | str, regex_budget: RegexBudget | None) -> _Matched:
+        """Every hit of ``query`` in its order (paging aside): parsed, filtered, text-matched and sorted once.
+
+        The regular expressions share ``regex_budget``, or a budget of ``Settings.regex_seconds`` of their
+        own, with the snippets later made from the result.
+        """
         if isinstance(query, str):
             query = SearchQuery(q=query)
-        query = self._clamp(query)
         catalog = self.catalog
         parsed = parse_query(
             query,
@@ -529,14 +587,19 @@ class Communities:
         q = parsed.query
         if q.match == "regex" and not self.settings.allow_regex:
             raise ValueError("regex search is switched off on this server (NC_ALLOW_REGEX=0)")
+        for ref in q.neurons or ():
+            # a neuron the model cannot have is a mistake, not a question more mirroring could answer
+            self._check_neuron(parse_neuron(ref), ref)
         notes: list[str] = list(parsed.notes)  # e.g. the seed drawn for sort:random
         with_prompts = "prompts" in (q.scopes or [])
         index = self._search_index(with_prompts=with_prompts)
         mirrored = self._mirrored_in(catalog)
-        if q.neurons:
-            notes.append(self._coverage_note(len(mirrored), len(catalog), "neuron filters"))
-        if with_prompts:
-            notes.append(self._coverage_note(len(mirrored), len(catalog), "prompt search"))
+        if q.neurons or with_prompts:
+            absent = len(self._absent_in(catalog))
+            for asked, what in ((q.neurons, "neuron filters cover"), (with_prompts, "prompt search covers")):
+                note = self._coverage_note(len(mirrored), len(catalog), what, absent) if asked else ""
+                if note:
+                    notes.append(note)
         candidates = filter_communities(
             catalog,
             q,
@@ -544,20 +607,30 @@ class Communities:
             neuron_members=lambda n: self.deep.members(n.layer, n.index),
         )
         matched = index.run(parsed, candidates, prompts=with_prompts)
-        ordered = sort_hits(matched, q)
+        return _Matched(query, parsed, index, sort_hits(matched, q), notes, with_prompts)
+
+    def _hit(self, m: _Matched, c: CommunitySummary, score: float | None, fields: list[str]) -> SearchHit:
+        hit = SearchHit(
+            community=self._with_flag(c),
+            score=round(score, 4) if score is not None else None,
+            matched=fields,
+            snippet=m.index.snippet(c.id, m.parsed, fields),
+        )
+        if m.with_prompts and "prompts" in fields:
+            hit.prompts = m.index.prompt_matches(c.id, m.parsed)
+        return hit
+
+    def search(self, query: SearchQuery | str, *, regex_budget: RegexBudget | None = None) -> SearchResponse:
+        """One page of hits.  Regular expressions may match for ``Settings.regex_seconds`` in total;
+        ``regex_budget`` shares that time with other searches (a batch)."""
+        if isinstance(query, str):
+            query = SearchQuery(q=query)
+        query = self._clamp(query)
+        m = self._match(query, regex_budget)
+        q, ordered = m.parsed.query, m.ordered
         total = len(ordered)
         page = ordered[q.offset : q.offset + q.limit]
-        hits = []
-        for c, score, fields in page:
-            hit = SearchHit(
-                community=self._with_flag(c),
-                score=round(score, 4) if score is not None else None,
-                matched=fields,
-                snippet=index.snippet(c.id, parsed, fields),
-            )
-            if with_prompts and "prompts" in fields:
-                hit.prompts = index.prompt_matches(c.id, parsed)
-            hits.append(hit)
+        hits = [self._hit(m, c, score, fields) for c, score, fields in page]
         end = q.offset + len(page)
         return SearchResponse(
             query=q.model_copy(update={"q": query.q}),
@@ -568,7 +641,7 @@ class Communities:
             next_offset=end if end < total and q.limit > 0 else None,
             hits=hits,
             facets=facets(c for c, _, _ in ordered) if q.facets else {},
-            notes=[n for n in notes if n],
+            notes=[n for n in m.notes if n],
         )
 
     def batch_search(self, queries: Iterable[SearchQuery | str]) -> list[SearchResponse]:
@@ -579,51 +652,106 @@ class Communities:
         budget = RegexBudget(self.settings.regex_seconds, per="one batch of searches")
         return [self.search(q, regex_budget=budget) for q in queries]
 
-    def iter_search(self, query: SearchQuery | str, page: int = 500) -> Iterator[SearchHit]:
-        """Every hit of a query, page by page (for exports; not limited by max_page_size)."""
+    def iter_search(
+        self, query: SearchQuery | str, *, regex_budget: RegexBudget | None = None
+    ) -> Iterator[SearchHit]:
+        """Every hit of a query from its offset on, with snippets (not limited by max_page_size).
+
+        The query is matched once, when this is called: a bad query (or regular expressions that run out of
+        their time) raises here, before the first hit.  Its regular expressions share one budget of
+        ``Settings.regex_seconds`` (or ``regex_budget``) with the snippets of every hit, as in one search;
+        ``sort:random`` keeps one order (one seed) for every hit.
+        """
+        m = self._match(query, regex_budget)
+        return (self._hit(m, c, score, fields) for c, score, fields in m.ordered[m.parsed.query.offset :])
+
+    def matching(
+        self, query: SearchQuery | str, *, regex_budget: RegexBudget | None = None
+    ) -> list[CommunitySummary]:
+        """Every community a query matches, in its order, without snippets (paging is ignored).
+
+        For exports, random draws and mirror plans: matched once, its regular expressions within one budget
+        of ``Settings.regex_seconds`` (or ``regex_budget``) as in one search, so a bad or slow query fails
+        before anything is written.
+        """
+        return self.matching_parsed(query, regex_budget=regex_budget)[0]
+
+    def matching_parsed(
+        self, query: SearchQuery | str, *, regex_budget: RegexBudget | None = None
+    ) -> tuple[list[CommunitySummary], SearchQuery]:
+        """:meth:`matching`, and the query as parsed (its inline filters applied): an export's Markdown names
+        the whole community of a hit when the query names neurons (``neurons``), as a search's does."""
         if isinstance(query, str):
             query = SearchQuery(q=query)
-        offset = query.offset
-        while True:
-            resp = self.search(query.model_copy(update={"offset": offset, "limit": page, "facets": False}))
-            yield from resp.hits
-            if resp.next_offset is None:
-                return
-            offset = resp.next_offset
-            if query.seed is None and resp.query.seed is not None:
-                # sort:random drew a seed for the first page: the next pages continue that order
-                query = query.model_copy(update={"seed": resp.query.seed})
+        m = self._match(query.model_copy(update={"offset": 0, "facets": False}), regex_budget)
+        return [self._with_flag(c) for c, _, _ in m.ordered], m.parsed.query
 
     def random(
         self, n: int = 5, *, seed: int | None = None, query: SearchQuery | str | None = None
     ) -> list[CommunitySummary]:
+        """A few random communities (among the hits of ``query``); :meth:`draw` also names the seed."""
+        return self.draw(n, seed=seed, query=query)[0]
+
+    def draw(
+        self, n: int = 5, *, seed: int | None = None, query: SearchQuery | str | None = None
+    ) -> tuple[list[CommunitySummary], int]:
+        """``n`` random communities (among the hits of ``query``) and the seed that draws them again.
+
+        The draw is made from the hits in id order, whatever the query sorts by (its ``sort:`` and ``seed:``
+        do not matter) and however the mirrored descriptions change the ranking: the same seed and query give
+        the same picks as long as the hits stay the same.  Without a seed one is drawn and returned.
+        """
+        if seed is None:
+            seed = secrets.randbelow(1_000_000)
         pool: list[CommunitySummary]
         if query:
-            q = SearchQuery(q=query) if isinstance(query, str) else query
-            pool = [h.community for h in self.iter_search(q.model_copy(update={"offset": 0}))]
+            pool = self.matching(query)
         else:
             pool = [self._with_flag(c) for c in self.catalog]
+        pool.sort(key=lambda c: _id_key(c.id))
         rnd = _random.Random(seed)
-        return rnd.sample(pool, min(max(0, n), len(pool)))
+        return rnd.sample(pool, min(max(0, n), len(pool))), seed
 
     # ------------------------------------------------------------------ neurons
 
-    @staticmethod
-    def _coverage_note(indexed: int, total: int, what: str) -> str:
-        if indexed >= total:
+    def _coverage_note(self, indexed: int, total: int, what: str, absent: int = 0) -> str:
+        """Why an answer that reads the detail files may be incomplete ("" when it is complete).
+
+        ``what`` names the answer with its verb (``neuron look-ups cover``).  Communities whose detail file the
+        release does not publish (``absent``, known from an earlier request) are complete as they are.
+        """
+        if indexed + absent >= total:
             return ""
+        if self.is_local:
+            return (
+                f"{what} only the {indexed:,} of {total:,} communities whose detail files can be read in this local "
+                "release; the others need the release built again (`communities local build`)"
+            )
+        missing = f" ({absent:,} more have no detail file in the release)" if absent else ""
         return (
-            f"{what} cover only the {indexed:,} of {total:,} communities whose detail files are mirrored; "
+            f"{what} only the {indexed:,} of {total:,} communities whose detail files are mirrored{missing}; "
             "a complete answer needs the detail files of all communities, and mirroring all of them is the "
             "operator's decision (on the command line) and needs Goodfire's consent"
         )
 
+    def _absent_in(self, catalog: Catalog) -> set[str]:
+        """Communities of this release whose detail file the release does not publish (an earlier request
+        found none): there is nothing to mirror for them.  A local release has none (a detail file missing
+        there is a fault of its build)."""
+        if self.is_local:
+            return set()
+        prefix = "communities/"
+        out = set()
+        for info in self.source.store.list(prefix, ABSENT):
+            cid = info.relpath[len(prefix) :].removesuffix(".json")
+            if cid in catalog:
+                out.add(cid)
+        return out
+
     def neuron(self, ref: str) -> NeuronReport:
         """Communities that contain an MLP neuron (``L2:1857``), from the mirrored detail files."""
         n = parse_neuron(ref)
-        max_layer, max_index = self._neuron_bounds()
-        if not (0 <= n.layer < max_layer and 0 <= n.index < max_index):
-            raise ValueError(f"neuron {ref!r} is out of range")
+        self._check_neuron(n, ref)
         members = self.deep.members(n.layer, n.index)
         cat = self.catalog
         comms = sorted(
@@ -639,7 +767,10 @@ class Communities:
                 "every community, so no community contains it"
             )
         else:
-            note = self._coverage_note(indexed, len(cat), "neuron look-ups") or None
+            note = (
+                self._coverage_note(indexed, len(cat), "neuron look-ups cover", len(self._absent_in(cat)))
+                or None
+            )
         return NeuronReport(
             neuron=n,
             always_on=hub,
@@ -649,13 +780,22 @@ class Communities:
             note=note,
         )
 
+    def _check_neuron(self, n: NeuronRef, ref: str) -> None:
+        """ValueError (400) for a neuron the model of this release cannot have (``L40:5`` in Llama-3.1-8B)."""
+        max_layer, max_index = self._neuron_bounds()
+        if not (0 <= n.layer < max_layer and 0 <= n.index < max_index):
+            raise ValueError(
+                f"neuron {ref!r} is out of range: the model of this release has {max_layer} layers "
+                f"(L0-L{max_layer - 1}) of {max_index:,} MLP neurons each (0-{max_index - 1})"
+            )
+
     def _neuron_bounds(self) -> tuple[int, int]:
-        """Upper bounds (exclusive) of layer and index of a neuron reference: the model's geometry for a
-        local release, generous bounds for Goodfire's (whose files say what exists)."""
+        """Upper bounds (exclusive) of layer and index of a neuron reference: the model's geometry, as a
+        local release names it; Goodfire's release is Llama-3.1-8B (:data:`GOODFIRE_GEOMETRY`)."""
         geometry = getattr(self.source, "geometry", None)
         if self.is_local and geometry:
             return geometry
-        return 64, 1_000_000
+        return GOODFIRE_GEOMETRY
 
     def overlap(self, ref: str, *, top: int = 20) -> OverlapReport:
         """Communities sharing neurons with ``ref`` (both need mirrored details), most shared first."""
@@ -686,7 +826,7 @@ class Communities:
             neighbours=out,
             indexed=indexed,
             total=len(cat),
-            note=self._coverage_note(indexed, len(cat), "overlaps") or None,
+            note=self._coverage_note(indexed, len(cat), "overlaps cover", len(self._absent_in(cat))) or None,
         )
 
     def compare(self, refs: Iterable[str], *, remote: bool | None = None) -> CompareReport:
@@ -705,6 +845,9 @@ class Communities:
                 continue
             except CommunitiesError as exc:  # not mirrored while offline, upstream unavailable, damaged
                 unavailable[cid] = str(exc)
+                continue
+            except OSError as exc:  # a file the server may not read: the path goes to the log only
+                unavailable[cid] = storage_trouble(exc, f"community {cid}")
                 continue
             sets[cid] = self.deep.neurons_of(cid)
         ids = [cid for cid in found if cid in sets]
@@ -742,6 +885,13 @@ class Communities:
 
     def similar(self, ref: str | None = None, *, text: str | None = None, top: int = 10) -> list[SimilarHit]:
         """Communities whose label (and, when mirrored, description) reads most like ``ref``'s or ``text``."""
+        return self.similar_with_note(ref, text=text, top=top)[0]
+
+    def similar_with_note(
+        self, ref: str | None = None, *, text: str | None = None, top: int = 10
+    ) -> tuple[list[SimilarHit], str | None]:
+        """:meth:`similar`, and why the answer is empty when it is (None otherwise): an agent that gets no
+        communities learns whether the anchor has no words to compare or no other label shares one."""
         if (ref is None) == (text is None):
             raise ValueError("give either a community id or a text")
         sim = self._similarity()
@@ -752,16 +902,37 @@ class Communities:
             skip = cid
         else:
             vec = sim.query(text or "")
-        if not vec:
-            return []
         cat = self.catalog
-        return [
-            SimilarHit(community=self._with_flag(cat.get(cid)), score=round(score, 4))  # type: ignore[arg-type]
-            for cid, score in sim.rank(vec, skip)[: max(0, top)]
-            if cid in cat
-        ]
+        hits = (
+            [
+                SimilarHit(community=self._with_flag(cat.get(cid)), score=round(score, 4))  # type: ignore[arg-type]
+                for cid, score in sim.rank(vec, skip)[: max(0, top)]
+                if cid in cat
+            ]
+            if vec
+            else []
+        )
+        if hits or top <= 0:
+            return hits, None
+        if skip is not None and not vec:
+            note = (
+                f"community {skip} has no label or description to compare (similarity compares their words)"
+            )
+        elif skip is not None:
+            note = f"no other community's label or description shares a word with those of community {skip}"
+        else:
+            note = "no community's label or description shares a word with this text"
+        if not any(c.name for c in cat):
+            note += "; the communities of this release are unlabelled, so there is nothing to compare yet"
+        return hits, note
 
     # ------------------------------------------------------------------ mirror
+
+    def unknown_ids(self, request: MirrorRequest) -> list[str]:
+        """The ``ids`` of a mirror request that are no community of this release (a plan leaves them out)."""
+        if request.all or not request.ids:
+            return []
+        return self.catalog.resolve_many(request.ids)[1]
 
     def select(self, request: MirrorRequest) -> list[str]:
         """Community ids of a mirror request, in order, without repeats."""
@@ -770,7 +941,7 @@ class Communities:
         elif request.ids:
             ids, _missing = self.catalog.resolve_many(request.ids)
         elif request.query:
-            ids = [h.community.id for h in self.iter_search(SearchQuery(q=request.query))]
+            ids = [c.id for c in self.matching(request.query)]
         else:
             raise ValueError("say what to mirror: ids, a query, or all")
         if request.top is not None:
@@ -779,9 +950,9 @@ class Communities:
 
     def plan_mirror(self, request: MirrorRequest) -> MirrorPlan:
         """What a mirror of ``request`` would fetch; a local release has nothing to download
-        (PermissionError, :data:`~nc_interface.local.LOCAL_MIRROR_REFUSAL`)."""
+        (:class:`~nc_interface.upstream.Refused`, :data:`~nc_interface.local.LOCAL_MIRROR_REFUSAL`)."""
         if self.is_local:
-            raise PermissionError(LOCAL_MIRROR_REFUSAL)
+            raise Refused(LOCAL_MIRROR_REFUSAL)
         return make_plan(self.catalog, self.source, self.select(request))
 
     def mirror(
@@ -792,9 +963,10 @@ class Communities:
         should_stop: Callable[[], bool] | None = None,
     ) -> MirrorReport:
         """Download what a request still lacks (in this thread; for the command line).  A local release
-        has nothing to download (PermissionError, :data:`~nc_interface.local.LOCAL_MIRROR_REFUSAL`)."""
+        has nothing to download (:class:`~nc_interface.upstream.Refused`,
+        :data:`~nc_interface.local.LOCAL_MIRROR_REFUSAL`)."""
         if self.is_local:
-            raise PermissionError(LOCAL_MIRROR_REFUSAL)
+            raise Refused(LOCAL_MIRROR_REFUSAL)
         plan = request if isinstance(request, MirrorPlan) else self.plan_mirror(request)
         report = run_plan(plan, self.source, on_progress=on_progress, should_stop=should_stop)
         self.index_mirrored(plan.communities)
@@ -802,27 +974,41 @@ class Communities:
 
     @property
     def mirror_jobs_allowed(self) -> bool:
-        """Whether this server runs mirror jobs for the API and MCP (NC_ALLOW_MIRROR, not offline,
-        not a local release)."""
-        return self.settings.allow_mirror and not self.settings.offline and not self.is_local
+        """Whether this server runs mirror jobs for the API and MCP (NC_ALLOW_MIRROR, not offline, a mirror it
+        may write, not a local release)."""
+        return self.mirror_job_refusal() is None
+
+    def mirror_job_refusal(self) -> str | None:
+        """Why this server runs no mirror job for the API and MCP (one sentence, no path), or None."""
+        if self.is_local:
+            return LOCAL_MIRROR_REFUSAL
+        if not self.settings.allow_mirror:
+            return "mirror jobs are switched off on this server (NC_ALLOW_MIRROR=0)"
+        if self.settings.offline:
+            return "the server is offline (NC_OFFLINE=1); nothing can be downloaded"
+        if self.source.read_only:  # type: ignore[union-attr] - not a local release (above)
+            return (
+                "the data directory of this server is read-only: nothing downloaded could be kept "
+                "(a finished mirror on a read-only mount is served as it is)"
+            )
+        return None
 
     def mirror_job_plan(self, request: MirrorRequest) -> MirrorPlan:
         """The plan of a mirror job for the API or MCP, or the refusal this server gives such a job.
 
         The job, the REST plan and the MCP tool all ask here, so they answer alike.  Raises
-        PermissionError when mirror jobs are switched off (NC_ALLOW_MIRROR=0) or the server is
-        offline, and :class:`MirrorTooLarge` (a ValueError that says "per job") when the job would
+        :class:`~nc_interface.upstream.Refused` (a PermissionError) when mirror jobs are switched off
+        (NC_ALLOW_MIRROR=0), the server is offline or its data directory is read-only
+        (:meth:`mirror_job_refusal`), and :class:`MirrorTooLarge` (a ValueError that says "per job") when the job would
         cover more than ``max_mirror_communities`` communities, however they were chosen (ids, the
         hits of a search, ``all``); a request that says nothing to mirror is a plain ValueError.
         The command line (:meth:`mirror`) is not limited.  A local release refuses every job and plan
-        (PermissionError, :data:`~nc_interface.local.LOCAL_MIRROR_REFUSAL`): it has nothing to download.
+        (:class:`~nc_interface.upstream.Refused`, :data:`~nc_interface.local.LOCAL_MIRROR_REFUSAL`): it has
+        nothing to download.
         """
-        if self.is_local:
-            raise PermissionError(LOCAL_MIRROR_REFUSAL)
-        if not self.settings.allow_mirror:
-            raise PermissionError("mirror jobs are switched off on this server (NC_ALLOW_MIRROR=0)")
-        if self.settings.offline:
-            raise PermissionError("the server is offline (NC_OFFLINE=1); nothing can be downloaded")
+        refusal = self.mirror_job_refusal()
+        if refusal is not None:
+            raise Refused(refusal)
         plan = self.plan_mirror(request)
         limit = self.settings.max_mirror_communities
         if plan.size > limit:
@@ -836,7 +1022,13 @@ class Communities:
 
     def mirror_in_background(self, request: MirrorRequest, label: str = "") -> MirrorJob:
         """Queue a mirror job (API / MCP), refused as :meth:`mirror_job_plan` says; a full queue of
-        waiting jobs raises :class:`~nc_interface.mirror.QueueFull`."""
+        waiting jobs raises :class:`~nc_interface.mirror.QueueFull`.  ``label`` must be one short line
+        (:data:`LABEL_RE`): every agent that asks for the progress of mirror jobs reads it."""
+        if not LABEL_RE.fullmatch(label):
+            raise ValueError(
+                "label: at most 80 letters, digits, spaces and . : , / ( ) + # - on one line (agents that ask "
+                "for the progress of mirror jobs read it)"
+            )
         plan = self.mirror_job_plan(request)
         return self.jobs.submit(plan, label or _label(request))
 
@@ -844,18 +1036,23 @@ class Communities:
         catalog = self.catalog
         total = len(catalog)
         have = len(self._mirrored_in(catalog))
+        absent = len(self._absent_in(catalog))
         store = self.source.store.summary()
+        refusal = self.mirror_job_refusal()
         return {
             "communities": total,
             "mirrored": have,
-            "complete": have >= total,
+            # detail files the release does not publish: nothing to mirror, so they count as complete
+            "no_detail_file": absent,
+            "complete": have + absent >= total,
             "stored_bytes": store.get("stored_bytes", 0),
             "raw_bytes": store.get("raw_bytes", 0),
             "damaged_files": store.get("damaged", 0),
             # What a mirror job of the API or MCP may do here (the command line is not limited); a local
             # release has nothing to download, so no job may fetch anything.
             "max_per_job": 0 if self.is_local else self.settings.max_mirror_communities,
-            "allowed": self.mirror_jobs_allowed,
+            "allowed": refusal is None,
+            **({"refusal": refusal} if refusal is not None else {}),
         }
 
     # ------------------------------------------------------------------ meta
@@ -878,7 +1075,9 @@ class Communities:
             mirror=self.mirror_status(),
             neurons=self.deep.neuron_stats(),
             offline=self.settings.offline,
-            remote_fetch=self.settings.allow_remote_fetch and not self.settings.offline,
+            # whether a community that is not mirrored is fetched when it is opened (not offline, allowed,
+            # a mirror this server may write; a local release fetches nothing)
+            remote_fetch=self.source.can_fetch(),
             network_requests=self.source.network_requests,
         )
         if local:
@@ -893,12 +1092,18 @@ class Communities:
         return prompts_from_detail(self.raw(ref))
 
 
+#: What a mirror job's label may hold: one short line of plain characters.
+LABEL_RE = re.compile(r"[\w .:,/()+#-]{0,80}")
+
+
 def _label(request: MirrorRequest) -> str:
+    """The label of a job its client did not name: one line, a search cut short (agents read it)."""
     if request.all:
         return "all communities"
     if request.ids:
         return f"{len(request.ids)} communities"
-    return f"search: {request.query}"
+    query = " ".join("".join(ch if ch.isprintable() else " " for ch in request.query or "").split())
+    return f"search: {query if len(query) <= 60 else query[:60].rstrip() + ' …'}"
 
 
 def ensure_ref(ref: str) -> str:

@@ -5,13 +5,16 @@
 import { api, configure, getApiKey, setApiKey } from './js/api.js';
 import { h, icon, replace, clear, isTyping, skeleton, showControls } from './js/dom.js';
 import { t, getLang, setLang } from './js/i18n.js';
-import { toast, initTooltips, promptDialog, openDialog, errorBox, closePopovers, hideTip, notice } from './js/ui.js';
+import { toast, initTooltips, promptDialog, openDialog, errorBox, closePopovers, hideTip, notice, inFrame, openTab } from './js/ui.js';
 import { parseRoute, intendLink, navigate, takeIntent } from './js/state.js';
 import { createSearchView } from './js/search.js';
 import { communityPage } from './js/community.js';
 import { neuronPage } from './js/neuron.js';
 import { createMirrorStatus, rerenderMirror, onMirrorChange } from './js/mirror.js';
 import { setRelease, isLocal, localName, modelText, geometry, builtText, capsText, tokenIds } from './js/release.js';
+
+// index.html's note for a page whose scripts did not run: they do.
+document.getElementById('boot-fallback')?.remove();
 
 const THEME_KEY = 'nc.theme';
 
@@ -28,17 +31,20 @@ let route = null;
 let searchScroll = 0;
 let backSteps = 0; // history entries between this page and the list (0: opened directly)
 let booted = false;
+let booting = false; // GET api/v1/info of the start is on its way
 let toInput = false; // "/" on a page: the list that comes next gets the focus in its search box
 
 if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
 
-// Notebooks show this page in a frame, and so can any web page; a page of another site can also open
-// it in a window of its own (window.open).  Such a page can set the address (#c/<id>) as often as it
-// likes, and every community opened makes this server load its detail file, from Goodfire when it
-// is not mirrored.  There, a community or a neuron therefore opens by itself only where the page
-// went itself: a click on one of its links, its own code, or back and forward to an entry it opened.
-// Any other address shows a button that opens it.  The list (#q=...) reads only the index and opens
-// as always; a page in a tab of its own works as always.
+// Notebooks show this page in a frame, and so can any web page.  The page around the frame can set the
+// address (#c/<id>) as often as it likes, and every community opened makes this server load its detail
+// file, from Goodfire when it is not mirrored.  There, a community or a neuron therefore opens by itself
+// only where the page went itself: a click on one of its links, its own code, or back and forward to an
+// entry it opened.  Any other address shows a button that opens it.  A window that a page of another
+// site opened (window.open) is cut off from that page by Cross-Origin-Opener-Policy (on 127.0.0.1,
+// localhost and HTTPS): window.opener is null there, and the address opens like a followed link.  The
+// opener check below is the fallback where browsers ignore that header (plain HTTP on a LAN address).
+// The list (#q=...) reads only the index and opens as always; a page in a tab of its own works as always.
 const STEERABLE = (() => {
   try {
     if (window.top !== window) return true; // in a frame
@@ -59,6 +65,20 @@ if (STEERABLE) {
     if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
     const a = ev.target instanceof Element ? ev.target.closest('a[href]') : null;
     if (a instanceof HTMLAnchorElement && (!a.target || a.target === '_self') && !a.hasAttribute('download')) intendLink(a.href);
+  });
+}
+
+// A frame may not let the page open tabs (sandboxed without allow-popups): a link to a new tab would
+// do nothing at all there.  In a frame such links open through openTab, which says so right at the
+// link when no tab opens and offers the address to copy.  (Links that need the API key prevent the
+// default themselves.)
+if (inFrame()) {
+  document.addEventListener('click', (ev) => {
+    if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    const a = ev.target instanceof Element ? ev.target.closest('a[href]') : null;
+    if (!(a instanceof HTMLAnchorElement) || a.target !== '_blank' || a.hasAttribute('download')) return;
+    ev.preventDefault();
+    openTab(a.href, { anchor: a });
   });
 }
 
@@ -122,6 +142,44 @@ function renderBrandModel() {
   if (text) el.textContent = text;
 }
 
+/** The links and buttons of `box` that can take the keyboard focus. */
+function controlsIn(box) {
+  return [...box.querySelectorAll('a[href], button')].filter((el) => !el.disabled && el.getClientRects().length > 0);
+}
+
+/**
+ * Change the controls of `box` (the top bar, the key line of the footer) in `change` without losing
+ * the keyboard focus: when the control the reader is on goes away (the key button once the key is
+ * removed, "change" once no key is stored), the control now at its place takes the focus, so the
+ * reader stays where they were instead of starting over at the top of the page.
+ */
+function keepFocus(box, change) {
+  const active = document.activeElement;
+  const at = active && box.contains(active) ? controlsIn(box).indexOf(active) : -1;
+  change();
+  if (at < 0 || box.contains(active)) return;
+  const now = controlsIn(box);
+  now[Math.min(at, now.length - 1)]?.focus({ preventScroll: true });
+}
+
+let bar = null; // the controls of the top bar: made once, then updated in place (renderChrome)
+
+function makeBar() {
+  const b = {
+    api: h('a', { class: 'navlink', href: 'docs', target: '_blank', rel: 'noopener' }, icon('code', 16), h('span')),
+    llms: h('a', { class: 'navlink', href: 'llms.txt', target: '_blank', rel: 'noopener' }, icon('doc', 16), h('span', null, 'llms.txt')),
+    glossary: h('button', { type: 'button', class: 'navlink', onclick: showGlossary }, icon('help', 16), h('span')),
+    key: h('button', { type: 'button', class: 'iconbtn', onclick: manageKey }, icon('key', 17)),
+    langs: ['de', 'en'].map((l) => h('button', {
+      type: 'button', class: 'lang-btn', lang: l, title: l === 'de' ? 'Deutsch' : 'English', onclick: () => switchLang(l),
+    }, l.toUpperCase())),
+    theme: h('button', { type: 'button', class: 'iconbtn', onclick: cycleTheme }),
+  };
+  b.langGroup = h('div', { class: 'lang-toggle', role: 'group' }, b.langs);
+  replace($('topnav'), b.api, b.llms, b.glossary, b.langGroup, b.theme);
+  return b;
+}
+
 /** The subtitle of a local world: what it is, when it was built, its caps and how prompts are shown. */
 function localSubtitle(n, research) {
   const model = modelText(info);
@@ -147,25 +205,30 @@ function renderChrome() {
   $('brand').setAttribute('aria-label', `${t('brand.name')} – ${t('brand.home')}`);
   renderBrandModel();
 
-  // links and toggles of the top bar
-  const theme = storedTheme();
+  // links and toggles of the top bar: updated in place, so a toggle just pressed (language, colour
+  // scheme) keeps the keyboard focus
+  if (!bar) bar = makeBar();
   const nav = $('topnav');
   nav.setAttribute('aria-label', t('nav.label'));
-  const langGroup = h('div', { class: 'lang-toggle', role: 'group', 'aria-label': t('lang.label') },
-    ['de', 'en'].map((l) => h('button', {
-      type: 'button', class: 'lang-btn', lang: l, 'aria-pressed': String(l === lang),
-      title: l === 'de' ? 'Deutsch' : 'English', onclick: () => switchLang(l),
-    }, l.toUpperCase())));
-  replace(nav,
-    h('a', { class: 'navlink', href: 'docs', target: '_blank', rel: 'noopener', title: t('nav.apiTip') }, icon('code', 16), h('span', null, t('nav.api'))),
-    h('a', { class: 'navlink', href: 'llms.txt', target: '_blank', rel: 'noopener', title: t('nav.llmsTip') }, icon('doc', 16), h('span', null, 'llms.txt')),
-    h('button', { type: 'button', class: 'navlink', onclick: showGlossary, title: t('nav.glossaryTip') }, icon('help', 16), h('span', null, t('nav.glossary'))),
-    getApiKey() ? h('button', { type: 'button', class: 'iconbtn', onclick: manageKey, 'aria-label': t('key.manage'), title: t('key.manage') }, icon('key', 17)) : null,
-    langGroup,
-    h('button', {
-      type: 'button', class: 'iconbtn', onclick: cycleTheme,
-      'aria-label': `${t('theme.label')}: ${t(`theme.${theme}`)}`, title: `${t('theme.label')}: ${t(`theme.${theme}`)}`,
-    }, icon(theme === 'dark' ? 'moon' : theme === 'light' ? 'sun' : 'contrast', 17)));
+  bar.api.title = t('nav.apiTip');
+  replace(bar.api.lastChild, t('nav.api'));
+  bar.llms.title = t('nav.llmsTip');
+  bar.glossary.title = t('nav.glossaryTip');
+  replace(bar.glossary.lastChild, t('nav.glossary'));
+  bar.key.title = t('key.manage');
+  bar.key.setAttribute('aria-label', t('key.manage'));
+  bar.langGroup.setAttribute('aria-label', t('lang.label'));
+  for (const b of bar.langs) b.setAttribute('aria-pressed', String(b.lang === lang));
+  const theme = storedTheme();
+  const themeText = `${t('theme.label')}: ${t(`theme.${theme}`)}`;
+  bar.theme.title = themeText;
+  bar.theme.setAttribute('aria-label', themeText);
+  replace(bar.theme, icon(theme === 'dark' ? 'moon' : theme === 'light' ? 'sun' : 'contrast', 17));
+  keepFocus(nav, () => {
+    // the key button while a key is stored
+    if (!getApiKey()) bar.key.remove();
+    else if (!bar.key.isConnected) bar.langGroup.before(bar.key);
+  });
 
   // subtitle with the links from GET api/v1/info.  Goodfire's release as always; a local world by its
   // name, without an explorer (it has none); a release not known yet (or not at all) names no source.
@@ -203,14 +266,14 @@ function renderChrome() {
     info && info.version ? h('span', null, `v${info.version}`) : null,
   ].filter(Boolean);
   replace($('footer-links'), links.flatMap((link, i) => (i ? [' · ', link] : [link])));
-  replace($('key-box'),
+  const keyBox = $('key-box');
+  keepFocus(keyBox, () => replace(keyBox,
     icon('key', 14), ' ',
     getApiKey()
       ? [h('span', null, t('key.stored')), ' ',
          h('button', { type: 'button', class: 'linkbtn', onclick: () => askAndStoreKey() }, t('key.change')), ' · ',
          h('button', { type: 'button', class: 'linkbtn', onclick: clearKey }, t('key.clear'))]
-      : h('button', { type: 'button', class: 'linkbtn', onclick: () => askAndStoreKey() }, t('key.enter')));
-
+      : h('button', { type: 'button', class: 'linkbtn', onclick: () => askAndStoreKey() }, t('key.enter'))));
 }
 
 function switchLang(lang) {
@@ -258,8 +321,13 @@ function manageKey() {
 
 configure({
   askKey,
+  // the key was entered, changed or removed: what the page shows is loaded again with it
   onKey: () => {
     renderChrome();
+    if (!booted) {
+      if (infoFailed && !booting) boot(); // the start failed (no key, a wrong one): try it again
+    } else if (route && route.name === 'search') searchView.refresh({ retry: true });
+    else page?.reload();
   },
   onRateLimit: (s) => toast(s ? `${t('error.rateLimited')} – ${t('error.retryAfter', { s })}` : t('error.rateLimited'), { kind: 'warn', timeout: 6000 }),
 });
@@ -449,6 +517,8 @@ $('brand').addEventListener('click', (ev) => {
 // --------------------------------------------------------------------------- start
 
 async function boot() {
+  if (booting) return;
+  booting = true;
   applyTheme(storedTheme());
   renderChrome();
   replace(searchHost, h('div', { class: 'boot' }, h('p', { class: 'muted', role: 'status' }, t('boot.loading')), skeleton(5)));
@@ -460,6 +530,8 @@ async function boot() {
     renderChrome();
     replace(searchHost, errorBox(err, () => boot()));
     return;
+  } finally {
+    booting = false;
   }
   setRelease(info);
   renderChrome();
@@ -474,13 +546,6 @@ async function boot() {
       // merged: GET api/v1/mirror may lack what GET api/v1/info says about mirror jobs (max_per_job, allowed)
       if (status && info) info.mirror = { ...(info.mirror || {}), ...status };
       if (route && route.name === 'search') searchView.refresh();
-    });
-    configure({
-      onKey: () => {
-        renderChrome();
-        if (route && route.name === 'search') searchView.refresh();
-        else page?.reload();
-      },
     });
   }
   onRoute();

@@ -257,11 +257,12 @@ class CatalogHolder:
         self._catalog: Catalog | None = None
         self._lock = threading.Lock()
 
-    def get(self) -> Catalog:
+    def get(self, *, remote: bool | None = True) -> Catalog:
+        """The catalog, loaded on first use (``remote=False``: only from the local data, never downloaded)."""
         if self._catalog is None:
             with self._lock:
                 if self._catalog is None:
-                    self._catalog = Catalog.load(self.source)
+                    self._catalog = Catalog.load(self.source, remote=remote)
         return self._catalog
 
     def loaded(self) -> bool:

@@ -1,13 +1,16 @@
 import csv
+import errno
 import io
 import json
 import os
+import re
+import sqlite3
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from nc_interface import mcp_server
+from nc_interface import mcp_server, upstream
 from nc_interface.cli import _pack, app
 from nc_interface.glossary import llms_txt
 from nc_interface.service import Communities
@@ -112,6 +115,12 @@ def test_search_mistakes(cli):
     for result in (weird, negative):
         assert result.stderr.count("error:") == 1 and "pydantic" not in result.stderr
         assert "validation error" not in result.stderr
+    # Before: --sort relevance was the default and could not be told from no --sort: seed:N turned the order
+    # random without a word
+    asked = " ".join(cli("search", "plural seed:5", "--sort", "relevance").stderr.split())
+    assert "note: seed:5 orders only sort:random; this answer is sorted by relevance" in asked
+    assert "note:" not in cli("search", "plural seed:5").stderr
+    failed(cli("search", "L1:77 OR L3:999"), "OR joins words and phrases; L1:77 is a neuron")
 
 
 def test_queries_and_data_are_printed_as_text_not_markup(cli, release):
@@ -189,6 +198,57 @@ def test_neurons_need_the_mirror(cli):
     assert [c["id"] for c in data["communities"]] == [fr.BIG, fr.INNER]
 
 
+def test_neuron_and_overlap_views_show_all_of_each_community(cli):
+    # L12:50 lies outside the main span of 300101 (L0-L3, 10 neurons): the view must not look contradictory
+    cli("mirror", "--all")
+    found = cli("neuron", "L12:50")
+    assert "L12:50: 1 communities" in found.stdout
+    for text in ("span neurons", "main span", "all neurons", "all layers", "L0-L12"):
+        assert text in found.stdout, text
+    row = next(line for line in found.stdout.splitlines() if line.lstrip("│ ").startswith(fr.BIG))
+    assert "L0-L3" in row and "L0-L12" in row and " 12 " in row
+    overlap = cli("overlap", fr.INNER)
+    assert "all neurons" in overlap.stdout and "main span" in overlap.stdout and "L0-L12" in overlap.stdout
+
+
+def test_a_search_by_a_neuron_shows_all_of_each_community(cli):
+    # Before: `search L12:50` listed 300101 as "10 neurons, span L0-L3", a span without the neuron's layer,
+    # while `neuron L12:50` showed all of the community (12 neurons, L0-L12).
+    cli("mirror", "--all")
+    found = cli("search", "L12:50")
+    for text in ("span neurons", "main span", "all neurons", "all layers"):
+        assert text in found.stdout, text
+    row = next(line for line in found.stdout.splitlines() if line.lstrip("│ ").startswith(fr.BIG))
+    assert "L0-L3" in row and "L0-L12" in row and " 12 " in row
+    narrow = cli("search", "L12:50", columns=80).stdout
+    assert "L0-L12" in narrow and "all layers" in narrow
+    md = cli("search", "L12:50", "--md").stdout
+    assert "L0–L3 (main span; whole community: 12 neurons · L0–L12)" in md
+    # a search that names no neuron keeps its columns
+    plain = cli("search", "castles").stdout
+    assert "all layers" not in plain and "main span" not in plain
+    # Before: the Markdown export of the same search listed 300101 as "10 neurons · L0–L3" only
+    exported = cli("export", "L12:50", "-f", "md").stdout
+    assert (
+        "\n- 300101 · " in exported and "L0–L3 (main span; whole community: 12 neurons · L0–L12)" in exported
+    )
+    assert "whole community" not in cli("export", "castles", "-f", "md").stdout
+
+
+@pytest.mark.parametrize("columns", [118, 125, 135, 145, 155, 200])
+def test_neuron_and_overlap_views_never_cut_an_id_or_squeeze_the_name(cli, columns):
+    # Before: from 118 columns on, these views were tables of up to 14 columns whatever the terminal's width,
+    # and Rich cut the ids ("3001…") and left the name a column of two letters ("Pl", "ur", "al").
+    cli("mirror", "--all")
+    for args, ids in ((("neuron", "L1:77"), (fr.BIG, fr.INNER)), (("overlap", fr.INNER), (fr.BIG,))):
+        shown = cli(*args, columns=columns).stdout
+        assert "…" not in shown, (args, shown)
+        for cid in ids:
+            assert re.search(rf"(?<!\d){cid}(?!\d)", shown), (args, cid, shown)
+        for word in fr.DUPLICATE_NAME.split():
+            assert re.search(rf"(?<!\w){word}(?!\w)", shown), (args, word, shown)
+
+
 def test_overlap_compare_and_similar(cli):
     lonely = cli("overlap", fr.INNER)
     assert "no mirrored community shares a neuron with it" in lonely.stdout
@@ -216,6 +276,9 @@ def test_random_and_glossary(cli):
     topic = json.loads(cli("random", "-q", "class:topic", "-n", "5", "--json").stdout)
     assert sorted(c["id"] for c in topic) == sorted([fr.CASTLES, fr.CAFE])
     assert "300301" in cli("random", "-q", "class:topic").stdout
+    drawn = cli("random", "-n", "3", "--json")
+    seed = re.search(r"seed (\d+): --seed \1 draws the same communities again", drawn.stderr).group(1)
+    assert json.loads(cli("random", "-n", "3", "--seed", seed, "--json").stdout) == json.loads(drawn.stdout)
     german = cli("glossary", "--lang", "de").stdout
     assert german.startswith("community: Eine kleine Gruppe von MLP-Neuronen")
 
@@ -277,9 +340,28 @@ def test_export_ndjson_and_markdown_with_details(cli, release):
     assert "\n- 300102 · Grammar" in md  # not mirrored: one line
 
 
-def test_export_mistakes(cli):
+def test_export_mistakes(cli, tmp_path):
     failed(cli("export", "-f", "xml"), "format must be one of csv, ndjson, md")
     failed(cli("export", "class:purple"), "class: unknown class 'purple'")
+    # Before: -o DIR (and an output nobody may write) ended in a traceback
+    for command in (("export", "class:topic"), ("show", fr.CASTLES)):
+        result = cli(*command, "-o", str(tmp_path))
+        failed(result, f"cannot write {tmp_path}: Is a directory")
+        assert "Traceback" not in result.output and result.stderr.count("error:") == 1
+
+
+def test_export_and_show_to_stdout_by_name_write_the_text_as_it_is(cli):
+    # -o - (or /dev/stdout) sends the text as it is to standard output, and no "wrote" line goes after it
+    # (with 2>&1 that line would land in the same file, behind or, opened by name, over the export)
+    for name in ("-", "/dev/stdout"):
+        result = cli("export", "class:topic", "-o", name)
+        assert result.exit_code == 0, result.output
+        assert [r["id"] for r in csv.DictReader(io.StringIO(result.stdout))] == [fr.CASTLES, fr.CAFE]
+        assert "wrote" not in result.stderr
+    shown = cli("show", fr.CASTLES, "-f", "txt", "-o", "-")
+    assert (
+        shown.exit_code == 0 and shown.stdout.startswith("Medieval castles") and "wrote" not in shown.stderr
+    )
 
 
 def test_export_csv_keeps_spreadsheets_from_computing_tokens(cli, release):
@@ -307,6 +389,16 @@ def test_mirror_dry_run_downloads_nothing(cli, release):
     failed(cli("mirror"), "choose what to mirror: ids, --query or --all")
 
 
+def test_a_rate_of_zero_is_refused_not_unlimited(cli, release):
+    refusal = "requests per second (NC_REQUESTS_PER_SECOND / --rps) must be a number above 0"
+    for rate in ("0", "-1"):
+        failed(cli("--rps", rate, "mirror", "--all"), refusal)
+    failed(cli("mirror", "--all", NC_REQUESTS_PER_SECOND="0"), refusal)
+    assert release.total == 0
+    slow = cli("--rps", "2", "mirror", fr.BIG, "--yes")
+    assert slow.exit_code == 0 and "at 2 requests/s this takes at least 1 s" in slow.stderr
+
+
 def test_mirror_downloads_once(cli, release):
     first = cli("mirror", fr.BIG, "#c/300102")
     assert first.exit_code == 0, first.output
@@ -320,9 +412,29 @@ def test_mirror_downloads_once(cli, release):
     assert "1 communities · 2 files, 2 already mirrored, 0 to fetch" in query.stdout
     assert release.count(f"communities/{fr.BIG}.json") == 1
     status = json.loads(cli("status", "--json").stdout)
-    assert (status["communities"], status["mirrored"], status["complete"]) == (14, 13, False)
+    # 9001 has no detail file upstream: nothing is left to mirror
+    assert (status["communities"], status["mirrored"], status["complete"]) == (14, 13, True)
+    assert status["no_detail_file"] == 1
     offline = cli("--offline", "neuron", "L1:77")
     assert offline.exit_code == 0 and "2 communities" in offline.stdout
+
+
+@pytest.mark.parametrize(
+    "trouble",
+    [
+        sqlite3.OperationalError("database is locked"),
+        OSError(errno.EIO, "Input/output error", "/data/manifest.sqlite"),
+    ],
+)
+def test_trouble_with_the_data_directory_is_one_line_not_a_traceback(cli, monkeypatch, trouble):
+    # Before: sqlite3.OperationalError (a locked or read-only manifest) and other OS errors ended in a traceback.
+    def broken(self):
+        raise trouble
+
+    monkeypatch.setattr(upstream.Store, "_open_manifest", broken)
+    result = cli("search", "plural")
+    failed(result, f"cannot read or write the data directory: {trouble}")
+    assert "Traceback" not in result.output
 
 
 def test_a_mirror_where_nothing_works_fails(cli, release):
@@ -343,6 +455,51 @@ def test_a_mirror_where_some_files_fail_says_so_in_its_exit_status(cli, release)
     again = cli("mirror", fr.BIG, fr.INNER)  # the failed file is fetched, the other one is not
     assert again.exit_code == 0 and "fetched 1 files" in again.stdout
     assert release.count(f"communities/{fr.INNER}.json") == 1
+
+
+def test_a_mirror_that_cannot_be_written_is_refused_before_any_download(cli, release, data_dir, monkeypatch):
+    # Before: `mirror` downloaded the file on a read-only mirror, could not keep it, and asked to run the
+    # same command again later, which could never succeed; `status` said jobs were allowed.
+    assert cli("mirror", fr.INNER).exit_code == 0
+    prepare = upstream.Store._prepare
+
+    def read_only_disk(db: sqlite3.Connection) -> None:  # what SQLite says on a read-only mount
+        if db.execute("PRAGMA database_list").fetchone()[2]:
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+        prepare(db)
+
+    monkeypatch.setattr(upstream.Store, "_prepare", staticmethod(read_only_disk))
+    result = cli("mirror", fr.BIG)
+    failed(
+        result, f"the mirror in {data_dir} is read-only for this process: nothing downloaded could be kept"
+    )
+    assert "again later" not in result.output and release.count(f"communities/{fr.BIG}.json") == 0
+    assert cli("mirror", fr.INNER).exit_code == 0  # nothing to download: fine
+    jobs = " ".join(cli("status").stdout.split())
+    assert "API/MCP jobs: none: the data directory of this server is read-only" in jobs
+
+
+def test_a_mirror_whose_file_write_is_refused_does_not_ask_to_run_it_again(
+    cli, release, data_dir, monkeypatch
+):
+    # Before: a directory of the mirror this process may not write (found at the first file) ended with "run
+    # the same command again later", which could never help.
+    assert cli("mirror", fr.INNER).exit_code == 0
+    real_replace = upstream.os.replace
+
+    def refused(src, dst):
+        if str(dst).endswith(".json.gz") and "communities" in str(dst):
+            raise PermissionError(errno.EACCES, "Permission denied", str(dst))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(upstream.os, "replace", refused)
+    result = cli("mirror", fr.BIG)
+    assert result.exit_code == 1 and "1 failed" in result.stdout
+    stderr = " ".join(result.stderr.split())
+    assert (
+        f"the mirror in {data_dir} is read-only for this process: nothing downloaded could be kept" in stderr
+    )
+    assert "again later" not in stderr
 
 
 def test_mirror_options_are_checked_like_every_other_option(cli, release):
@@ -603,6 +760,7 @@ def test_status_says_what_api_and_mcp_jobs_may_do(cli):
     text = " ".join(cli("status").stdout.split())
     assert "API/MCP jobs: at most 200 communities per job" in text and "max_per_job" not in text
     off = " ".join(cli("status", NC_ALLOW_MIRROR="0").stdout.split())
-    assert "API/MCP jobs: none (NC_ALLOW_MIRROR=0, or offline)" in off
+    assert "API/MCP jobs: none: mirror jobs are switched off on this server (NC_ALLOW_MIRROR=0)" in off
+    assert "refusal" not in off  # said in the jobs line, not as a line of its own
     data = json.loads(cli("status", "--json").stdout)
     assert (data["max_per_job"], data["allowed"]) == (200, True)
