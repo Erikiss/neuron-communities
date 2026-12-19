@@ -10,8 +10,6 @@
 // with the explorer's meaning (see fromExplorer).  To tell the two apart, the list hashes of this
 // page always carry `q` (empty when only filters are set); the explorer never writes it.
 
-import { fmtGamma } from './dom.js';
-
 // `gamma` (resolution, smallest first) is offered for a local release, whose gammas can be fractional,
 // and read from any address that names it.
 export const SORTS = ['relevance', 'prompts', 'neurons', 'layers', 'nec', 'suff', 'gamma', 'name'];
@@ -133,19 +131,19 @@ export function stateToParams(s) {
 }
 
 /**
- * State -> GET api/v1/search parameters (without paging).  Whole gammas go in the `gamma` parameter;
- * fractional ones (a local release) are added to the query as an inline filter (gamma:0.5), which
- * every version of the server reads (inline and structured gammas are one list: any of them).
+ * State -> GET api/v1/search parameters (without paging).  The query is the reader's text as it is, and every
+ * gamma goes in the `gamma` parameter, fractional ones (a local release: 0.5) too, which every server that can
+ * serve such a release reads.  Nothing is added to the reader's text: the list searches while the reader types,
+ * and an operator at the end of the text ("plural OR", "plural NOT") would take a filter added after it for its
+ * own: the search refuses OR next to a filter (a 400 about a filter the reader never typed) and NOT before one
+ * other than class:.
  */
 export function apiParams(s) {
   const p = {};
-  const whole = s.gammas.filter((g) => Number.isInteger(g));
-  const fractional = s.gammas.filter((g) => !Number.isInteger(g));
-  const q = [s.q ? s.q.trim() : '', fractional.length ? `gamma:${fractional.map(fmtGamma).join(',')}` : '']
-    .filter(Boolean).join(' ');
+  const q = s.q ? s.q.trim() : '';
   if (q) p.q = q;
   if (s.classes.length) p.class = s.classes;
-  if (whole.length) p.gamma = whole;
+  if (s.gammas.length) p.gamma = s.gammas;
   if (s.max_neurons != null) p.max_neurons = s.max_neurons;
   if (s.min_layers) p.min_layers = s.min_layers;
   if (s.sort !== 'relevance') p.sort = s.sort;

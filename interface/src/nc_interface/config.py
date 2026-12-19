@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -150,6 +151,10 @@ class Settings:
     local_release: Path | None = None
 
     def __post_init__(self) -> None:
+        # Text names a comma-separated list, as NC_API_KEYS does: one string must never become its characters
+        # (api_keys="k-secret-1" would have let in every key of one character, among them "k").
+        for name in ("api_keys", "cors_origins", "allowed_hosts"):
+            object.__setattr__(self, name, _names(getattr(self, name), name))
         rate = self.requests_per_second
         if not (isinstance(rate, (int, float)) and math.isfinite(rate) and rate > 0):
             raise ValueError(
@@ -215,6 +220,27 @@ class Settings:
         if "local_release" in clean:
             clean["local_release"] = _local_path(clean["local_release"])  # type: ignore[arg-type]
         return replace(self, **clean)  # type: ignore[arg-type]
+
+
+def _names(value: object, setting: str) -> tuple[str, ...]:
+    """A setting that lists names (API keys, origins, host names) as a tuple of texts.
+
+    Text is a comma-separated list, as in the ``NC_*`` variables (blanks dropped); any other iterable is
+    taken item by item, each of which must be text.
+    """
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return tuple(item.strip() for item in value.split(",") if item.strip())
+    if isinstance(value, (bytes, bytearray)) or not isinstance(value, Iterable):
+        raise TypeError(f"{setting} takes text or a list of texts, not {type(value).__name__}")
+    items = tuple(value)
+    odd = next((item for item in items if not isinstance(item, str)), None)
+    if odd is not None:
+        raise TypeError(
+            f"{setting} takes text or a list of texts, not a list that holds {type(odd).__name__}"
+        )
+    return items
 
 
 def _local_path(value: str | os.PathLike[str] | None) -> Path | None:

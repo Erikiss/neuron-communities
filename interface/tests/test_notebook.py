@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -32,6 +33,7 @@ import pytest
 
 from nc_interface import notebook, upstream
 from nc_interface.config import Settings
+from nc_interface.local import LocalReleaseError
 from nc_interface.mirror import MirrorReport
 from nc_interface.search import SearchHit, SearchQuery, SearchResponse
 from nc_interface.service import Communities, MirrorRequest
@@ -324,6 +326,25 @@ def test_start_with_a_service_refuses_what_its_source_reads(nc, launch, no_colab
         assert got.status_code == 200 and release.count(f"communities/{fr.CASTLES}.json") == fetched + 1
 
 
+def test_start_without_a_service_refuses_before_the_running_server_stops(nc, launch, no_colab, tmp_path):
+    # Before: start() without nc stopped the running server first and opened the new service only then, so a
+    # call refused there (an unknown name, two releases, a directory that holds no release) left none running.
+    server = launch(nc)
+    (tmp_path / "empty").mkdir()
+    for refused, error in (
+        ({"no_such_setting": 1}, TypeError),
+        ({"api_keys": 7}, TypeError),
+        ({"local": tmp_path / "empty", "release_url": OTHER_RELEASE}, ValueError),
+        ({"local": tmp_path / "empty"}, LocalReleaseError),
+        ({"local": tmp_path / "nothing"}, LocalReleaseError),
+    ):
+        with pytest.raises(error):
+            launch(**refused)
+        assert notebook._current is server and server.running, refused
+    with local(server) as http:
+        assert http.get("api/v1/info").json()["release_id"] == fr.RELEASE_ID
+
+
 def test_shell_commands_get_the_release_the_service_serves(nc, launch, no_colab):
     # Settings changed on a service after it was opened do not change what it serves; the shell gets the latter.
     nc.settings = nc.settings.with_overrides(release_url=OTHER_RELEASE)
@@ -607,6 +628,68 @@ def test_restore_updates_the_notebooks_open_service(mirrored, tmp_path):
     assert notebook.restore(archive) == len(fr.PUBLISHED) + 1  # into the open service's data directory
     assert shared.mirrored_ids() == set(fr.PUBLISHED)
     assert fr.BIG in {c.id for c in shared.neuron(shared.community(fr.BIG).neurons[0].id).communities}
+
+
+def _cut(archive: Path, before: int, to: Path) -> list[tarfile.TarInfo]:
+    """Write ``to``: ``archive`` cut off in the middle of the data of its member ``before``; its members."""
+    with tarfile.open(archive) as tar:
+        members = tar.getmembers()
+    cut = members[before].offset_data + members[before].size // 2
+    to.write_bytes(archive.read_bytes()[:cut])
+    return members
+
+
+def test_a_damaged_archive_gives_the_files_before_the_damage_and_says_how_many(mirrored, tmp_path):
+    # Before: restore() wrote the files before the damage into the mirror, then raised the archive's ReadError
+    # before it brought the open service up to date, and said nothing of what it had taken.
+    archive = notebook.backup(tmp_path / "a.tar", nc=mirrored)
+    members = _cut(archive, 3, tmp_path / "cut.tar")
+    shared = Communities(make_settings(tmp_path / "other", offline=True))
+    notebook._nc = shared
+    assert shared.mirrored_ids() == set()  # read (and remembered) before the restore
+    with pytest.raises(notebook.DamagedArchive) as raised:
+        notebook.restore(tmp_path / "cut.tar")
+    assert raised.value.count == 3 and isinstance(raised.value, tarfile.ReadError)
+    assert str(raised.value).startswith("3 files taken over; the rest of the archive is damaged (ReadError: ")
+    taken = {m.name.rsplit("/", 1)[1].removesuffix(".json.gz") for m in members[:3]}
+    assert len(taken) == 3 and shared.mirrored_ids() == taken  # the open service sees them at once
+    with pytest.raises(notebook.DamagedArchive, match=r"^0 files taken over; the rest"):  # all of them there
+        notebook.restore(tmp_path / "cut.tar")
+    assert notebook.restore(archive) == len(fr.PUBLISHED) + 1 - 3  # the rest, from the whole archive
+
+
+def test_a_backup_never_drops_what_the_archive_it_replaces_holds(mirrored, tmp_path, monkeypatch):
+    # Before: backup() wrote the session's mirror alone over the archive: a session with fewer files (one that
+    # could not restore the archive) lost every file the earlier sessions had saved.
+    archive = notebook.backup(tmp_path / "drive" / "a.tar", nc=mirrored)
+    saved = archive_names(archive)
+    empty = Communities(make_settings(tmp_path / "empty", offline=True))
+    try:
+        assert archive_names(notebook.backup(archive, nc=empty)) == saved
+        # Of a damaged archive, the files before the damage; a damaged file is not carried over.
+        members = _cut(archive, 3, archive)
+        assert archive_names(notebook.backup(archive, nc=empty)) == {m.name for m in members[:3]}
+        broken = f"{fr.RELEASE_ID}/files/communities/{fr.CASTLES}.json.gz"
+        write_tar(archive, {broken: b"not gzip", f"{fr.RELEASE_ID}/files/index.json.gz": gz({"x": 1})})
+        assert archive_names(notebook.backup(archive, nc=empty)) == {f"{fr.RELEASE_ID}/files/index.json.gz"}
+        # One that cannot be read now (an I/O error of a Drive mount) stays as it is, and nothing is written.
+        before = notebook.backup(archive, nc=mirrored).read_bytes()
+        real_copy = shutil.copyfile
+
+        def unreadable(src, dst, *args, **kwargs):
+            if Path(src) == archive:
+                raise OSError(errno.EIO, "Input/output error")
+            return real_copy(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "copyfile", unreadable)
+        with pytest.raises(
+            OSError, match=r"could not be read \(Input/output error\); it is kept as it is"
+        ) as raised:
+            notebook.backup(archive, nc=empty)
+        assert raised.value.errno == errno.EIO and archive.read_bytes() == before
+        assert not list(archive.parent.glob("*.part"))
+    finally:
+        empty.close()
 
 
 def gz(value: object) -> bytes:
@@ -1012,6 +1095,32 @@ def test_mcp_calls_carry_the_key(nc, launch):
         assert http.post("mcp", json=body, headers=notebook._MCP_HEADERS).status_code == 401
 
 
+def test_settings_that_list_names_take_text_as_a_list_not_as_letters(nc, launch):
+    # Before: start(nc, api_keys="k-secret-1") kept the text, and the gate took each of its letters for a key:
+    # "k" (or "-") let a caller in.  Hosts and origins given as text were letters too.
+    server = launch(
+        nc,
+        api_keys="k-secret-1",
+        allowed_hosts="communities.internal",
+        cors_origins="https://app.example, https://b.example",
+    )
+    settings = server.nc.settings
+    assert settings.api_keys == ("k-secret-1",) and settings.allowed_hosts == ("communities.internal",)
+    assert settings.cors_origins == ("https://app.example", "https://b.example")
+    with local(server) as http:
+        for key in ("k", "-", "1", "k-secret"):
+            assert http.get("api/v1/info", headers={"X-API-Key": key}).status_code == 401, key
+        assert http.get("api/v1/info", headers={"X-API-Key": "k-secret-1"}).status_code == 200
+        named = {"X-API-Key": "k-secret-1", "host": "communities.internal"}
+        assert http.get("api/v1/info", headers=named).status_code == 200
+        assert http.get("api/v1/info", headers={**named, "host": "c"}).status_code == 421
+        preflight = {"Origin": "https://app.example", "Access-Control-Request-Method": "POST"}
+        allowed = http.options("api/v1/search", headers=preflight)
+        assert allowed.headers.get("access-control-allow-origin") == "https://app.example"
+        other = http.options("api/v1/search", headers={**preflight, "Origin": "h"})
+        assert "access-control-allow-origin" not in other.headers
+
+
 def test_mcp_needs_a_running_server():
     with pytest.raises(RuntimeError, match="no server is running"):
         notebook.mcp_tools()
@@ -1296,7 +1405,11 @@ def test_the_drive_cell_takes_what_it_can_and_keeps_drive_for_the_backup(
     out = capsys.readouterr().out
     assert cell["USE_DRIVE"] is True and mounted == ["/content/drive"]  # step 9 still writes a fresh archive
     assert f"{good} -> {len(fr.PUBLISHED) + 1} Dateien übernommen · files taken over" in out
-    assert f"{damaged} nicht übernommen · not restored: ReadError: " in out and "nicht verfügbar" not in out
+    assert (
+        f"{damaged} -> 0 Dateien übernommen, Rest beschädigt · files taken over, the rest is damaged: ReadError: "
+        in out
+    )
+    assert "nicht verfügbar" not in out
 
     # Drive itself not there: that switches it off.
     def unavailable(where: str) -> None:
@@ -1307,6 +1420,58 @@ def test_the_drive_cell_takes_what_it_can_and_keeps_drive_for_the_backup(
     exec(code, cell)  # noqa: S102
     assert cell["USE_DRIVE"] is False
     assert capsys.readouterr().out == "Google Drive nicht verfügbar · not available: mount failed\n"
+
+
+def test_a_drive_that_fails_once_loses_no_file_of_the_backup(mirrored, tmp_path, monkeypatch, capsys):
+    # Before: when step 3 could not read a good archive (an I/O error of the Drive mount, which happens now and
+    # then), it said "nicht übernommen" and left USE_DRIVE on; step 9 then replaced the archive with one of the
+    # session's mirror alone (here: nothing), and every file the earlier sessions had saved was gone.
+    drive_dir = tmp_path / "MyDrive"
+    good = notebook.backup(drive_dir, nc=mirrored)
+    saved = archive_names(good)
+    mirrored.close()
+    unmounted: list[bool] = []
+    drive = types.ModuleType("google.colab.drive")
+    drive.mount, drive.flush_and_unmount = (lambda where: None), (lambda: unmounted.append(True))
+    colab = types.ModuleType("google.colab")
+    colab.drive = drive
+    monkeypatch.setitem(sys.modules, "google.colab", colab)
+    monkeypatch.setitem(sys.modules, "google.colab.drive", drive)
+    for key, value in {
+        "NC_DATA_DIR": tmp_path / "session",
+        "NC_RELEASE_URL": fr.RELEASE_URL,
+        "NC_OFFLINE": 1,
+    }.items():
+        monkeypatch.setenv(key, str(value))  # a new session: an empty mirror of the same release
+    real_copy, failed = shutil.copyfile, []
+
+    def flaky(src, dst, *args, **kwargs):  # reading from Drive fails: once, then for ever
+        if Path(src).parent == drive_dir and (not failed or unreadable):
+            failed.append(src)
+            raise OSError(errno.EIO, "Input/output error")
+        return real_copy(src, dst, *args, **kwargs)
+
+    unreadable = False
+    monkeypatch.setattr(shutil, "copyfile", flaky)
+    cells = {c["id"]: cell_text(c) for c in notebook_json()["cells"]}
+    ns = {"USE_DRIVE": True, "DRIVE_DIR": str(drive_dir), "notebook": notebook}
+    exec(compile(cells["drive"], "drive", "exec"), ns)  # noqa: S102 - the notebook's own cell
+    out = capsys.readouterr().out
+    assert ns["USE_DRIVE"] is True and list(map(str, failed)) == [str(good)]
+    assert f"{good} nicht übernommen · not restored: OSError: [Errno 5] Input/output error" in out
+    exec(compile(cells["backup"], "backup", "exec"), ns)  # noqa: S102
+    assert archive_names(good) == saved and unmounted == [True]
+    assert "Gesichert, Drive getrennt · saved, Drive unmounted" in capsys.readouterr().out
+    # Drive cannot be read in step 9 either: the archive stays as it is, and the cell says so.
+    unreadable, before = True, good.read_bytes()
+    notebook._nc.close()
+    notebook._nc = None
+    shutil.rmtree(tmp_path / "session")
+    exec(compile(cells["backup"], "backup", "exec"), ns)  # noqa: S102
+    out = capsys.readouterr().out
+    assert good.read_bytes() == before and unmounted == [True, True]
+    assert out.startswith(f"Nicht gesichert · not saved: [Errno 5] the archive {good} could not be read")
+    assert out.endswith("Drive getrennt · Drive unmounted\n")
 
 
 def test_the_code_the_notebooks_texts_name_runs(nc):

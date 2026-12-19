@@ -772,13 +772,13 @@ def _paged(plugin, monkeypatch, hits, notes=(), echo=None, shuffled=False):
     monkeypatch.setattr(plugin, "_fetch", fetch)
 
 
-def _walk(plugin, query, max_chars, onto="first"):
+def _walk(plugin, query, max_chars, onto="first", pages=40):
     """Follow the continuations of nc-search from the first page on; the ids of every hit line shown.
 
     ``onto``: whether each continuation is added to the first query or to the last call (both are documented).
     """
     ids, ask = [], query
-    for _ in range(40):
+    for _ in range(pages):
         out = plugin.search(ask, max_chars=str(max_chars))
         assert len(out) <= max_chars, out
         lines = out.splitlines()
@@ -789,7 +789,7 @@ def _walk(plugin, query, max_chars, onto="first"):
         if go_on is None:
             return ids
         ask = f"{query if onto == 'first' else ask} {go_on.group(1)}"
-    raise AssertionError(f"no end after 40 pages: {ids}")
+    raise AssertionError(f"no end after {pages} pages: {ids}")
 
 
 @pytest.mark.parametrize("max_chars", [500, 600, 650, 800, 4000])
@@ -941,6 +941,40 @@ def test_continuations_added_to_the_last_call_reach_every_hit_once(plugin, monke
     _paged(plugin, monkeypatch, hits, shuffled="random" in query)
     seen = _walk(plugin, query, max_chars, onto="last")
     assert sorted(seen) == [str(300000 + i) for i in range(29)] and len(seen) == 29
+
+
+@pytest.mark.parametrize("max_chars", [500, 4000])
+@pytest.mark.parametrize("query", ["plural", "plural sort:random", "seed:7 plural"])
+def test_a_walk_longer_than_an_argument_reaches_every_hit_once(plugin, monkeypatch, max_chars, query):
+    # Before: an argument was cut to 500 characters before its continuations were read, so a walk that added
+    # each one to its last call lost them once it had grown past 500 (about the 25th page): from then on it
+    # asked for the same page again and again, and the repeated seeds made the argument longer still.
+    hits = [{"community": dict(C1, id=str(300000 + i))} for i in range(601)]
+    _paged(plugin, monkeypatch, hits, shuffled="random" in query or "seed:" in query)
+    asked, search = [], plugin.search
+
+    def recorded(anfrage, *args, **kwargs):
+        asked.append(anfrage)
+        return search(anfrage, *args, **kwargs)
+
+    monkeypatch.setattr(plugin, "search", recorded)
+    seen = _walk(plugin, query, max_chars, onto="last", pages=1000)
+    assert sorted(seen) == [str(300000 + i) for i in range(601)] and len(seen) == 601
+    forms = {re.search(r"(seite|ab):\d+(?: seed:\d+)?$", ask).group(1) for ask in asked[1:]}
+    assert forms == ({"ab"} if max_chars == 500 else {"seite"})  # both continuations, each past 500
+    assert max(map(len, asked)) > plugin.MAX_ARGUMENT + 100, max(map(len, asked))
+
+
+def test_of_the_seeds_of_an_argument_the_last_one_counts_and_stays_whole(plugin, seen):
+    # Only the last seed reaches the interface, at the end of the query, wherever the agent wrote it, and the
+    # query before it is cut to leave room for it (before: a long query cut the seed added last in half).
+    plugin.search("plural seed:5 sort:random seite:2 seed:6 ab:9 seed:7")
+    assert _searched(seen)["q"] == "plural sort:random seed:7" and _searched(seen)["offset"] == "9"
+    plugin.search("seed:5 " + "x" * 600 + " seed:123456")
+    q = _searched(seen)["q"]
+    assert len(q) <= plugin.MAX_ARGUMENT and q.endswith("x seed:123456") and "seed:5" not in q
+    plugin.search("plural -seed:5 seed:6")  # a negated seed is a term of the query, not one of its seeds
+    assert _searched(seen)["q"] == "plural -seed:5 seed:6"
 
 
 def test_the_page_or_offset_named_last_wins(plugin, monkeypatch):

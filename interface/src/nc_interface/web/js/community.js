@@ -18,7 +18,7 @@ import { t, className, serverNote, serverReason } from './i18n.js';
 import { notice, errorBox, errorTitle, copyButton, keyedLink, segmented, toast, printPage } from './ui.js';
 import { testHistogram, histDomain, coverageMap, probMeter, meter } from './charts.js';
 import { communityHash, neuronHash } from './state.js';
-import { mirrorIds, mirrorError, isOffline, mirrorAllowed, mirrorRefusal } from './mirror.js';
+import { mirrorIds, mirrorError, isOffline, mirrorRefusal, refreshStatus } from './mirror.js';
 import { isLocal, displayName, hasName, tokenIds, UNLABELLED } from './release.js';
 
 const PROMPTS_FIRST = 10;
@@ -156,6 +156,12 @@ export function communityPage(id, ctx) {
       // why the rest is missing (404: the release has no detail file; 409: not mirrored...).
       data.error = err;
       data.summary = summary;
+      // ... and offers to mirror the community: as the server allows it now, for a file it did not download
+      // (not mirrored) or could not store (its data directory may have turned read-only since the page loaded)
+      if (!isLocal() && (err.code === 'not_mirrored' || err.code === 'storage')) {
+        await refreshStatus();
+        if (signal.aborted) return;
+      }
     }
     render();
     ctx.onTitle?.(title());
@@ -626,12 +632,23 @@ export function communityPage(id, ctx) {
     }
     const info = ctx.getInfo() || {};
     const offline = isOffline() || !!info.offline;
-    const allowed = mirrorAllowed();
     const why = err.code === 'not_mirrored'
       ? notMirroredWhy(err, offline)
       : h('p', { class: 'notice-detail' }, `${errorTitle(err)}: ${err.detail || err.message || ''}`);
     const msg = h('p', { class: 'notice-detail', 'aria-live': 'polite' });
-    const btn = h('button', { type: 'button', class: 'btn btn-small btn-primary', disabled: !allowed || null }, icon('download', 15), h('span', null, t('c.mirrorThis')));
+    const btn = h('button', { type: 'button', class: 'btn btn-small btn-primary' }, icon('download', 15), h('span', null, t('c.mirrorThis')));
+    const note = h('span', { class: 'muted small' }); // why the button is disabled, as the server says
+    /**
+     * The button as the server allows mirror jobs now: disabled where it runs none, with the reason beside it,
+     * unless the message below says that already (`said`: after a job it refused).
+     */
+    const allow = (said = '') => {
+      const refused = offline ? t('mirror.offline') : mirrorRefusal();
+      btn.disabled = !!refused;
+      note.textContent = refused && refused !== said ? refused : '';
+      note.hidden = !note.textContent;
+    };
+    allow();
     const again = [0, 429, 502, 503, 504].includes(err.status)
       ? h('button', { type: 'button', class: 'btn btn-small', onclick: () => load() }, t('retry'))
       : null;
@@ -643,9 +660,13 @@ export function communityPage(id, ctx) {
       try {
         job = await mirrorIds([String(c.id)]);
       } catch (e) {
-        replace(msg, mirrorError(e));
-        btn.disabled = false;
+        const said = mirrorError(e);
+        replace(msg, said);
         btn.lastChild.textContent = t('c.mirrorThis');
+        // refused for good: the server may have stopped taking jobs since the page asked (its data directory
+        // turned read-only); then the button is disabled, and the message says why
+        if (e && e.status === 403) await refreshStatus();
+        allow(said);
         return;
       }
       // A job ends as "done" also when the file is missing from the release or could not be
@@ -670,14 +691,13 @@ export function communityPage(id, ctx) {
       }
       const reason = job.error || (Array.isArray(rep.errors) && rep.errors[0]) || '';
       replace(msg, job.state === 'cancelled' ? t('mirror.cancelled') : `${t('mirror.failed')}${reason ? `: ${reason}` : ''}`);
-      btn.disabled = false;
       btn.lastChild.textContent = t('c.mirrorThis');
+      allow();
     });
-    const note = offline ? t('mirror.offline') : mirrorRefusal(); // why the button is disabled, as the server says
     return notice('warn', t('c.noDetail'),
       h('p', null, t('c.noDetailText')),
       why,
-      h('p', { class: 'notice-actions' }, btn, again, note ? h('span', { class: 'muted small' }, note) : null),
+      h('p', { class: 'notice-actions' }, btn, again, note),
       msg);
   }
 

@@ -1401,10 +1401,20 @@ kbd {
   align-items: flex-start;
 }
 
-/* ... right at the link or button it is about, or at the top of the view (ui.js stickyNote sets left and top) */
+/* ... right at the link or button it is about, or at the top of the part of the view in sight (ui.js stickyNote
+   sets left and top) */
 .toast-at {
   position: absolute;
   z-index: 1000;
+}
+
+/* a box over the whole view, never seen: where it meets the window says which part of a frame is in sight (ui.js
+   withSeenPart; there for a moment only) */
+.view-probe {
+  position: fixed;
+  inset: 0;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 /* a message that closes by itself, in a frame right at the control it is about (ui.js toast sets left and top:

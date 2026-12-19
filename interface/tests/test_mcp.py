@@ -1,4 +1,5 @@
 import json
+import os
 import re
 
 import pytest
@@ -904,6 +905,10 @@ def test_mirror_refusals_are_the_ones_the_rest_api_gives(app_client, settings):
             {"allow_mirror": True, "offline": True},
             "the server is offline (NC_OFFLINE=1); nothing can be downloaded",
         ),
+        (
+            {"allow_mirror": True, "offline": False, "max_mirror_communities": 0},
+            "a mirror job may cover no community on this server (NC_MAX_MIRROR_COMMUNITIES is below 1)",
+        ),
     ):
         with app_client(**changes) as refusing:
             # only the size was asked for: the answer still says that a download would be refused, and why
@@ -948,6 +953,52 @@ def test_a_read_only_data_directory_is_named_in_the_mirror_tool(mirrored, settin
                 assert refused.startswith("refused: the data directory of this server is read-only")
     finally:
         _write_protect(settings.data_dir, writable=True)
+
+
+@pytest.mark.parametrize("how", ["permissions", "simulated"])
+def test_a_read_only_directory_of_files_is_named_before_the_mirror_opens(
+    mirrored, settings, monkeypatch, how
+):
+    # Before: the MCP tools are described before the warm-up opens the mirror, and the description then looked
+    # at the data directory only: with just files/communities read-only (read-only all the same, as after
+    # `docker exec -u 0 … communities mirror`) every job was refused while it said "at most 200 per job".
+    from nc_interface import upstream
+
+    mirrored.deep.save()
+    mirrored.close()
+    files = settings.data_dir / fr.RELEASE_ID / "files" / "communities"
+    if how == "simulated":  # root may write a directory without write permission
+        access = upstream.os.access
+
+        def refused(path, mode, *args, **kwargs):
+            return False if mode & os.W_OK and os.fspath(path) == os.fspath(files) else access(path, mode)
+
+        monkeypatch.setattr(upstream.os, "access", refused)
+    else:
+        files.chmod(0o555)
+        try:
+            (files / "probe").write_text("x")
+        except PermissionError:
+            pass
+        else:
+            files.chmod(0o755)
+            pytest.skip("this user may write a read-only directory (root with CAP_DAC_OVERRIDE)")
+    try:
+        with Communities(settings) as service:
+            assert service.source.read_only_now() and service.source._store is None  # told without opening
+            with serve(service) as c:
+                described = {t["name"]: t["description"] for t in rpc(c, "tools/list")["result"]["tools"]}
+                text = " ".join(described["mirror_communities"].split())
+                assert text.endswith(
+                    f"This server: at most {settings.max_mirror_communities:,} communities per job; its data "
+                    "directory is read-only, so it runs no mirror jobs."
+                ), text
+                refused_job = ok(c, "mirror_communities", ids=[fr.BIG], download=True)["download"]
+                assert refused_job.startswith("refused: the data directory of this server is read-only")
+        with Communities(settings.with_overrides(data_dir=settings.data_dir / "elsewhere")) as fresh:
+            assert not fresh.source.read_only_now()  # a release not mirrored yet, in a directory it may write
+    finally:
+        files.chmod(0o755)
 
 
 def test_compare_communities_names_what_was_not_compared(mcp):

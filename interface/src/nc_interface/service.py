@@ -60,6 +60,7 @@ from .search import (
     filter_communities,
     fold,
     parse_query,
+    random_order_note,
     sort_hits,
 )
 from .upstream import (
@@ -163,6 +164,17 @@ class _Matched(NamedTuple):
     ordered: list[tuple[CommunitySummary, float | None, list[str]]]
     notes: list[str]
     with_prompts: bool
+
+
+class Matching(NamedTuple):
+    """Every community a query matches, in its order (:meth:`Communities.matching_parsed`)."""
+
+    found: list[CommunitySummary]
+    #: The query as parsed (its inline filters applied).
+    query: SearchQuery
+    #: What qualifies the list, as a search's ``notes`` do: neuron filters and prompt search that see only the
+    #: communities whose detail files are mirrored, a seed that orders nothing, the seed drawn for sort:random.
+    notes: list[str]
 
 
 class BatchResult(NamedTuple):
@@ -678,13 +690,23 @@ class Communities:
 
     def matching_parsed(
         self, query: SearchQuery | str, *, regex_budget: RegexBudget | None = None
-    ) -> tuple[list[CommunitySummary], SearchQuery]:
-        """:meth:`matching`, and the query as parsed (its inline filters applied): an export's Markdown names
-        the whole community of a hit when the query names neurons (``neurons``), as a search's does."""
+    ) -> Matching:
+        """:meth:`matching`, the query as parsed (its inline filters applied: an export's Markdown names the
+        whole community of a hit when the query names neurons, as a search's does) and the notes that qualify
+        the list, as a search's do (an export that sees only the mirrored communities must say so too)."""
         if isinstance(query, str):
             query = SearchQuery(q=query)
         m = self._match(query.model_copy(update={"offset": 0, "facets": False}), regex_budget)
-        return [self._with_flag(c) for c, _, _ in m.ordered], m.parsed.query
+        drawn = m.parsed.drawn_seed
+        notes = [
+            # every hit at once: the drawn seed repeats the order, there are no pages to go through
+            random_order_note(drawn, paged=False)
+            if drawn is not None and n == random_order_note(drawn)
+            else n
+            for n in m.notes
+            if n
+        ]
+        return Matching([self._with_flag(c) for c, _, _ in m.ordered], m.parsed.query, notes)
 
     def random(
         self, n: int = 5, *, seed: int | None = None, query: SearchQuery | str | None = None
@@ -991,6 +1013,8 @@ class Communities:
                 "the data directory of this server is read-only: nothing downloaded could be kept "
                 "(a finished mirror on a read-only mount is served as it is)"
             )
+        if self.settings.max_mirror_communities < 1:
+            return "a mirror job may cover no community on this server (NC_MAX_MIRROR_COMMUNITIES is below 1)"
         return None
 
     def mirror_job_plan(self, request: MirrorRequest) -> MirrorPlan:
@@ -998,8 +1022,8 @@ class Communities:
 
         The job, the REST plan and the MCP tool all ask here, so they answer alike.  Raises
         :class:`~nc_interface.upstream.Refused` (a PermissionError) when mirror jobs are switched off
-        (NC_ALLOW_MIRROR=0), the server is offline or its data directory is read-only
-        (:meth:`mirror_job_refusal`), and :class:`MirrorTooLarge` (a ValueError that says "per job") when the job would
+        (NC_ALLOW_MIRROR=0), the server is offline, its data directory is read-only or a job may cover no
+        community (NC_MAX_MIRROR_COMMUNITIES below 1) (:meth:`mirror_job_refusal`), and :class:`MirrorTooLarge` (a ValueError that says "per job") when the job would
         cover more than ``max_mirror_communities`` communities, however they were chosen (ids, the
         hits of a search, ``all``); a request that says nothing to mirror is a plain ValueError.
         The command line (:meth:`mirror`) is not limited.  A local release refuses every job and plan

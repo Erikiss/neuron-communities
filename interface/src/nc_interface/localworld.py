@@ -36,7 +36,9 @@ Only numpy and the standard library are needed (``pip install 'neuron-communitie
 token ids (``⟨1234⟩⟨567⟩``) and ``local-release.json`` says ``decoded: false``.  Large arrays are never
 loaded whole: stored ``.npz`` members are read through memory maps, compressed ones in slices.  The
 output is the same for the same inputs (``built_at`` follows ``SOURCE_DATE_EPOCH`` when it is set),
-and it is written next to ``--out`` first and moved into place only when complete.
+and it is written next to ``--out`` first and moved into place only when complete.  ``index.json``, every
+detail file and ``local-release.json`` carry the same ``build`` stamp, a hash of the whole release (except
+``built_at``): ``communities local check`` names files of two builds by it.
 """
 
 from __future__ import annotations
@@ -64,7 +66,15 @@ from typing import Any
 import numpy as np
 
 from . import __version__
-from .local import CONTROL_LINE, CONTROL_TEXT, LOCAL_FORMAT, MANIFEST_FILE, NAME_RE, check_release
+from .local import (
+    CONTROL_LINE,
+    CONTROL_TEXT,
+    LOCAL_FORMAT,
+    MANIFEST_FILE,
+    NAME_RE,
+    check_release,
+    serve_command,
+)
 from .models import TAU_LAYER, TAU_NEC, TAU_SUFF, UNLABELLED, UNLABELLED_NAME, as_gamma, fmt_gamma
 
 # --------------------------------------------------------------------------- constants
@@ -874,6 +884,19 @@ def histogram(values: np.ndarray, tau: float, kind: str, lower_passes: bool) -> 
 
 def _dump(obj: Any) -> bytes:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _build_stamp(index: dict[str, Any], details: Sequence[dict[str, Any]], manifest: dict[str, Any]) -> str:
+    """What every file of one build carries (``build``): a hash of what the build writes, ``built_at`` aside.
+
+    The same for the same inputs and options (the build stays reproducible), and different for two builds
+    that differ in any file: a release made of files of two builds is found by it, however alike they are.
+    """
+    digest = hashlib.sha256(_dump(index))
+    for detail in details:
+        digest.update(b"\n" + _dump(detail))
+    digest.update(b"\n" + _dump({k: v for k, v in manifest.items() if k != "built_at"}))
+    return digest.hexdigest()[:24]
 
 
 def _built_at() -> str:
@@ -1847,6 +1870,10 @@ def build(
         "caps": caps,
         "stats_note": STATS_NOTE.format(n_live=n_live),
     }
+    stamp = _build_stamp(index, details, manifest_doc)
+    index["build"] = manifest_doc["build"] = stamp
+    for detail in details:
+        detail["build"] = stamp
     _write_release(out_p, index, details, manifest_doc, progress, force=force)
     return BuildResult(
         out=out_p,
@@ -1923,7 +1950,7 @@ def _write_release(
         # The steps in full: `mv KEPT/* OUT/` would fail on communities/ and leave a release of two builds.
         raise BuildError(
             f"{problem}; the release that was built is kept, checked and whole, in {kept}: serve it from there "
-            f"(communities --local {kept} serve), or put it into --out yourself: remove the previous release "
+            f"({serve_command(kept)}), or put it into --out yourself: remove the previous release "
             f"from --out ({MANIFEST_FILE} first, then index.json and communities/), then move communities/ and "
             f"index.json from {kept} into --out, and {MANIFEST_FILE} last; or build again"
         )

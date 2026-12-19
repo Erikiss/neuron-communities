@@ -71,6 +71,20 @@ LOCAL_MIRROR_REFUSAL = (
 #: Why nothing is fetched for a local release (completes messages that ask for a download).
 LOCAL_NO_FETCH_REASON = "a local release is served from its directory: nothing is downloaded"
 
+
+def serve_command(directory: str | os.PathLike[str]) -> str:
+    """The command that serves the local release in ``directory``, quoted for this system's shell, so that
+    it can be copied as it is (a path with a space or a quote stays one argument)."""
+    path = os.fspath(directory)
+    if os.name == "nt":
+        import subprocess
+
+        return f"communities --local {subprocess.list2cmdline([path])} serve"
+    import shlex
+
+    return f"communities --local {shlex.quote(path)} serve"
+
+
 #: Largest files read (a local release of the whole model has an index of a few MB and detail files
 #: of well under one MB each).
 MAX_INDEX_BYTES = 256 * 1024 * 1024
@@ -538,6 +552,15 @@ class LocalSource:
 #: What a detail file says about its community that its entry in index.json says too: `local build` writes both
 #: from one record, so a difference means files of two builds (a release moved into --out in parts).
 _SHARED_WITH_INDEX = ("name", "class", "gamma", "n_neurons")
+#: How a release of files of two builds is to be put together again.
+_TWO_BUILDS = (
+    f"files of two builds (a release moves into a directory whole: {_INDEX}, communities/ and {MANIFEST_FILE} "
+    "together)"
+)
+
+
+def _listed(names: list[str]) -> str:
+    return ", ".join(names[:3]) + (f" and {len(names) - 3:,} more" if len(names) > 3 else "")
 
 
 def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> dict[str, Any]:
@@ -545,7 +568,8 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
 
     Reads ``local-release.json``, ``index.json`` and every detail file and checks them against the
     models of :mod:`nc_interface.models` (what the server, the MCP server and the surfaces parse), and each
-    detail file against its entry in the index (a detail file of another build is a problem).
+    detail file against its entry in the index: a file of another build (its ``build`` stamp, or for a
+    release built before the stamps its name, class, gamma or neuron count) is a problem.
     The answer: ``ok``, ``problems`` (at most ``max_problems``, then a count of the rest),
     ``warnings``, and what was found (name, release id, communities, detail files, decoded).
     """
@@ -593,6 +617,11 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
     stats = index.get("stats") if isinstance(index.get("stats"), dict) else {}
     if stats.get("communities") not in (None, len(catalog)):
         problem(f"{_INDEX}: stats.communities is {stats.get('communities')}, the list has {len(catalog)}")
+    # Every file of one build carries its stamp (none: a release built before the stamps).
+    stamp = index.get("build")
+    if manifest.get("build") != stamp:
+        problem(f"{MANIFEST_FILE} and {_INDEX} are {_TWO_BUILDS}")
+    other_build: list[str] = []
     n_layers, d_mlp = source.geometry
     hubs = {
         (h.get("layer"), h.get("idx"))
@@ -641,12 +670,11 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
             problem(f"{relpath}: format is {raw.get('format')!r}, expected 'compact-v2'")
         entry = entries.get(summary.id) or {}
         differs = [k for k in _SHARED_WITH_INDEX if k in entry and k in raw and entry[k] != raw[k]]
-        if differs:
+        if raw.get("build") != stamp:
+            other_build.append(relpath)
+        elif differs:
             what = " and ".join([", ".join(differs[:-1]), differs[-1]] if len(differs) > 1 else differs)
-            problem(
-                f"{relpath} and its entry in {_INDEX} differ in {what}: files of two builds (a release moves into "
-                f"a directory whole: {_INDEX}, communities/ and {MANIFEST_FILE} together)"
-            )
+            problem(f"{relpath} and its entry in {_INDEX} differ in {what}: {_TWO_BUILDS}")
         key = raw.get("member_key")
         if not isinstance(key, str) or not key:
             problem(f"{relpath}: member_key is missing")
@@ -677,6 +705,9 @@ def check_release(root: str | os.PathLike[str], *, max_problems: int = 50) -> di
                 break
         if len(problems) > max_problems:
             break
+    if other_build:
+        verb = "is" if len(other_build) == 1 else "are"
+        problem(f"{_listed(other_build)} {verb} of another build than {_INDEX}: {_TWO_BUILDS}")
     report["detail_files"] = read
     if prompts_with_controls:
         warnings.append(

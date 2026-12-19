@@ -231,6 +231,26 @@ def _json_like(raw: bytes) -> bool:
     return bool(body) and body[:1] in (b"{", b"[") and body[-1:] in (b"}", b"]")
 
 
+def _dirs_writable(files_dir: Path) -> bool:
+    """Whether this process may store files in ``files_dir`` and in each directory in it."""
+    dirs = [files_dir]
+    with contextlib.suppress(OSError), os.scandir(files_dir) as entries:
+        dirs += [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)]
+    return all(os.access(d, os.W_OK | os.X_OK) for d in dirs)
+
+
+def _manifest_writable(root: Path, path: Path) -> bool:
+    """Whether this process may write the manifest ``path`` in ``root``: the directory (where SQLite keeps the
+    -wal and -shm files of a manifest in WAL mode) and those of its files that exist."""
+    if not os.access(root, os.W_OK):
+        return False
+    return all(
+        os.access(p, os.W_OK)
+        for p in (Path(f"{path}{suffix}") for suffix in ("", "-wal", "-shm"))
+        if p.exists()
+    )
+
+
 class Store:
     """Gzip-compressed files of one release plus a small SQLite manifest.
 
@@ -277,21 +297,27 @@ class Store:
     def _files_writable(self) -> bool:
         """Whether this process may store files: in files/ and in each directory in it (where a file is written
         next to its final name and moved there)."""
-        dirs = [self.files_dir]
-        with contextlib.suppress(OSError), os.scandir(self.files_dir) as entries:
-            dirs += [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)]
-        return all(os.access(d, os.W_OK | os.X_OK) for d in dirs)
+        return _dirs_writable(self.files_dir)
 
     def _writable(self, path: Path) -> bool:
         """Whether this process may write the manifest ``path``: its directory (where SQLite keeps the -wal and
         -shm files of a manifest in WAL mode) and those of its files that exist."""
-        if not os.access(self.root, os.W_OK):
+        return _manifest_writable(self.root, path)
+
+    @staticmethod
+    def could_store(root: Path) -> bool:
+        """:attr:`can_store` of a store in ``root`` as far as it shows without opening one (nothing is made or
+        written there): the manifest and the directories of the files are writable for this process, or not
+        made yet in a directory that is.  A manifest that SQLite refuses to write shows only when it opens."""
+        if not root.is_dir():
+            path = root
+            while not path.exists() and path.parent != path:
+                path = path.parent
+            return os.access(path, os.W_OK | os.X_OK)
+        if not _manifest_writable(root, root / "manifest.sqlite"):
             return False
-        return all(
-            os.access(p, os.W_OK)
-            for p in (Path(f"{path}{suffix}") for suffix in ("", "-wal", "-shm"))
-            if p.exists()
-        )
+        files = root / "files"
+        return _dirs_writable(files) if files.is_dir() else os.access(root, os.W_OK | os.X_OK)
 
     def _open_manifest(self) -> sqlite3.Connection:
         path = self.root / "manifest.sqlite"
@@ -749,7 +775,8 @@ def _retry_after(resp: httpx.Response) -> float | None:
     value = resp.headers.get("retry-after", "").strip()
     if not value:
         return None
-    if value.isdigit():
+    # ASCII digits only: str.isdigit() also holds for "²" (the header byte 0xB2), which float() refuses.
+    if value.isascii() and value.isdigit():
         return float(value)
     try:
         return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
@@ -960,7 +987,10 @@ class CommunitySource:
             checked = 0.0
         return last, checked if math.isfinite(checked) else 0.0
 
-    def _resolve_release(self) -> str:
+    def _release_without_asking(self) -> str | None:
+        """The release :attr:`release_url` names, where that is known without asking upstream (None: it asks)."""
+        if self._release_url is not None:
+            return self._release_url
         s = self.settings
         if s.release_url:
             return s.release_url
@@ -969,6 +999,13 @@ class CommunitySource:
             return last or KNOWN_RELEASE_URL
         if last and time.time() - checked_at < 24 * 3600:
             return last
+        return None
+
+    def _resolve_release(self) -> str:
+        known = self._release_without_asking()
+        if known is not None:
+            return known
+        last, _checked_at = self._remembered_release()
         try:
             found = self.discover_release()
         except CommunitiesError:
@@ -1012,10 +1049,15 @@ class CommunitySource:
 
     def read_only_now(self) -> bool:
         """:attr:`read_only` as far as it shows without opening the mirror, which may first ask upstream which
-        release is current: the open mirror's own answer, else whether this process may not write the data
+        release is current: the open mirror's own answer; for a release known without asking (named in the
+        settings, remembered, or offline) the mirror's own checks on its directory (:meth:`Store.could_store`:
+        also files/ or a directory in it that is read-only); else whether this process may not write the data
         directory (or, while there is none, the nearest directory above it that it would be made in)."""
         if self._store is not None:
             return self.read_only
+        known = self._release_without_asking()
+        if known is not None:
+            return not Store.could_store(self.settings.data_dir / release_id(known))
         path = Path(self.settings.data_dir)
         while not path.exists() and path.parent != path:
             path = path.parent

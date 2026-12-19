@@ -12,6 +12,7 @@ Goodfire's release.
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import re
@@ -40,7 +41,7 @@ from rich.text import Text
 
 from .catalog import NotFound
 from .config import Settings
-from .local import LOCAL_MIRROR_REFUSAL
+from .local import LOCAL_MIRROR_REFUSAL, serve_command
 from .models import TAU_LAYER, CommunitySummary, display_name, fmt_gamma
 from .render import terminal_safe
 from .search import SearchQuery
@@ -165,29 +166,48 @@ def _fail(message: str, code: int = 1) -> typer.Exit:
     return typer.Exit(code)
 
 
-#: ``-o`` names that mean this process's own standard output: written byte for byte to the descriptor it has.
-#: Opened by name, /dev/stdout would be a file of its own (Linux reopens what fd 1 points to): it would
-#: truncate a file that ``>>`` appends to, start at offset 0 of one that stderr shares (``> f 2>&1``) and fail
-#: on a socket (a service's journal, a program that runs this one).
-_STDOUT_NAMES = frozenset({"-", "/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"})
+#: ``-o`` names of a descriptor this process already has: ``-`` (standard output), /dev/stdin, /dev/stdout,
+#: /dev/stderr, /dev/fd/N and /proc/self/fd/N.  Such an output is written byte for byte to that descriptor.
+#: Opened by name, the path would be a file of its own (Linux reopens what the descriptor points to): it would
+#: truncate a file that ``>>`` or ``2>>`` appends to, start at offset 0 of one that another descriptor shares
+#: (``> f 2>&1``) and fail on a socket (a service's journal, a program that runs this one).
+_STANDARD_NAMES = {"-": 1, "/dev/stdin": 0, "/dev/stdout": 1, "/dev/stderr": 2}
+_FD_NAME = re.compile(r"/(?:dev|proc/self)/fd/(\d{1,9})")
+
+
+def _descriptor(output: Path | None) -> int | None:
+    """The descriptor that the ``-o`` name ``output`` stands for (``-``: 1), or None for a file."""
+    if output is None:
+        return None
+    name = str(output)
+    if name in _STANDARD_NAMES:
+        return _STANDARD_NAMES[name]
+    found = _FD_NAME.fullmatch(name)
+    return int(found.group(1)) if found else None
 
 
 def _is_stdout(output: Path | None) -> bool:
-    return output is not None and str(output) in _STDOUT_NAMES
+    """``output`` is a descriptor (standard output, standard error, /dev/fd/N), not a file: written as it is,
+    with no "wrote" line (it would land in the same file or pipe, ``> f 2>&1``, or in the data itself)."""
+    return _descriptor(output) is not None
 
 
 def _open_output(output: Path) -> Any:
-    """A text stream that writes ``output`` byte for byte: the file (made with its directory), or for ``-`` and
-    /dev/stdout the descriptor of standard output as it is (its offset, ``>>``, a pipe or a socket).  A path
-    that cannot be written is one red line."""
+    """A text stream that writes ``output`` byte for byte as UTF-8: the file (made with its directory), or for
+    ``-``, /dev/stdout, /dev/stderr and /dev/fd/N the descriptor as it is (its offset, ``>>``, a pipe or a
+    socket).  A path or descriptor that cannot be written is one red line."""
     try:
-        if _is_stdout(output):
-            sys.stdout.flush()
-            try:
-                fd = sys.stdout.fileno()
-            except (AttributeError, OSError, ValueError):
-                # no descriptor (a test runner's buffer, a notebook): the stream itself
-                return _Unclosed(sys.stdout)
+        fd = _descriptor(output)
+        if fd is not None:
+            stream = {1: sys.stdout, 2: sys.stderr}.get(fd)
+            if stream is not None:  # what was written there before goes first
+                stream.flush()
+                try:
+                    fd = stream.fileno()
+                except (AttributeError, OSError, ValueError):
+                    # no descriptor (a test runner's buffer, a notebook): the stream itself
+                    return _Unclosed(stream)
+            # a descriptor that is not open (or only for reading) is a red line, here or at the first write
             return open(fd, "w", encoding="utf-8", closefd=False)  # noqa: SIM115 - the caller closes it
         output.parent.mkdir(parents=True, exist_ok=True)
         return open(output, "w", encoding="utf-8")  # noqa: SIM115 - the caller closes it
@@ -195,8 +215,14 @@ def _open_output(output: Path) -> Any:
         raise _fail(f"cannot write {output}: {exc.strerror or _message(exc)}") from None
 
 
+def _reader_gone(exc: OSError, output: Path | None) -> bool:
+    """A write into a descriptor whose reader stopped reading (``-o - | head``): such an error is raised as it
+    is, and typer ends quietly with status 1, as for anything else written into a pipe that closed early."""
+    return exc.errno == errno.EPIPE and (output is None or _is_stdout(output))
+
+
 class _Unclosed:
-    """``stream`` (standard output without a descriptor), whose close() only flushes it."""
+    """``stream`` (standard output or error without a descriptor), whose close() only flushes it."""
 
     def __init__(self, stream: Any) -> None:
         self.write = stream.write
@@ -210,9 +236,9 @@ def _close_quietly(stream: Any) -> None:
 
 
 def _write(text: str, output: Path | None, *, json_text: bool = False) -> None:
-    """Text to stdout, or byte for byte to the file ``output`` (``-`` or /dev/stdout: to stdout, byte for
-    byte).  On stdout control characters are made visible (:func:`terminal_safe`); JSON (``json_text``) keeps
-    its meaning with ``\\u`` escapes instead."""
+    """Text to stdout, or byte for byte to the file ``output`` (``-`` or /dev/stdout: to stdout, /dev/stderr
+    and /dev/fd/N: to that descriptor, byte for byte).  On stdout control characters are made visible
+    (:func:`terminal_safe`); JSON (``json_text``) keeps its meaning with ``\\u`` escapes instead."""
     if output is None:
         text = _json_safe(text) if json_text else terminal_safe(text)
         sys.stdout.write(text if text.endswith("\n") else text + "\n")
@@ -223,8 +249,10 @@ def _write(text: str, output: Path | None, *, json_text: bool = False) -> None:
         stream.close()  # flushes: a disk that is full fails here
     except OSError as exc:
         _close_quietly(stream)
+        if _reader_gone(exc, output):
+            raise
         raise _fail(f"cannot write {output}: {exc.strerror or _message(exc)}") from None
-    if not _is_stdout(output):  # on stdout the line would land in the same file or pipe (> f 2>&1)
+    if not _is_stdout(output):  # on a descriptor the line would land in the same file or pipe (> f 2>&1)
         err.print(f"wrote {_esc(str(output))} ({len(text.encode('utf-8')):,} bytes)")
 
 
@@ -702,9 +730,11 @@ def export(
     """Every hit of a search as CSV, NDJSON or Markdown (no downloads: details only from the mirror).
 
     CSV cells that a spreadsheet would compute (starting with = + - @ or a tab) start with an apostrophe.
-    -o FILE and stdout sent into a file (> FILE, >> FILE) get the text as it is; a terminal or a pipe gets
-    its control characters made visible (NDJSON: the same JSON with \\u escapes). For the text as it is on
-    stdout, also in a pipe to another program, use -o - (or -o /dev/stdout).
+    -o FILE and stdout sent into a file (> FILE, >> FILE) get the text as it is, in UTF-8; a terminal or a
+    pipe gets its control characters made visible (NDJSON: the same JSON with \\u escapes). For the text as
+    it is on stdout, also in a pipe to another program, use -o - (or -o /dev/stdout). Notes that qualify the
+    export (neuron filters and in:prompts see only the mirrored communities) go to stderr, and into a
+    Markdown export under its query.
     """
     from . import render
 
@@ -713,22 +743,25 @@ def export(
     with _service() as nc:
         q = _guard(lambda: SearchQuery(q=query, facets=False))
         # matched once: a bad or too slow query writes nothing
-        found, parsed = _guard(lambda: nc.matching_parsed(q))
+        found, parsed, notes = _guard(lambda: nc.matching_parsed(q))
         whole = bool(parsed.neurons)  # hits found by a neuron: name the whole community, as a search does
-        stream = _open_output(output) if output else sys.stdout
-        write = stream.write  # a file gets every byte as it is (-o FILE, -o -, or stdout sent to a file)
-        if not output and not _regular_file(sys.stdout):  # a terminal, or a pipe (| head) that ends in one
-            if fmt == "ndjson":
-                write = lambda text: sys.stdout.write(_json_safe(text))  # noqa: E731 - the same JSON
-            else:
-                write = lambda text: sys.stdout.write(terminal_safe(text))  # noqa: E731
+        # A file gets every byte as it is, in UTF-8 (-o FILE, -o -, or stdout sent to a file: > FILE is written
+        # through the descriptor as -o - is, whatever encoding sys.stdout has, e.g. a Windows code page).
+        target = output if output else (Path("-") if _regular_file(sys.stdout) else None)
+        stream = _open_output(target) if target else None
+        if stream is not None:
+            write = stream.write
+        elif fmt == "ndjson":  # a terminal, or a pipe (| head) that ends in one
+            write = lambda text: sys.stdout.write(_json_safe(text))  # noqa: E731 - the same JSON
+        else:
+            write = lambda text: sys.stdout.write(terminal_safe(text))  # noqa: E731
         n = 0
         summary_only: dict[str, str] = {}  # with --details: community -> why its detail is not in the export
         try:
             if fmt == "csv":
                 write(render.csv_header())
             elif fmt == "md":
-                write(f"# Neuron communities export\n\nQuery: {render.code(query or '(all)')}\n\n")
+                write(render.export_head(query or "(all)", notes))
             for c in found:
                 n += 1
                 if fmt == "csv":
@@ -754,21 +787,24 @@ def export(
                     )
                 else:
                     write(f"- {render.summary_line(c, whole=whole)}\n")
-            if output:
+            if stream is not None:
                 stream.close()  # flushes: a disk that is full fails here
         except _EXPECTED as exc:  # one red line, as everywhere (the query itself was matched before)
             raise _fail(_message(exc)) from None
         except OSError as exc:
-            if not output:
+            if stream is None or _reader_gone(exc, target):  # typer ends a closed pipe quietly (status 1)
                 raise
-            raise _fail(f"cannot write {output}: {exc.strerror or _message(exc)}") from None
+            where = output or "the standard output"
+            raise _fail(f"cannot write {where}: {exc.strerror or _message(exc)}") from None
         finally:
-            if output:
+            if stream is not None:
                 _close_quietly(stream)
-    if output and not _is_stdout(output):  # on stdout the line would land in the same file (> f 2>&1)
+    if output and not _is_stdout(output):  # on a descriptor the line would land in the same file (> f 2>&1)
         err.print(f"wrote {n:,} communities to {_esc(str(output))}")
     for cids, reason in _by_reason(summary_only):
         err.print(f"[yellow]summary only, no detail:[/yellow] {_esc(_ids_text(cids))} ({_esc(reason)})")
+    for note in notes:  # as a search says them: the file alone would look like the complete answer
+        err.print(f"[yellow]note:[/yellow] {_esc(note)}")
 
 
 # --------------------------------------------------------------------------- mirror
@@ -1166,7 +1202,7 @@ def local_build(
     for note in result.notes[:10]:
         err.print(_text(f"note: {note}", style="yellow"))
     err.print(_text(f"note: {result.caps}", style="dim"))
-    out.print(_text(f"serve it: communities --local {result.out} serve"))
+    out.print(_text(f"serve it: {serve_command(result.out)}"))
 
 
 @local_app.command("check")

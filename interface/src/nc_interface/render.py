@@ -520,8 +520,21 @@ def _search_markdown(resp: SearchResponse, examples: bool) -> str:
     if resp.next_offset is not None:
         out += ["", f"More: offset={resp.next_offset}"]
     for n in resp.notes:
-        out += ["", f"_Note: {_md_line(n)}_"]
+        out += ["", note_line(n)]
     return "\n".join(out).rstrip() + "\n"
+
+
+def note_line(note: str) -> str:
+    """A note of the service (``notes`` of a search or an export) as one line of Markdown."""
+    return f"_Note: {_md_line(note)}_"
+
+
+def export_head(query: str, notes: Iterable[str] = ()) -> str:
+    """The start of a Markdown export: its title, the query (as inline code) and the notes that qualify the list
+    (e.g. that neuron filters cover only the mirrored communities), each a paragraph of its own."""
+    return f"# Neuron communities export\n\nQuery: {code(query)}\n\n" + "".join(
+        f"{note_line(n)}\n\n" for n in notes
+    )
 
 
 # --------------------------------------------------------------------------- tables

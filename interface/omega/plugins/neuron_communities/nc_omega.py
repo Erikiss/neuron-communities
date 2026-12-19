@@ -46,6 +46,10 @@ USER_AGENT = "omega-neuron-communities"
 TIMEOUT = 20
 MAX_BYTES = 4_000_000
 MAX_ARGUMENT = 500
+#: nc-search reads its continuations (seite:N, ab:N, seed:N) from this much of its argument, before the rest,
+#: the query, is cut to MAX_ARGUMENT: an agent that adds each continuation to its last call makes the argument
+#: longer with every page (about 20 characters each, a few thousand for a whole release).
+MAX_WALK = 1_000_000
 CACHE_SECONDS = 600
 CACHE_ENTRIES = 256
 PAGE = 8
@@ -90,6 +94,9 @@ NOTE_MIN = 60
 FIT_STEPS = ((None, False), (200, False), (120, False), (120, True), (NOTE_MIN, True), (0, True))
 #: "ab:13": the hits from the 14th on (what a page cut to fit names as its continuation).
 FROM_TOKEN = re.compile(r"(?:^|\s)(?:ab|offset):(\d{1,6})(?=\s|$)", re.I)
+#: "seed:7": the order of sort:random.  Of several (each continuation names it again) only the last one is
+#: kept, the one the interface reads, and it goes to the end of the query, where no cut reaches it.
+SEED_TOKEN = re.compile(r"(?:^|\s)(seed:[-+]?\d{1,20})(?=\s|$)", re.I)
 #: Why an empty similarity answer is empty: the interface says it in this header (the body stays a list).
 NOTE_HEADER = "X-NC-Note"
 #: A community id, bare or as the interface also accepts it: #228121, c/228121, #c/228121 or an explorer
@@ -131,12 +138,13 @@ class Noted:
         self.data, self.note = data, note
 
 
-def _text(value) -> str:
-    """A skill argument as text: MeTTa may hand over a quoted string or a bare number."""
+def _text(value, limit: int = MAX_ARGUMENT) -> str:
+    """A skill argument as text (at most ``limit`` characters): MeTTa may hand over a quoted string or a bare
+    number."""
     text = "" if value is None else str(value).strip()
     if len(text) >= 2 and text[0] == text[-1] == '"':
         text = text[1:-1].replace('\\"', '"').strip()
-    return text[:MAX_ARGUMENT]
+    return text[:limit]
 
 
 def _config(key, default=""):
@@ -569,10 +577,13 @@ def _never_raises(skill):
 
 @_never_raises
 def search(anfrage, api="", max_chars="") -> str:
-    q = _text(anfrage)
+    q = _text(anfrage, MAX_WALK)
     page, start = 1, None
     # The seite:N or ab:N named last wins (ab:N counts hits, not pages): an agent may add each continuation
     # to its first query or to its last call ("… seite:2 seed:7 seite:3 seed:7"); the others are dropped.
+    # They are read from the whole argument, and of its seeds only the last one is kept (sort, seed and match
+    # apply wherever they stand): only what is left, the query, is cut to MAX_ARGUMENT, so that a long walk
+    # never loses (or cuts in half) its newest page or seed.  Each token goes with the space before it.
     named = [*PAGE_TOKEN.finditer(q), *FROM_TOKEN.finditer(q)]
     if named:
         last = max(named, key=lambda m: m.start())
@@ -580,7 +591,11 @@ def search(anfrage, api="", max_chars="") -> str:
             page = max(1, int(last.group(1)))
         else:
             start = int(last.group(1))
-        q = FROM_TOKEN.sub(" ", PAGE_TOKEN.sub(" ", q)).strip()
+        q = FROM_TOKEN.sub("", PAGE_TOKEN.sub("", q))
+    seeds = SEED_TOKEN.findall(q)
+    q = SEED_TOKEN.sub("", q).strip() if seeds else q.strip()
+    seed = f" {seeds[-1]}" if seeds else ""
+    q = (q[: max(0, MAX_ARGUMENT - len(seed))].strip() + seed).strip()
     if not q:
         return "nc-search braucht eine Anfrage, z. B. 'plural class:grammar'."
     offset = (page - 1) * PAGE if start is None else start
