@@ -6,6 +6,7 @@ import logging
 import os
 import sqlite3
 import sys
+import types
 from urllib.parse import parse_qs
 
 import pytest
@@ -14,10 +15,11 @@ from starlette.testclient import TestClient
 from nc_interface import __version__, upstream
 from nc_interface import api as api_module
 from nc_interface import deep as deep_module
+from nc_interface import search as search_module
 from nc_interface.api import create_app
 from nc_interface.gate import MAX_BODY_BYTES, ClientLimiter, RedactKeys, host_name, redact
 from nc_interface.mirror import MirrorJobs
-from nc_interface.service import Communities
+from nc_interface.service import Communities, MirrorRequest
 
 from . import fakerelease as fr
 from .conftest import join_warm_threads, serve, wait_for
@@ -713,9 +715,42 @@ def test_a_mirror_job_can_be_cancelled(client, release):
     )
 
 
+def test_a_mirror_job_answer_says_what_its_plan_says(client, nc, monkeypatch):
+    # Before: the answer was the job alone.  On a partial mirror a job by a neuron filter or in:prompts said
+    # "0 communities, nothing to fetch" without the note that such a search sees only the mirrored
+    # communities, ids that name no community were left out without a word, and a job of sort:random never
+    # named the seed it drew (so neither which communities it held).
+    def finished(answer):  # the job an answer names, once it has ended
+        job = nc.jobs.get(answer["id"])
+        wait_for(lambda: job.state == "done", what="the mirror job")
+        return job
+
+    nc.mirror(MirrorRequest(ids=[fr.BIG]))
+    for query in ("L20:11", "in:prompts plural"):  # L20:11 is in 300301, which is not mirrored
+        planned = client.post("/api/v1/mirror/plan", json={"query": query}).json()
+        started = client.post("/api/v1/mirror", json={"query": query}).json()
+        assert planned["notes"] and started.get("notes") == planned["notes"], query
+        assert started["communities"] == planned["estimate"]["communities"], query
+        finished(started)
+    started = client.post("/api/v1/mirror", json={"ids": [fr.CASTLES, "999999"]}).json()
+    assert started.get("not_in_release") == ["999999"] and started["communities"] == 1
+    finished(started)
+    seeds = iter(range(1, 1000))
+    monkeypatch.setattr(search_module, "secrets", types.SimpleNamespace(randbelow=lambda n: next(seeds)))
+    started = client.post("/api/v1/mirror", json={"query": "sort:random", "top": 3}).json()
+    assert started.get("notes") == ["random order, seed 1; add seed:1 to the query to repeat this order"]
+    repeated = client.post("/api/v1/mirror/plan", json={"query": "sort:random seed:1", "top": 3}).json()
+    assert finished(started).plan.communities == repeated["sample"] and len(repeated["sample"]) == 3
+    described = client.get("/openapi.json").json()["paths"]["/api/v1/mirror"]["post"]["description"]
+    assert "`notes`" in described and "`not_in_release`" in described
+
+
 def test_mirror_jobs_are_refused_with_the_right_status(app_client, nc, release):
     with app_client(allow_mirror=False) as off:
         assert error_of(off.post("/api/v1/mirror", json={"all": True}))[:2] == (403, "forbidden")
+        # the label is checked before the job is planned (and refused): a bad one is a 400 here too
+        bad = error_of(off.post("/api/v1/mirror", params={"label": "a\nb"}, json={"all": True}))
+        assert bad[:2] == (400, "bad_request") and bad[2].startswith("label: ")
     with app_client(allow_mirror=True, max_mirror_communities=1) as small:
         status, error, detail = error_of(small.post("/api/v1/mirror", json={"all": True}))
         assert (status, error) == (403, "forbidden") and "at most 1 per job" in detail
