@@ -1232,9 +1232,10 @@ def build_server(nc: Communities) -> MCPServer:
                 else:
                     out["note"] = f"a download would be refused: {refusal}"
             elif download:
-                try:
-                    out["download"] = _job(nc.mirror_in_background(request, label="mcp").as_dict(), errors=3)
-                except (Refused, ValueError) as exc:  # too many jobs waiting (or refused meanwhile)
+                try:  # the job mirrors the plan this answer shows (refused above, where a job is refused)
+                    job = nc.mirror_in_background(request, label="mcp", plan=plan)
+                    out["download"] = _job(job.as_dict(), errors=3)
+                except (Refused, ValueError) as exc:  # too many jobs waiting (QueueFull)
                     out["download"] = f"refused: {exc}"
             out["notice"] = JOB_NOTICE  # ids and job texts come from callers and this server
             return out

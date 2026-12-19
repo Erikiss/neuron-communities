@@ -569,12 +569,13 @@ function inSight(x, part) {
 
 /**
  * Containers that a message must not be put in (homeOf): a link, a button, a label (a click on the message's text
- * would toggle the box it labels), a form (Enter in the message's address field would send it), a <details>
- * (closed, it hides what follows its summary), a select, a drawing (SVG: a box of HTML in it is not drawn),
- * anything with a role of its own (a group of radio buttons, the search form, a popover, which goes when the focus
- * leaves it) and a live region (drawn anew as it changes, and read out with the message in it).
+ * would toggle the box it labels), a heading (its name, by which a screen reader lists the page's headings, would
+ * take the message's text: a card's title in the list), a form (Enter in the message's address field would send
+ * it), a <details> (closed, it hides what follows its summary), a select, a drawing (SVG: a box of HTML in it is
+ * not drawn), anything with a role of its own (a group of radio buttons, the search form, a popover, which goes
+ * when the focus leaves it) and a live region (drawn anew as it changes, and read out with the message in it).
  */
-const NO_HOME = 'a, button, label, summary, details, form, select, svg, [role], [aria-live]';
+const NO_HOME = 'a, button, label, h1, h2, h3, h4, h5, h6, summary, details, form, select, svg, [role], [aria-live]';
 
 /**
  * Where a message that stays goes in the page (stickyNote): right after where the reader is (`opener`, the element
@@ -622,19 +623,20 @@ let notesAsked = 0; // messages asked for (stickyNote): one still waiting for wi
  * It shows right at `anchor`, the link or button it is about, while that is in sight (inView), else at the control
  * that has the focus; a corner of the frame need not be in sight (a notebook's frame may be taller than the window
  * around it).  A message that comes after the reader moved on (a document that took long) shows at the control the
- * reader is on now while that is in sight (typing a new search: under the search box); where neither is in sight
- * (the reader went back to the list, or scrolled the frame or the notebook around it), it shows in a frame at the
- * top of the part the window shows (withSeenPart): neither the frame nor the window scrolls for it, and where none
- * of the frame is in sight, it waits at the top of the frame's view; where the window shows only the frame's end,
- * it ends 8 px above the frame's lower edge.  A message at a control scrolls into view by the least it takes.  In
- * the page it comes right after where the reader is (homeOf: next for Tab and for a screen reader), shown in the
- * top layer.  `focus`, one of `row`, takes the focus where the reader's keys go nowhere else and the message is
- * wholly in sight (takesFocus): it is then an alert dialog, not modal, and when it closes the focus goes back to
- * where it was (to a popover's button when the popover closed meanwhile, as a popover does when the focus leaves
- * it).  Where the reader is on another control meanwhile (typing a new search), or outside the page, or the
- * message is not wholly in sight, it is a status that takes no key of the reader's: the next Tab or the next few
- * reach it, and a live region that was on the page before says it.  While a modal dialog is open everything else
- * is inert: the message shows in the dialog when `anchor` is in it, otherwise once the dialog has closed.
+ * reader is on now while that is in sight (typing a new search: under the search box; back in the list: under the
+ * title of the community's card, whose link then has the focus); where neither is in sight (the reader scrolled
+ * the frame or the notebook around it), it shows in a frame at the top of the part the window shows
+ * (withSeenPart): neither the frame nor the window scrolls for it, and where none of the frame is in sight, it
+ * waits at the top of the frame's view; where the window shows only the frame's end, it ends 8 px above the
+ * frame's lower edge.  A message at a control scrolls into view by the least it takes.  In the page it comes right
+ * after where the reader is (homeOf: next for Tab and for a screen reader), shown in the top layer.  `focus`, one
+ * of `row`, takes the focus where the reader's keys go nowhere else and the message is wholly in sight
+ * (takesFocus): it is then an alert dialog, not modal, and when it closes the focus goes back to where it was (to
+ * a popover's button when the popover closed meanwhile, as a popover does when the focus leaves it).  Where the
+ * reader is on another control meanwhile (typing a new search), or outside the page, or the message is not wholly
+ * in sight, it is a status that takes no key of the reader's: the next Tab or the next few reach it, and a live
+ * region that was on the page before says it.  While a modal dialog is open everything else is inert: the message
+ * shows in the dialog when `anchor` is in it, otherwise once the dialog has closed.
  */
 function stickyNote(note) {
   const asked = ++notesAsked;

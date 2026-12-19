@@ -1080,16 +1080,21 @@ class Communities:
             )
         return plan
 
-    def mirror_in_background(self, request: MirrorRequest, label: str = "") -> MirrorJob:
+    def mirror_in_background(
+        self, request: MirrorRequest, label: str = "", plan: MirrorPlan | None = None
+    ) -> MirrorJob:
         """Queue a mirror job (API / MCP), refused as :meth:`mirror_job_plan` says; a full queue of
         waiting jobs raises :class:`~nc_interface.mirror.QueueFull`.  ``label`` must be one short line
-        (:data:`LABEL_RE`): every agent that asks for the progress of mirror jobs reads it."""
+        (:data:`LABEL_RE`): every agent that asks for the progress of mirror jobs reads it.  ``plan``: the
+        plan :meth:`mirror_job_plan` just made for ``request``, which the job then mirrors (a second plan
+        of ``sort:random`` without a seed would draw other communities than the first one shows)."""
         if not LABEL_RE.fullmatch(label):
             raise ValueError(
                 "label: at most 80 letters, digits, spaces and . : , / ( ) + # - on one line (agents that ask "
                 "for the progress of mirror jobs read it)"
             )
-        plan = self.mirror_job_plan(request)
+        if plan is None:
+            plan = self.mirror_job_plan(request)
         return self.jobs.submit(plan, label or _label(request))
 
     def mirror_status(self) -> dict[str, Any]:

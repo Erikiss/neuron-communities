@@ -13,7 +13,8 @@ to one of these passes every other test (the scripts parse and link either way, 
 only in a browser: a message at a control the reader scrolled away from, one in the frame's corner or at the top
 of a frame scrolled out of the window, a "no tab opened" over a tab that opened, none where none opened, one that
 takes the focus from the search the reader is typing or that Space would open out of sight, one at the end of
-the page, 50 Tabs away.  tests/web_ui.mjs checks the decisions as the pure functions of ui.js that the code calls;
+the page, 50 Tabs away, one in a card's heading (part of its name) or in a box's label (a click on it toggles
+the box).  tests/web_ui.mjs checks the decisions as the pure functions of ui.js that the code calls;
 tests/web_ui_dom.mjs runs the code that calls them (ui.js, community.js) on a small DOM (tests/web_dom.mjs) with
 what the browser would say set by the checks.  Here both run on the page, and on copies of the page with one such
 edit each, which they must refuse.  Skipped where Node is missing or older than the page's scripts need
@@ -387,6 +388,48 @@ def test_a_page_that_would_misplace_or_mistake_a_frame_message_is_refused(
             "select, [role]",
             "the reader on a mark of a drawing: the message right after the drawing",
         ),
+        # ... or into the heading of a card in the list, whose name (a screen reader's list of headings) takes its text
+        (
+            "js/ui.js",
+            "label, h1, h2, h3, h4, h5, h6, summary",
+            "label, summary",
+            "the reader on a card link: a status right after the card's heading",
+        ),
+        # ... or into the label of a filter's box: a click on its text toggles the box, and the list searches anew
+        (
+            "js/ui.js",
+            "button, label, h1",
+            "button, h1",
+            "the reader on a checkbox: a status right after its label",
+        ),
+        # ... or into a live region (the footer's mirror panel), which reads it out again and draws it away
+        (
+            "js/ui.js",
+            ", [role], [aria-live]'",
+            ", [role]'",
+            "the reader on a button of a live region: a status right after the region",
+        ),
+        # ... or into a <details> after its summary, where a closed one hides it
+        (
+            "js/ui.js",
+            "summary, details, form",
+            "summary, form",
+            "the reader on the summary of a <details>: the message right after the <details>",
+        ),
+        # ... or out of the innermost container only: after the search help's popover, in the search form
+        (
+            "js/ui.js",
+            "if (p.matches(NO_HOME)) at = p;",
+            "if (p.matches(NO_HOME)) { at = p; break; }",
+            "a link of the search help: the message takes the focus and stays after the search form",
+        ),
+        # ... or after <main> with the focus, behind all of the page, instead of at its start
+        (
+            "js/ui.js",
+            "if (at === opener && !isControl(opener) && opener.querySelector(CONTROLS)) return [opener, opener.firstChild];",
+            "",
+            "<main> with the focus, the page without it: a status first in <main>",
+        ),
         # ... in the page's layout instead of the top layer, cut off or moved by the boxes around it
         (
             "js/ui.js",
@@ -536,6 +579,12 @@ def test_a_page_that_would_misplace_or_mistake_a_frame_message_is_refused(
         "note-at-the-end",
         "note-in-the-form",
         "note-in-a-drawing",
+        "note-in-a-heading",
+        "note-in-a-label",
+        "note-in-a-live-region",
+        "note-in-details",
+        "note-in-the-innermost",
+        "note-after-main",
         "note-not-top-layer",
         "note-not-kept",
         "status-not-said",

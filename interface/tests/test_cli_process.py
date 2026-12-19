@@ -9,6 +9,7 @@ import contextlib
 import json
 import os
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -206,10 +207,13 @@ def test_a_command_started_without_a_standard_output_says_so(whole, command, buf
     assert done.stderr.splitlines() == ["error: cannot write the standard output: Bad file descriptor"]
 
 
-def test_a_server_started_without_a_standard_output_logs_to_stderr(whole):
+@BUFFERING
+def test_a_server_started_without_a_standard_output_logs_to_stderr(whole, buffered):
     # Before: `communities serve >&-` stopped at its start with a traceback (uvicorn could not set up the log
     # format of a standard output that is None); with a standard output that fails every write, each request
-    # would have printed a logging error instead of its line.  The access log goes to stderr now.
+    # would have printed a logging error instead of its line.  The access log goes to stderr now.  And descriptor
+    # 1 stayed free: the event loop (uvloop) took it, and at the end of a server stopped with Ctrl-C libuv aborted
+    # the process ("uv__close: Assertion `fd > STDERR_FILENO' failed", SIGABRT instead of status 0).
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -217,7 +221,7 @@ def test_a_server_started_without_a_standard_output_logs_to_stderr(whole):
         ["sh", "-c", 'exec "$@" >&-', "sh", *CLI, "serve", "--port", str(port)],
         stderr=subprocess.PIPE,
         text=True,
-        env=_env(whole),
+        env=_env(whole, buffered=buffered),
     )
     try:
         with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=5) as client:
@@ -229,10 +233,15 @@ def test_a_server_started_without_a_standard_output_logs_to_stderr(whole):
                 time.sleep(0.1)
             assert client.get("/api/v1/info").status_code == 200
     finally:
-        server.terminate()
-        _, said = server.communicate(timeout=30)
+        server.send_signal(signal.SIGINT)  # Ctrl-C
+        try:
+            _, said = server.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            _, said = server.communicate()
     assert '"GET /api/v1/info HTTP/1.1" 200' in said, said
     assert "Traceback" not in said and "Logging error" not in said, said
+    assert server.returncode == 0 and "Assertion" not in said, (server.returncode, said)
 
 
 def test_an_mcp_server_started_without_a_standard_output_says_so(whole):

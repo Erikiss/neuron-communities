@@ -59,11 +59,16 @@ class _Cli(typer.Typer):
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         stdout = sys.stdout
+        coding = (stdout.encoding, stdout.errors) if isinstance(stdout, io.TextIOWrapper) else None
         _prepare_stdout()
         try:
             return self._run(*args, **kwargs)
         finally:
-            sys.stdout = stdout  # a caller in the same process (a notebook) gets its own stream back
+            # A caller in the same process (a notebook) gets its own stream back, in the encoding it had there.
+            sys.stdout = stdout
+            if coding is not None and (stdout.encoding, stdout.errors) != coding:
+                with contextlib.suppress(OSError, ValueError):  # it flushes: what failed was said already
+                    stdout.reconfigure(encoding=coding[0], errors=coding[1])
 
     def _run(self, *args: Any, **kwargs: Any) -> Any:
         try:
@@ -102,11 +107,12 @@ class _Stdout:
 
     def write(self, text: str) -> int:
         try:
-            return int(self.stream.write(text))
+            written = self.stream.write(text)
         except OSError as exc:
             if exc.errno == errno.EPIPE:
                 raise
             raise _OutputFailed(exc) from exc
+        return len(text) if written is None else int(written)  # a tee or ipykernel 5's stream returns None
 
     def writelines(self, lines: Any) -> None:
         for line in lines:
@@ -162,7 +168,8 @@ def _prepare_stdout() -> None:
     """Set up the standard output of a command line run (once):
 
     - every write goes through :class:`_Stdout`, which reports a failure as one red line;
-    - started with ``>&-`` it is :class:`_NoStdout`;
+    - started with ``>&-`` it is :class:`_NoStdout` (descriptor 1 then points at os.devnull:
+      :func:`_hold_descriptor_1`);
     - with PYTHONUNBUFFERED (``python -u``, which the container image sets) Python writes the text straight to
       the descriptor and drops what a short write leaves (a disk that fills up, a file size limit): the text
       then goes through a buffer, which writes all of it or fails (each line at once, as before);
@@ -174,6 +181,7 @@ def _prepare_stdout() -> None:
     if isinstance(stream, _Stdout):
         return
     if stream is None:
+        _hold_descriptor_1()
         sys.stdout = _Stdout(_NoStdout())  # type: ignore[assignment]
         return
     if isinstance(stream, io.TextIOWrapper):
@@ -191,6 +199,23 @@ def _prepare_stdout() -> None:
         elif (encoding, errors) != (stream.encoding, stream.errors):
             stream.reconfigure(encoding=encoding, errors=errors)
     sys.stdout = _Stdout(stream)  # type: ignore[assignment]
+
+
+def _hold_descriptor_1() -> None:
+    """Point descriptor 1 at os.devnull when it is not open (``>&-``).  The next descriptor the process opened
+    would get its number and be taken for the standard output: the event loop of ``serve`` (uvloop) got it, and
+    libuv aborted the server at its end, as it never closes a standard descriptor.  The command still has no
+    standard output (:class:`_NoStdout`)."""
+    try:
+        os.fstat(1)
+    except OSError:
+        with contextlib.suppress(OSError):
+            held = os.open(os.devnull, os.O_WRONLY)  # the lowest free descriptor: 1, unless 0 is closed too
+            if held != 1:
+                try:
+                    os.dup2(held, 1, inheritable=False)
+                finally:
+                    os.close(held)
 
 
 app = _Cli(

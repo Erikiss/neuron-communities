@@ -535,8 +535,9 @@ def start(
     host = "127.0.0.1"
     if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
         raise ValueError(f"port must be a whole number from 0 to 65535 (0: any free port), not {port!r}")
-    # the running server's own port counts as free: it stops before the new one starts
-    port = _free_port(port, host, free=_current.port if _current is not None else None)
+    # the running server's own port counts as free: it stops before the new one starts (a stopped one's port is
+    # free only if no other program took it meanwhile)
+    port = _free_port(port, host, free=_current.port if _current is not None and _current.running else None)
     changed: Settings | None = None
     if nc is None:
         nc = open_communities(**settings)
@@ -716,7 +717,9 @@ def backup(target: str | Path, nc: Communities | None = None) -> Path:
                     # of it, if any, is carried over below instead of being replaced by this one
                     continue
                 info = tar.gettarinfo(f, arcname)  # as tar.add() makes it, for the bytes that were checked
-                info.size = len(data)
+                # always a file: a link's header (a symbolic link, the second name of a hard link) is followed by
+                # no data, so its bytes after it would end the archive for every reader, without an error
+                info.type, info.linkname, info.size = tarfile.REGTYPE, "", len(data)
                 tar.addfile(info, io.BytesIO(data))
                 names.add(arcname)
             state = data_dir / "release.json"
@@ -918,6 +921,11 @@ def restore(archive: str | Path, data_dir: str | Path | None = None) -> int:
                             continue
                         store.write(relpath, raw)
                         count += 1
+                    # tarfile ends the members without an error at a header that is cut off or damaged (after the
+                    # first): only the end-of-archive marker, a block of zeros, says that the archive was whole
+                    tar.fileobj.seek(tar.offset)
+                    if tar.fileobj.read(tarfile.BLOCKSIZE) != bytes(tarfile.BLOCKSIZE):
+                        raise tarfile.ReadError("cut off or damaged before its end marker")
             except _DAMAGED as exc:  # cut off or broken: the files before the damage are taken, and counted
                 damage = exc
     finally:
@@ -1221,6 +1229,8 @@ def mirror(request: MirrorRequest, *, nc: Communities | None = None, progress: b
         f"{est['communities']:,} Communities · {est['files_present']:,} schon da · already here · "
         f"{est['files_to_fetch']:,} zu laden · to fetch (≈ {est['estimated_download_bytes'] / 1e6:,.1f} MB)"
     )
+    for note in plan.notes:  # a query's hits: only the mirrored communities (a neuron filter), the seed drawn
+        print(f"Hinweis · note: {note}")
     if est["files_to_fetch"] == 0:
         nc.index_mirrored(plan.communities)
         return MirrorReport()

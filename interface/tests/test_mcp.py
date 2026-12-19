@@ -1,12 +1,14 @@
 import json
 import os
 import re
+import types
 
 import pytest
 from pydantic import BaseModel, ValidationError
 
 from nc_interface import __version__
 from nc_interface import mcp_server as mcp_module
+from nc_interface import search as search_module
 from nc_interface.mcp_server import (
     _DEFAULT_MAX_CHARS,
     _HARD_MAX_CHARS,
@@ -720,6 +722,20 @@ def test_mirror_report_and_download(bare, release):
     assert progress["status"]["mirrored"] == 2 and [j["id"] for j in progress["jobs"]] == [job["id"]]
     assert "no mirror job 'nope'" in fails(bare, "mirror_progress", job_id="nope")
     assert "say what to mirror" in fails(bare, "mirror_communities")
+
+
+def test_a_mirror_job_mirrors_the_plan_its_answer_shows(nc, bare, monkeypatch):
+    # Before: download=true planned twice, once for the answer and once for the job.  With sort:random and top,
+    # each plan drew a seed of its own: the answer showed the sample of one seed and named it in its note, while
+    # the job mirrored the communities of another.
+    seeds = iter(range(1, 1000))
+    monkeypatch.setattr(search_module, "secrets", types.SimpleNamespace(randbelow=lambda n: next(seeds)))
+    started = ok(bare, "mirror_communities", query="sort:random", top=3, download=True)
+    assert started["notes"] == ["random order, seed 1; add seed:1 to the query to repeat this order"]
+    job = nc.jobs.get(started["download"]["id"])
+    assert job is not None
+    wait_for(lambda: job.state == "done", what="the mirror job")
+    assert job.plan.communities == started["sample"] and len(started["sample"]) == 3
 
 
 def test_mirror_refusals_are_reported_not_raised(app_client):

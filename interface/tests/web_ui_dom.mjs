@@ -5,17 +5,19 @@
 // that stays shows (at the control while that is in the part of the frame in sight, else at the top of that part,
 // wholly in the frame), whether it takes the focus (from the reader still at that control or on none, and only
 // while the page has the focus and the message is wholly in sight) and without scrolling, where it goes in the
-// page (right after the reader's control, so the next Tab reaches it; never into a form, a label, a group or a
-// drawing), that a message that takes no focus is said by a live region that was on the page before it
-// (#announce, which index.html has, or the one of the open dialog), that the page puts it where the reader is
-// again when it draws its place anew, that it waits for an open modal dialog and gives the focus back to a
-// popover's button, how long the page waits for the part of the frame in sight (SEEN_WAIT, counted only while
-// the page is shown), when a tab counts as opened (openTab), how long a click lets a document that needs the key
-// open a tab (keyedLink), printing in a frame, and where a short message about a control shows (at it while it
-// is in sight, below or above it within the part in sight).  And js/community.js: a page that offers to mirror a
-// community reads the server's policy anew before it does (after a detail file that is not mirrored or could not
-// be stored) and after the server refused a job (403), so that its button is disabled where the server runs no
-// job.  tests/test_web_ui.py runs this on the page and on copies with a wrong edit each, which it must refuse.
+// page (right after the reader's control, so the next Tab reaches it, and out of every container around it that
+// it must not go into: a heading, a label, a form, a group, a popover, a <details>, a live region, a drawing; at
+// the start of <main> where that has the focus), that a message that takes no focus is said by a live region that
+// was on the page before it (#announce, which index.html has, or the one of the open dialog), that the page puts
+// it where the reader is again when it draws its place anew, that it waits for an open modal dialog and gives the
+// focus back to a popover's button, how long the page waits for the part of the frame in sight (SEEN_WAIT,
+// counted only while the page is shown), when a tab counts as opened (openTab), how long a click lets a document
+// that needs the key open a tab (keyedLink), printing in a frame, and where a short message about a control shows
+// (at it while it is in sight, below or above it within the part in sight).  And js/community.js: a page that
+// offers to mirror a community reads the server's policy anew before it does (after a detail file that is not
+// mirrored or could not be stored) and after the server refused a job (403), so that its button is disabled where
+// the server runs no job.  tests/test_web_ui.py runs this on the page and on copies with a wrong edit each, which
+// it must refuse.
 //
 //   node tests/web_ui_dom.mjs [WEB_DIR]    (default: src/nc_interface/web)
 
@@ -65,12 +67,15 @@ const nav = el('nav', { class: 'topnav', id: 'topnav' }, glossary, langGroup, he
 const viewSearch = el('div', { id: 'view-search' });
 const viewPage = el('div', { id: 'view-page', hidden: '' });
 const main = el('main', { id: 'main', tabindex: '-1' }, viewSearch, viewPage);
+// the footer's mirror panel (js/mirror.js): a live region, drawn anew as a job goes on, with a button in it
+const mirrorAll = at(el('button', { type: 'button', class: 'btn btn-small' }, 'Mirror all'), 40, 850, 120, 30);
+const mirrorPanel = el('div', { class: 'mirror', 'aria-live': 'polite' }, el('p', { class: 'mirror-note' }, mirrorAll));
 const toasts = el('div', { id: 'toasts', class: 'toasts', 'aria-live': 'polite' });
 doc.body.append(
   el('a', { class: 'skip', href: '#main' }, 'Skip to content'),
   el('header', { class: 'topbar' }, el('div', { class: 'topbar-inner' }, el('a', { class: 'brand', href: '#' }, 'Neuron Communities'), nav)),
   main,
-  el('footer', { class: 'footer' }, el('div', { id: 'mirror-host' })),
+  el('footer', { class: 'footer' }, el('div', { id: 'mirror-host' }, mirrorPanel)),
   toasts,
   el('div', { id: 'tooltip', class: 'tooltip', role: 'tooltip', hidden: '' }),
 );
@@ -82,16 +87,22 @@ check('index.html has an empty live region #announce from the start', !!announce
 const announcer = el('div', { id: 'announce', class: 'sr-only', 'aria-live': 'polite', 'aria-atomic': 'true' });
 doc.body.append(announcer);
 
-// the search view: the search form (role=search), two filters, a list of 40 communities
+// the search view (js/search.js): the search form (role=search), two filters (each box in its label), a list of 40
+// communities (each card's link in the card's heading)
 const q = at(el('input', { type: 'search', id: 'q', class: 'input' }), 300, 120, 500, 36);
 const searchHelp = at(el('button', { type: 'button', class: 'iconbtn' }, '?'), 810, 120, 36, 36);
 const searchGo = at(el('button', { type: 'submit', class: 'btn' }, 'Search'), 850, 120, 80, 36);
 const searchForm = el('form', { class: 'searchbar', role: 'search' }, el('label', { class: 'sr-only', for: 'q' }, 'Search'), q, el('kbd', {}, '/'), searchHelp, searchGo);
+const curated = at(el('input', { type: 'checkbox', id: 'f-curated' }), 300, 170, 16, 16);
+const curatedLabel = el('label', { class: 'check', for: 'f-curated' }, curated, el('span', {}, 'curated only'));
 const filters = el('div', { class: 'filters' },
-  el('label', { class: 'check' }, at(el('input', { type: 'checkbox' }), 300, 170, 16, 16), 'curated'),
-  el('label', { class: 'check' }, at(el('input', { type: 'checkbox' }), 400, 170, 16, 16), 'mirrored'));
+  curatedLabel,
+  el('label', { class: 'check', for: 'f-mirrored' }, at(el('input', { type: 'checkbox', id: 'f-mirrored' }), 400, 170, 16, 16), el('span', {}, 'mirrored only')));
 const cards = el('ol', { class: 'cards' });
-for (let i = 0; i < 40; i += 1) cards.append(el('li', {}, at(el('a', { href: `#c/${i}`, class: 'card-link' }, `community ${i}`), 300, 220 + 60 * i, 400, 24)));
+for (let i = 0; i < 40; i += 1) {
+  const link = at(el('a', { href: `#c/${i}`, class: 'card-link' }, `community ${i}`), 300, 220 + 60 * i, 400, 24);
+  cards.append(el('li', { class: 'card' }, el('h3', { class: 'card-title' }, link)));
+}
 viewSearch.append(searchForm, filters, cards);
 
 /** A community page's actions (copy, Markdown that needs the key, Print), drawn anew. */
@@ -117,7 +128,7 @@ const spot = (x) => {
 };
 const lastFocus = () => env.focusLog[env.focusLog.length - 1] || null;
 const scrolled = (x) => env.scrolls.filter((s) => s.el === x).map((s) => s.options);
-const NO_HOME = 'a, button, label, summary, details, form, select, svg, [role], [aria-live]';
+const NO_HOME = 'a, button, label, h1, h2, h3, h4, h5, h6, summary, details, form, select, svg, [role], [aria-live]';
 const said = (title, text) => `${title}. ${text}`;
 const TAB_TEXT = `${t('frame.noTab')} ${t('frame.openOwn')}`;
 const PRINT_TEXT = `${t('frame.noPrint')} ${t('frame.openOwn')}`;
@@ -498,6 +509,93 @@ await fresh();
   await env.advance(100);
   const n = note();
   check('the reader on a mark of a drawing: the message right after the drawing', n && [n.getAttribute('role'), n.parentElement === chart, n.previousSibling === drawing], ['status', true, true]);
+}
+
+// the reader on the summary of a chart's table (a <details>, closed until it is opened): the message goes after the
+// <details>, not into it after its summary, where a closed one hides it
+await fresh();
+{
+  show('page');
+  const { md } = communityView();
+  const toggle = at(el('summary', {}, 'Table'), 100, 600, 80, 24);
+  const table = el('details', { class: 'table-view' }, toggle);
+  const figure = el('figure', { class: 'chart' }, table);
+  viewPage.append(figure);
+  toggle.focus();
+  ui.frameRefused('tab', location.href, md);
+  await env.advance(100);
+  const n = note();
+  check('the reader on the summary of a <details>: the message right after the <details>', n && [n.getAttribute('role'), n.parentElement === figure, n.previousSibling === table], ['status', true, true]);
+}
+
+/**
+ * The reader clicked "Markdown" (it needs the key) on a community page and is on `on`, in the view `view`, when the
+ * document comes 9 s after the click: the message that offers it.  `pageFocus`: whether the page has the focus then
+ * (it has none while the reader is in the notebook around the frame).
+ */
+async function lateDocument(view, on, { pageFocus = true } = {}) {
+  await fresh();
+  show('page');
+  const { md } = communityView();
+  env.answer = () => new Promise((done) => setTimeout(() => done(answer(200, '# Commas')), 9000));
+  md.focus();
+  click(md);
+  await env.advance(2000);
+  show(view);
+  on.focus();
+  env.hasFocus = pageFocus;
+  await env.advance(7100);
+  return note();
+}
+
+// Back on the list, the page gives the focus to the card of the community the reader came from (app.js): the
+// message goes after the card's heading, not into it, where it would be part of the heading's name (by which a
+// screen reader lists the headings of the page)
+{
+  const card = cards.children[3];
+  const [title] = card.children;
+  const link = title.firstChild;
+  const n = await lateDocument('search', link);
+  check("the reader on a card link: a status right after the card's heading, the next Tab", n && [n.getAttribute('role'), n.parentElement === card, n.previousSibling === title, env.tabsTo(link, n)], ['status', true, true, 1]);
+  check("the reader on a card link: the heading's text is the community's name alone", title.textContent, 'community 3');
+}
+
+// the reader on a filter's box: the message goes after the box's label, not into it, where it would be the box's
+// name and a click on its text would toggle the box (the list would search anew)
+{
+  const n = await lateDocument('search', curated);
+  check('the reader on a checkbox: a status right after its label, the next Tab', n && [n.getAttribute('role'), n.previousSibling === curatedLabel, n.parentElement.closest(NO_HOME), env.tabsTo(curated, n)], ['status', true, null, 1]);
+  check("the reader on a checkbox: its label's text is the box's name alone", curatedLabel.textContent, 'curated only');
+}
+
+// the reader on the button of the footer's mirror panel, a live region: the message goes after the panel, not into
+// it, where the panel would read it out again and take it away when it is drawn anew
+{
+  const n = await lateDocument('search', mirrorAll);
+  check('the reader on a button of a live region: a status right after the region, the next Tab', n && [n.getAttribute('role'), n.previousSibling === mirrorPanel, n.parentElement.closest(NO_HOME), env.tabsTo(mirrorAll, n)], ['status', true, null, 1]);
+}
+
+// the page changed and gave the focus to <main> (no control: a box that holds the page's controls), and the reader
+// is in the notebook around the frame: a status at the start of <main>, not after it, behind all of the page
+{
+  const n = await lateDocument('search', main, { pageFocus: false });
+  check('<main> with the focus, the page without it: a status first in <main>, the next Tab', n && [n.getAttribute('role'), main.firstChild === n, env.tabsTo(main, n)], ['status', true, 1]);
+}
+
+// a link of the search's help, a popover right after its button in the search form: the message goes after every
+// container around the link, after the form too, not only after the popover (in the form, Enter in its address
+// field would search)
+await fresh();
+{
+  show('search');
+  const llms = at(el('a', { href: 'llms.txt', target: '_blank' }, 'llms.txt'), 600, 170, 80, 24);
+  const pop = ui.popover(searchHelp, (panel) => panel.append(llms), { label: 'Search help' });
+  click(searchHelp);
+  check('a link of the search help: in a popover in the search form, with the focus', [searchForm.contains(llms), doc.activeElement === llms], [true, true]);
+  ui.openTab('http://127.0.0.1:8000/llms.txt', { address: location.href, anchor: llms });
+  await env.advance(400);
+  const n = note();
+  check('a link of the search help: the message takes the focus and stays after the search form as the popover closes', n && [n.getAttribute('role'), pop.isOpen(), n.isConnected, n.previousSibling === searchForm, n.parentElement.closest(NO_HOME)], ['alertdialog', false, true, true, null]);
 }
 
 // ------------------------------------------------------------------ short messages at a control
