@@ -573,9 +573,11 @@ function inSight(x, part) {
  * take the message's text: a card's title in the list), a form (Enter in the message's address field would send
  * it), a <details> (closed, it hides what follows its summary), a select, a drawing (SVG: a box of HTML in it is
  * not drawn), anything with a role of its own (a group of radio buttons, the search form, a popover, which goes
- * when the focus leaves it) and a live region (drawn anew as it changes, and read out with the message in it).
+ * when the focus leaves it), a live region (drawn anew as it changes, and read out with the message in it) and the
+ * search field's description (the examples under it, its aria-describedby: the description would take the
+ * message's title).
  */
-const NO_HOME = 'a, button, label, h1, h2, h3, h4, h5, h6, summary, details, form, select, svg, [role], [aria-live]';
+const NO_HOME = 'a, button, label, h1, h2, h3, h4, h5, h6, summary, details, form, select, svg, [role], [aria-live], .search-hint';
 
 /**
  * Where a message that stays goes in the page (stickyNote): right after where the reader is (`opener`, the element
@@ -629,7 +631,8 @@ let notesAsked = 0; // messages asked for (stickyNote): one still waiting for wi
  * (withSeenPart): neither the frame nor the window scrolls for it, and where none of the frame is in sight, it
  * waits at the top of the frame's view; where the window shows only the frame's end, it ends 8 px above the
  * frame's lower edge.  A message at a control scrolls into view by the least it takes.  In the page it comes right
- * after where the reader is (homeOf: next for Tab and for a screen reader), shown in the top layer.  `focus`, one
+ * after where the reader is (homeOf: next for Tab and for a screen reader), shown in the top layer; where the page
+ * draws that place anew (a new search, back to the list), it shows anew, where the reader is then.  `focus`, one
  * of `row`, takes the focus where the reader's keys go nowhere else and the message is wholly in sight
  * (takesFocus): it is then an alert dialog, not modal, and when it closes the focus goes back to where it was (to
  * a popover's button when the popover closed meanwhile, as a popover does when the focus leaves it).  Where the
@@ -668,13 +671,18 @@ function showNote({ title, text, row, focus, anchor }, part) {
     if (!at) placeTop(el, dialog, part);
     else if (at.isConnected) placeAt(el, at, part);
   };
-  // The page may draw the box the message is in anew (a list that searched anew): it goes to where the reader is
-  // then.  (In a dialog it goes with the dialog.)
+  // The page may draw the box the message is in anew (a list that searched anew, the list again after a
+  // community): the message shows anew where the reader is then, a frame later, once the page has given the focus
+  // back (app.js: to the card of the community), unless a later message was asked for meanwhile (stickyNote).  (In
+  // a dialog it goes with the dialog.)
+  const asked = notesAsked;
   const keep = inPage && !dialog && typeof MutationObserver === 'function'
     ? new MutationObserver(() => {
       if (el.isConnected || closeNote !== close) return;
-      showInPage(el, document.activeElement, null);
-      place();
+      close();
+      requestAnimationFrame(() => {
+        if (asked === notesAsked) stickyNote({ title, text, row, focus, anchor });
+      });
     })
     : null;
   const close = () => {

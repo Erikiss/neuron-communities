@@ -2,7 +2,8 @@
 // what they import) to run their code as they do in a frame of a notebook, with everything the browser would say
 // set by the checks instead: where each box is (getBoundingClientRect), which part of the frame the window shows
 // (IntersectionObserver), whether the page has the focus or is hidden, what window.open and window.print do, what
-// the server answers (fetch) and what time it is (setTimeout and performance.now run on a clock the checks move).
+// the server answers (fetch) and what time it is (setTimeout, requestAnimationFrame and performance.now run on a
+// clock the checks move).
 // It is not a browser: no CSS, no layout.  A box the checks did not place has no size, except the messages of
 // ui.js, whose size the checks set (sizeOf) and whose place follows from the left and top that ui.js gives them.
 // Used by tests/web_ui_dom.mjs; not a check of its own.
@@ -1085,6 +1086,9 @@ export function installDom({ view = { width: 1240, height: 900 }, framed = true,
     clearTimeout: clear,
     setInterval: setIntervalStub,
     clearInterval: clear,
+    // the next frame the browser draws: 16 ms on the clock of the checks
+    requestAnimationFrame: (fn) => setTimeoutStub(() => fn(clock), 16),
+    cancelAnimationFrame: clear,
     IntersectionObserver: IntersectionObserverStub,
     MutationObserver: MutationObserverStub,
     Node,

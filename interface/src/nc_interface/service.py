@@ -1088,11 +1088,7 @@ class Communities:
         (:data:`LABEL_RE`): every agent that asks for the progress of mirror jobs reads it.  ``plan``: the
         plan :meth:`mirror_job_plan` just made for ``request``, which the job then mirrors (a second plan
         of ``sort:random`` without a seed would draw other communities than the first one shows)."""
-        if not LABEL_RE.fullmatch(label):
-            raise ValueError(
-                "label: at most 80 letters, digits, spaces and . : , / ( ) + # - on one line (agents that ask "
-                "for the progress of mirror jobs read it)"
-            )
+        check_label(label)
         if plan is None:
             plan = self.mirror_job_plan(request)
         return self.jobs.submit(plan, label or _label(request))
@@ -1159,6 +1155,15 @@ class Communities:
 
 #: What a mirror job's label may hold: one short line of plain characters.
 LABEL_RE = re.compile(r"[\w .:,/()+#-]{0,80}")
+
+
+def check_label(label: str) -> None:
+    """Refuse (ValueError) a mirror job's ``label`` that is not one short line (:data:`LABEL_RE`)."""
+    if not LABEL_RE.fullmatch(label):
+        raise ValueError(
+            "label: at most 80 letters, digits, spaces and . : , / ( ) + # - on one line (agents that ask "
+            "for the progress of mirror jobs read it)"
+        )
 
 
 def _label(request: MirrorRequest) -> str:

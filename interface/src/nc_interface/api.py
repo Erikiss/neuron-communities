@@ -48,7 +48,7 @@ from .catalog import NotFound
 from .config import Settings
 from .gate import Gate, redact_access_log
 from .glossary import llms_txt
-from .mirror import QueueFull
+from .mirror import MirrorPlan, QueueFull
 from .models import ClassInfo, CommunityDetail, CommunitySummary, as_gamma
 from .render import SECTIONS
 from .search import MAX_QUERY_CHARS, SearchQuery, SearchResponse
@@ -60,6 +60,7 @@ from .service import (
     NeuronReport,
     OverlapReport,
     SimilarHit,
+    check_label,
     storage_trouble,
 )
 from .upstream import STORAGE_TROUBLE, DamagedFile, NotMirrored, Refused, UpstreamBusy, UpstreamError
@@ -1092,6 +1093,18 @@ def create_app(
     def mirror_status() -> dict[str, Any]:
         return nc.mirror_status()
 
+    def _with_notes(out: dict[str, Any], request: MirrorRequest, plan: MirrorPlan) -> dict[str, Any]:
+        """``out`` (a plan's numbers, or the job of a plan) with what qualifies the plan of ``request``: the
+        ``notes`` of a query's hits and the requested ids that name no community of this release."""
+        if plan.notes:
+            out["notes"] = plan.notes
+        unknown = nc.unknown_ids(request)
+        if unknown:  # left out of the plan: named rather than planned away without a word
+            out["not_in_release"] = unknown[:MAX_UNKNOWN]
+            if len(unknown) > MAX_UNKNOWN:  # the same shape as MCP's mirror_communities, which names fewer
+                out["not_in_release_more"] = len(unknown) - MAX_UNKNOWN
+        return out
+
     @app.post(
         "/api/v1/mirror/plan",
         tags=["mirror"],
@@ -1109,15 +1122,7 @@ def create_app(
     def mirror_plan(request: MirrorRequest) -> dict[str, Any]:
         # The refusals of a job (switched off, offline, too large: 403) come from the same place.
         plan = nc.mirror_job_plan(request)
-        out: dict[str, Any] = {"estimate": plan.estimate(), "sample": plan.communities[:20]}
-        if plan.notes:
-            out["notes"] = plan.notes
-        unknown = nc.unknown_ids(request)
-        if unknown:  # left out of the plan: named rather than planned away without a word
-            out["not_in_release"] = unknown[:MAX_UNKNOWN]
-            if len(unknown) > MAX_UNKNOWN:  # the same shape as MCP's mirror_communities, which names fewer
-                out["not_in_release_more"] = len(unknown) - MAX_UNKNOWN
-        return out
+        return _with_notes({"estimate": plan.estimate(), "sample": plan.communities[:20]}, request, plan)
 
     @app.post(
         "/api/v1/mirror",
@@ -1125,7 +1130,12 @@ def create_app(
         dependencies=[api, _known("label")],
         responses={**_errors(413), **DATA},
         summary="Start downloading detail files in the background",
-        description=f"Answers 429 when too many jobs are waiting already. {MIRROR_LIMIT}",
+        description="The answer: the job (as `GET /api/v1/mirror/jobs/{job_id}` shows it), which fetches "
+        "what this request's plan lacks, with the `notes` and `not_in_release` of that plan as "
+        "`POST /api/v1/mirror/plan` gives them (for a `query`: a neuron filter or in:prompts sees only the "
+        "communities whose detail files are mirrored, so such a plan holds only those; sort:random names the "
+        "seed it drew, with which the query selects the same communities again). Answers 429 when too many "
+        f"jobs are waiting already. {MIRROR_LIMIT}",
     )
     def mirror_start(
         request: MirrorRequest,
@@ -1138,8 +1148,12 @@ def create_app(
             ),
         ] = "",
     ) -> dict[str, Any]:
-        # Switched off, offline, too large: 403; too many jobs waiting: 429; a bad request: 400 (handlers).
-        return nc.mirror_in_background(request, label).as_dict()
+        # A bad label: 400 before any refusal; switched off, offline, too large: 403; too many jobs
+        # waiting: 429; a bad request: 400 (handlers).  Planned once: the answer's notes are those of the
+        # plan the job was given (a second plan of sort:random without a seed would draw other communities).
+        check_label(label)
+        plan = nc.mirror_job_plan(request)
+        return _with_notes(nc.mirror_in_background(request, label, plan=plan).as_dict(), request, plan)
 
     @app.get(
         "/api/v1/mirror/jobs",

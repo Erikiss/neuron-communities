@@ -6,18 +6,19 @@
 // wholly in the frame), whether it takes the focus (from the reader still at that control or on none, and only
 // while the page has the focus and the message is wholly in sight) and without scrolling, where it goes in the
 // page (right after the reader's control, so the next Tab reaches it, and out of every container around it that
-// it must not go into: a heading, a label, a form, a group, a popover, a <details>, a live region, a drawing; at
-// the start of <main> where that has the focus), that a message that takes no focus is said by a live region that
-// was on the page before it (#announce, which index.html has, or the one of the open dialog), that the page puts
-// it where the reader is again when it draws its place anew, that it waits for an open modal dialog and gives the
-// focus back to a popover's button, how long the page waits for the part of the frame in sight (SEEN_WAIT,
-// counted only while the page is shown), when a tab counts as opened (openTab), how long a click lets a document
-// that needs the key open a tab (keyedLink), printing in a frame, and where a short message about a control shows
-// (at it while it is in sight, below or above it within the part in sight).  And js/community.js: a page that
-// offers to mirror a community reads the server's policy anew before it does (after a detail file that is not
-// mirrored or could not be stored) and after the server refused a job (403), so that its button is disabled where
-// the server runs no job.  tests/test_web_ui.py runs this on the page and on copies with a wrong edit each, which
-// it must refuse.
+// it must not go into: a heading, a label, a form, a group, a popover, a <details>, a live region, a drawing, the
+// search field's description; at the start of <main> where that has the focus), that a message that takes no focus
+// is said by a live region that was on the page before it (#announce, which index.html has, or the one of the open
+// dialog), that the page shows it anew where the reader is when it draws its place anew (a new search, back to the
+// list, another community: a frame later, once the page has given the focus back), unless a later message was
+// asked for meanwhile, that it waits for an open modal dialog and gives the focus back to a popover's button, how
+// long the page waits for the part of the frame in sight (SEEN_WAIT, counted only while the page is shown), when a
+// tab counts as opened (openTab), how long a click lets a document that needs the key open a tab (keyedLink),
+// printing in a frame, and where a short message about a control shows (at it while it is in sight, below or
+// above it within the part in sight).  And js/community.js: a page that offers to mirror a community reads the
+// server's policy anew before it does (after a detail file that is not mirrored or could not be stored) and after
+// the server refused a job (403), so that its button is disabled where the server runs no job.
+// tests/test_web_ui.py runs this on the page and on copies with a wrong edit each, which it must refuse.
 //
 //   node tests/web_ui_dom.mjs [WEB_DIR]    (default: src/nc_interface/web)
 
@@ -87,23 +88,32 @@ check('index.html has an empty live region #announce from the start', !!announce
 const announcer = el('div', { id: 'announce', class: 'sr-only', 'aria-live': 'polite', 'aria-atomic': 'true' });
 doc.body.append(announcer);
 
-// the search view (js/search.js): the search form (role=search), two filters (each box in its label), a list of 40
-// communities (each card's link in the card's heading)
-const q = at(el('input', { type: 'search', id: 'q', class: 'input' }), 300, 120, 500, 36);
+// the search view (js/search.js): the search form (role=search), the examples under it (the search field's
+// description), two filters (each box in its label), a list of 40 communities (each card's link in the card's
+// heading)
+const q = at(el('input', { type: 'search', id: 'q', class: 'input', 'aria-describedby': 'q-hint' }), 300, 120, 500, 36);
 const searchHelp = at(el('button', { type: 'button', class: 'iconbtn' }, '?'), 810, 120, 36, 36);
 const searchGo = at(el('button', { type: 'submit', class: 'btn' }, 'Search'), 850, 120, 80, 36);
 const searchForm = el('form', { class: 'searchbar', role: 'search' }, el('label', { class: 'sr-only', for: 'q' }, 'Search'), q, el('kbd', {}, '/'), searchHelp, searchGo);
-const curated = at(el('input', { type: 'checkbox', id: 'f-curated' }), 300, 170, 16, 16);
+const example = at(el('button', { type: 'button', class: 'code-btn' }, 'plural'), 380, 160, 60, 20);
+const hint = el('p', { id: 'q-hint', class: 'search-hint' }, 'Examples: ', example, ' ',
+  at(el('button', { type: 'button', class: 'code-btn' }, 'class:grammar'), 450, 160, 110, 20));
+const curated = at(el('input', { type: 'checkbox', id: 'f-curated' }), 300, 190, 16, 16);
 const curatedLabel = el('label', { class: 'check', for: 'f-curated' }, curated, el('span', {}, 'curated only'));
 const filters = el('div', { class: 'filters' },
   curatedLabel,
-  el('label', { class: 'check', for: 'f-mirrored' }, at(el('input', { type: 'checkbox', id: 'f-mirrored' }), 400, 170, 16, 16), el('span', {}, 'mirrored only')));
+  el('label', { class: 'check', for: 'f-mirrored' }, at(el('input', { type: 'checkbox', id: 'f-mirrored' }), 400, 190, 16, 16), el('span', {}, 'mirrored only')));
 const cards = el('ol', { class: 'cards' });
-for (let i = 0; i < 40; i += 1) {
-  const link = at(el('a', { href: `#c/${i}`, class: 'card-link' }, `community ${i}`), 300, 220 + 60 * i, 400, 24);
-  cards.append(el('li', { class: 'card' }, el('h3', { class: 'card-title' }, link)));
+/** The list's cards, drawn anew (as js/search.js does when a search answers). */
+function drawCards() {
+  while (cards.firstChild) cards.removeChild(cards.firstChild);
+  for (let i = 0; i < 40; i += 1) {
+    const link = at(el('a', { href: `#c/${i}`, class: 'card-link' }, `community ${i}`), 300, 220 + 60 * i, 400, 24);
+    cards.append(el('li', { class: 'card' }, el('h3', { class: 'card-title' }, link)));
+  }
 }
-viewSearch.append(searchForm, filters, cards);
+drawCards();
+viewSearch.append(searchForm, hint, filters, cards);
 
 /** A community page's actions (copy, Markdown that needs the key, Print), drawn anew. */
 function communityView() {
@@ -128,7 +138,7 @@ const spot = (x) => {
 };
 const lastFocus = () => env.focusLog[env.focusLog.length - 1] || null;
 const scrolled = (x) => env.scrolls.filter((s) => s.el === x).map((s) => s.options);
-const NO_HOME = 'a, button, label, h1, h2, h3, h4, h5, h6, summary, details, form, select, svg, [role], [aria-live]';
+const NO_HOME = 'a, button, label, h1, h2, h3, h4, h5, h6, summary, details, form, select, svg, [role], [aria-live], .search-hint';
 const said = (title, text) => `${title}. ${text}`;
 const TAB_TEXT = `${t('frame.noTab')} ${t('frame.openOwn')}`;
 const PRINT_TEXT = `${t('frame.noPrint')} ${t('frame.openOwn')}`;
@@ -471,7 +481,8 @@ await fresh();
   }
 }
 
-// the page draws the box the message is in anew (the language changed): the message goes to where the reader is
+// the page draws the box the message is in anew (the language changed): the message shows anew where the reader
+// is, a frame later
 await fresh();
 {
   show('page');
@@ -486,8 +497,11 @@ await fresh();
   if (n) {
     langDe.focus();
     communityView(); // what the language button does: the page is drawn anew
-    await env.advance(10);
-    check('drawn anew: the message is in the page again, after the language buttons', [n.isConnected, n.matches(':popover-open'), n.previousSibling === langGroup], [true, true, true]);
+    await env.advance(100);
+    const m = note();
+    check('drawn anew: the message is in the page again, after the language buttons, shown at them, a status',
+      m && [m.isConnected, m.matches(':popover-open'), m.previousSibling === langGroup, spot(m), m.getAttribute('role'), doc.activeElement === langDe],
+      [true, true, true, { left: 800, top: 58 }, 'status', true]);
   }
 }
 
@@ -596,6 +610,89 @@ await fresh();
   await env.advance(400);
   const n = note();
   check('a link of the search help: the message takes the focus and stays after the search form as the popover closes', n && [n.getAttribute('role'), pop.isOpen(), n.isConnected, n.previousSibling === searchForm, n.parentElement.closest(NO_HOME)], ['alertdialog', false, true, true, null]);
+}
+
+// the reader on an example under the search box (js/search.js: p#q-hint, the search field's description, its
+// aria-describedby): the message goes after the examples, not among them, where the search field's description
+// would take the message's title
+{
+  const n = await lateDocument('search', example);
+  check("the reader on an example of the search field's description: a status right after the examples, Tab reaches it after the other example",
+    n && [n.getAttribute('role'), n.previousSibling === hint, n.parentElement.closest(NO_HOME), env.tabsTo(example, n)], ['status', true, null, 2]);
+  check("the reader on an example: the search field's description is the examples alone", hint.textContent, 'Examples: plural class:grammar');
+}
+
+// ------------------------------------------------------------------ the page draws the place of a message anew
+// A message at a card link; the reader goes to the search field and the list searches anew (its cards drawn anew):
+// a frame later the message shows anew at the search field, right after the search form.
+{
+  const card = cards.children[5];
+  const n = await lateDocument('search', card.querySelector('a'));
+  check("a message at a card link: right after the card's heading", n && n.previousSibling === card.firstChild, true);
+  q.focus();
+  drawCards();
+  await env.advance(100);
+  const m = note();
+  check('a list that searched anew: the message shows anew at the search field, right after the search form, a status',
+    m && [m.isConnected, m.previousSibling === searchForm, spot(m), m.getAttribute('role'), doc.activeElement === q],
+    [true, true, { left: 300, top: 162 }, 'status', true]);
+}
+
+// A message that took the focus on a community page; back to the list (app.js): the page goes, the list shows, and
+// a frame later the link of the community's card has the focus.  The message shows anew right after the card's
+// heading, at it, as a status: once the page has given the focus back, in a frame and in a tab of its own (where
+// the part in sight is known at once).
+for (const framed of [true, false]) {
+  await fresh();
+  env.framed = framed;
+  const where = framed ? 'in a frame' : 'in a tab of its own';
+  show('page');
+  const { md } = communityView();
+  md.focus();
+  ui.openTab('blob:http://127.0.0.1:8000/doc', { address: location.href, anchor: md });
+  await env.advance(400);
+  const n = note();
+  check(`back to the list (${where}): first the message at the link, with the focus`, n && [n.getAttribute('role'), n.contains(doc.activeElement)], ['alertdialog', true]);
+  const link = cards.children[2].querySelector('a');
+  while (viewPage.firstChild) viewPage.removeChild(viewPage.firstChild);
+  show('search');
+  requestAnimationFrame(() => link.focus({ preventScroll: true })); // app.js (onRoute)
+  await env.advance(100);
+  const m = note();
+  check(`back to the list (${where}): the message shows anew right after the heading of the card with the focus, at it, a status, the next Tab`,
+    m && [m.getAttribute('role'), m.previousSibling === cards.children[2].firstChild, spot(m), doc.activeElement === link, env.tabsTo(link, m)],
+    ['status', true, { left: 300, top: 370 }, true, 1]);
+}
+
+// A message on a community page; the reader opens another community (app.js): the page is drawn anew and <main> has
+// the focus, no control.  The message shows anew first in <main>, at the top of the part in sight, and takes the
+// focus, as a message does where the reader's keys go nowhere else.
+await fresh();
+{
+  show('page');
+  const { md } = communityView();
+  md.focus();
+  ui.openTab('blob:http://127.0.0.1:8000/doc', { address: location.href, anchor: md });
+  await env.advance(400);
+  communityView();
+  main.focus({ preventScroll: true }); // app.js (onRoute)
+  await env.advance(100);
+  const m = note();
+  check('another community: the message shows anew first in <main>, at the top of the part in sight, and takes the focus',
+    m && [main.firstChild === m, spot(m), m.getAttribute('role'), m.contains(doc.activeElement)], [true, { left: 904, top: 8 }, 'alertdialog', true]);
+}
+
+// A later message, asked for while one waits to show anew: the later one shows, the old one not again.
+{
+  const n = await lateDocument('search', cards.children[4].querySelector('a'));
+  check('a later message: first the late document at a card link', !!n && n.textContent.includes(t('frame.openDoc')), true);
+  q.focus();
+  drawCards(); // the list searched anew: the message waits for the next frame
+  await env.advance(0);
+  ui.frameRefused('print', location.href, null);
+  await env.advance(100);
+  check('a later message asked for while one waits to show anew: the later one shows, the old one not again',
+    [...doc.querySelectorAll('.toast-sticky')].map((x) => x.textContent.includes(PRINT_TEXT)), [true]);
 }
 
 // ------------------------------------------------------------------ short messages at a control

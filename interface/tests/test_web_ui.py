@@ -13,12 +13,13 @@ to one of these passes every other test (the scripts parse and link either way, 
 only in a browser: a message at a control the reader scrolled away from, one in the frame's corner or at the top
 of a frame scrolled out of the window, a "no tab opened" over a tab that opened, none where none opened, one that
 takes the focus from the search the reader is typing or that Space would open out of sight, one at the end of
-the page, 50 Tabs away, one in a card's heading (part of its name) or in a box's label (a click on it toggles
-the box).  tests/web_ui.mjs checks the decisions as the pure functions of ui.js that the code calls;
-tests/web_ui_dom.mjs runs the code that calls them (ui.js, community.js) on a small DOM (tests/web_dom.mjs) with
-what the browser would say set by the checks.  Here both run on the page, and on copies of the page with one such
-edit each, which they must refuse.  Skipped where Node is missing or older than the page's scripts need
-(tests.conftest.NODE_MINIMUM).
+the page, 50 Tabs away, one in a card's heading (part of its name), in a box's label (a click on it toggles the
+box) or among the examples under the search box (part of the search field's description), one still drawn where
+the list was before it searched anew.  tests/web_ui.mjs checks the decisions as the pure functions of ui.js that
+the code calls; tests/web_ui_dom.mjs runs the code that calls them (ui.js, community.js) on a small DOM
+(tests/web_dom.mjs) with what the browser would say set by the checks.  Here both run on the page, and on copies of
+the page with one such edit each, which they must refuse.  Skipped where Node is missing or older than the page's
+scripts need (tests.conftest.NODE_MINIMUM).
 """
 
 from __future__ import annotations
@@ -405,9 +406,16 @@ def test_a_page_that_would_misplace_or_mistake_a_frame_message_is_refused(
         # ... or into a live region (the footer's mirror panel), which reads it out again and draws it away
         (
             "js/ui.js",
-            ", [role], [aria-live]'",
-            ", [role]'",
+            ", [role], [aria-live], .search-hint'",
+            ", [role], .search-hint'",
             "the reader on a button of a live region: a status right after the region",
+        ),
+        # ... or among the examples under the search box, the search field's description, which takes its title
+        (
+            "js/ui.js",
+            ", [aria-live], .search-hint'",
+            ", [aria-live]'",
+            "the reader on an example of the search field's description: a status right after the examples",
         ),
         # ... or into a <details> after its summary, where a closed one hides it
         (
@@ -443,6 +451,30 @@ def test_a_page_that_would_misplace_or_mistake_a_frame_message_is_refused(
             "keep?.observe(document.body, { childList: true, subtree: true });",
             "",
             "drawn anew: the message is in the page again",
+        ),
+        # ... or it goes into the page where the reader is, but stays drawn where its box was
+        (
+            "js/ui.js",
+            "close();\n      requestAnimationFrame(() => {\n"
+            "        if (asked === notesAsked) stickyNote({ title, text, row, focus, anchor });\n"
+            "      });",
+            "showInPage(el, document.activeElement, null);\n      place();",
+            "a list that searched anew: the message shows anew at the search field",
+        ),
+        # ... or it shows anew before the page has given the focus back (in a tab of its own, where the part in
+        # sight is known at once: in the corner, with the focus)
+        (
+            "js/ui.js",
+            "requestAnimationFrame(() => {",
+            "setTimeout(() => {",
+            "back to the list (in a tab of its own): the message shows anew right after the heading",
+        ),
+        # ... or it shows anew over a later message, which is lost
+        (
+            "js/ui.js",
+            "if (asked === notesAsked) stickyNote({ title, text, row, focus, anchor });",
+            "stickyNote({ title, text, row, focus, anchor });",
+            "a later message asked for while one waits to show anew: the later one shows",
         ),
         # a status comes with its text in a live region of its own, which a screen reader need not announce
         (
@@ -582,11 +614,15 @@ def test_a_page_that_would_misplace_or_mistake_a_frame_message_is_refused(
         "note-in-a-heading",
         "note-in-a-label",
         "note-in-a-live-region",
+        "note-in-the-description",
         "note-in-details",
         "note-in-the-innermost",
         "note-after-main",
         "note-not-top-layer",
         "note-not-kept",
+        "note-drawn-where-it-was",
+        "note-anew-at-once",
+        "note-anew-over-a-later-one",
         "status-not-said",
         "status-said-behind-dialog",
         "no-live-region",
