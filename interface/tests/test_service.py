@@ -18,7 +18,7 @@ from nc_interface.service import NO_DETAIL_FILE, Communities, MirrorRequest, Mir
 from nc_interface.upstream import PRESENT, UNKNOWN, DamagedFile, NotMirrored, UpstreamError
 
 from . import fakerelease as fr
-from .conftest import wait_for
+from .conftest import make_settings, wait_for
 
 BIG_FILE = f"communities/{fr.BIG}.json"
 
@@ -375,6 +375,40 @@ def test_a_plan_with_nothing_to_fetch_is_not_handed_an_unrelated_job(nc, release
     gate.set()
     wait_for(lambda: nothing.state == "done" and running.state == "done", what="both jobs")
     assert nothing.report.fetched == 0 and running.report.fetched == 1
+
+
+def test_a_job_that_fetches_the_files_no_more_is_not_handed_back(router, release, data_dir):
+    # Before: a request whose files a running job had planned got that job even while it was being cancelled
+    # (it stays "running" until its downloads end) or after it had given up one of them: the request was never
+    # acted on, its files stayed missing, and the answer named the other job.
+    with Communities(make_settings(data_dir, max_concurrency=1)) as nc:  # one file after the other
+        nc.catalog  # noqa: B018 - index.json first: the jobs plan detail files only
+        gate = release.hold(BIG_FILE)
+        cancelled = nc.mirror_in_background(MirrorRequest(ids=[fr.BIG, fr.INNER]))
+        wait_for(lambda: release.count(BIG_FILE) == 1, what="the first download")
+        assert nc.jobs.cancel(cancelled.id) is True and cancelled.state == "running"
+        inner = nc.mirror_in_background(MirrorRequest(ids=[fr.INNER]), label="inner")
+        assert inner is not cancelled and inner.label == "inner"
+        gate.set()
+        wait_for(lambda: inner.state == "done", what="the job of its own")
+        assert cancelled.state == "cancelled" and nc.is_mirrored(fr.INNER)
+
+        capitals, founded = f"communities/{fr.CAPITALS}.json", f"communities/{fr.FOUNDED}.json"
+        release.fail(capitals, 500, 500, 500)  # every attempt of one run (max_retries 2)
+        gate = release.hold(founded)
+        failing = nc.mirror_in_background(MirrorRequest(ids=[fr.CAPITALS, fr.FOUNDED]))
+        wait_for(lambda: failing.report.failed == 1 and release.count(founded) == 1, what="the failed file")
+        retry = nc.mirror_in_background(MirrorRequest(ids=[fr.CAPITALS]), label="retry")
+        assert retry is not failing and retry.label == "retry"
+        gate.set()
+        wait_for(lambda: retry.state == "done", what="the retry")
+        assert failing.state == "done" and nc.is_mirrored(fr.CAPITALS) and release.count(capitals) == 4
+
+        gate = release.hold(f"communities/{fr.CASTLES}.json")  # still handed back: a job that fetches them
+        first = nc.mirror_in_background(MirrorRequest(ids=[fr.CASTLES, fr.CAFE]), label="first")
+        assert nc.mirror_in_background(MirrorRequest(ids=[fr.CAFE])) is first
+        gate.set()
+        wait_for(lambda: first.state == "done" and nc.is_mirrored(fr.CAFE), what="the shared job")
 
 
 def test_what_a_cancelled_job_fetched_is_indexed(nc, release):

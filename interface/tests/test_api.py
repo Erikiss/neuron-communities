@@ -719,7 +719,8 @@ def test_a_mirror_job_answer_says_what_its_plan_says(client, nc, monkeypatch):
     # Before: the answer was the job alone.  On a partial mirror a job by a neuron filter or in:prompts said
     # "0 communities, nothing to fetch" without the note that such a search sees only the mirrored
     # communities, ids that name no community were left out without a word, and a job of sort:random never
-    # named the seed it drew (so neither which communities it held).
+    # named the seed it drew.  Nor did any answer name the communities a job held: after lacks:detail, whose
+    # hits the job itself changes, not even the seed selects them again (the answer's sample names them).
     def finished(answer):  # the job an answer names, once it has ended
         job = nc.jobs.get(answer["id"])
         wait_for(lambda: job.state == "done", what="the mirror job")
@@ -741,8 +742,12 @@ def test_a_mirror_job_answer_says_what_its_plan_says(client, nc, monkeypatch):
     assert started.get("notes") == ["random order, seed 1; add seed:1 to the query to repeat this order"]
     repeated = client.post("/api/v1/mirror/plan", json={"query": "sort:random seed:1", "top": 3}).json()
     assert finished(started).plan.communities == repeated["sample"] and len(repeated["sample"]) == 3
+    assert started.get("sample") == repeated["sample"]
+    started = client.post("/api/v1/mirror", json={"query": "lacks:detail sort:random", "top": 3}).json()
+    held = finished(started).plan.communities
+    assert started.get("sample") == held and len(held) == 3
     described = client.get("/openapi.json").json()["paths"]["/api/v1/mirror"]["post"]["description"]
-    assert "`notes`" in described and "`not_in_release`" in described
+    assert all(f"`{key}`" in described for key in ("sample", "notes", "not_in_release"))
 
 
 def test_mirror_jobs_are_refused_with_the_right_status(app_client, nc, release):

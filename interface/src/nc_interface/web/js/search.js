@@ -350,8 +350,14 @@ export function createSearchView({ getInfo }) {
 
   // ------------------------------------------------------------------ rendering
 
-  /** The cards, count, notes and paging of the results on screen (again after a language switch). */
+  /**
+   * The cards, count, notes and paging of the results on screen (again after a language switch).  The focus on a
+   * card (back from a community while the list searched anew, a refresh after a mirror job) stays in the list: on
+   * that community's card where the list has it again, else on the first card, not on the page itself.
+   */
   function renderList() {
+    const on = list.contains(document.activeElement) ? document.activeElement.closest('li.card') : null;
+    const id = on?.querySelector('a.card-link')?.dataset.id;
     clear(list);
     shown = 0;
     clear(status);
@@ -360,6 +366,10 @@ export function createSearchView({ getInfo }) {
     renderNotes(notes);
     renderMore();
     if (!hitsShown.length) renderEmpty();
+    if (on) {
+      const links = [...list.querySelectorAll('a.card-link')];
+      (links.find((a) => a.dataset.id === id) || links[0])?.focus({ preventScroll: true });
+    }
   }
 
   function renderCount() {

@@ -438,6 +438,21 @@ def test_trouble_with_the_data_directory_is_one_line_not_a_traceback(cli, monkey
     assert "Traceback" not in result.output
 
 
+def test_a_mirror_names_the_ids_that_are_no_community_of_the_release(cli, release):
+    # Before: they were left out without a word (as REST and MCP name them in not_in_release): a typo such as
+    # 30101 for 300101 read as mirrored ("0 to fetch", "nothing to download").
+    dry = cli("mirror", "999999", "30101", fr.BIG, "--dry-run")
+    assert dry.exit_code == 0 and "1 communities · 2 files" in dry.stdout
+    assert "not in this release: 999999, 30101 (no such community)" in " ".join(dry.stderr.split())
+    only = cli("mirror", "30101", "[/x]")  # markup in an id is shown as typed, not read
+    assert only.exit_code == 0 and "nothing to download" in only.stdout
+    assert "not in this release: 30101, [/x] (no such community)" in " ".join(only.stderr.split())
+    many = cli("mirror", *(str(900_000 + i) for i in range(25)), "--dry-run")
+    assert "900019 and 5 more (no such community)" in " ".join(many.stderr.split())
+    assert "not in this release" not in cli("mirror", fr.BIG, "--dry-run").stderr
+    assert release.count(f"communities/{fr.BIG}.json") == 0
+
+
 def test_a_mirror_where_nothing_works_fails(cli, release):
     cli("info")  # index.json first
     release.fail(f"communities/{fr.BIG}.json", 500, 500, 500)

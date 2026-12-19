@@ -1252,6 +1252,19 @@ def test_mirror_by_a_query_says_what_its_hits_cover(nc, release, capsys):
     assert again.estimate()["files_to_fetch"] == 0  # the seed it named repeats what it mirrored
 
 
+def test_mirror_names_the_ids_that_are_no_community_of_the_release(nc, release, capsys):
+    # Before: they were left out without a word (REST, MCP and the command line name them): a typo such as 30101
+    # for 300101 read as mirrored.
+    report = notebook.mirror(MirrorRequest(ids=[fr.BIG, "30101", "999999"]), nc=nc, progress=False)
+    lines = capsys.readouterr().out.splitlines()
+    assert report.fetched == 1 and lines[0].startswith("1 Communities · ")
+    assert lines[1] == "Hinweis · note: not in this release: 30101, 999999 (no such community)"
+    notebook.mirror(MirrorRequest(ids=[str(900_000 + i) for i in range(25)]), nc=nc)
+    assert "900019 and 5 more (no such community)" in capsys.readouterr().out
+    notebook.mirror(MirrorRequest(ids=[fr.BIG]), nc=nc)
+    assert "not in this release" not in capsys.readouterr().out
+
+
 def test_export_csv_ndjson_and_markdown(mirrored, tmp_path):
     every = notebook.export("", tmp_path / "all.csv", nc=mirrored)
     assert every == (tmp_path / "all.csv", len(fr.COMMUNITIES))

@@ -1198,7 +1198,8 @@ def build_server(nc: Communities) -> MCPServer:
         With download=false (default) only the size is reported. download=true queues the download on the
         server if it permits that (a server whose mirror jobs are switched off, that is offline or whose data
         directory is read-only refuses it, and download=false says so in `note`); check progress with
-        mirror_progress. A job may cover at most
+        mirror_progress. A queued or running job that already fetches every file the plan lacks is named in
+        `download` (its own id, label and counts) instead of a new one. A job may cover at most
         NC_MAX_MIRROR_COMMUNITIES communities (default 200); a larger request is refused: a full mirror of the
         release is the operator's decision (command line) and needs Goodfire's consent.
         Ids that name no community of this release are listed in `not_in_release` (at most 20;

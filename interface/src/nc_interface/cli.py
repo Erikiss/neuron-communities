@@ -1159,6 +1159,9 @@ def mirror(
             f"{est['files_present']:,} already mirrored, [bold]{est['files_to_fetch']:,}[/bold] to fetch "
             f"(about {est['estimated_download_bytes'] / 1e6:,.1f} MB download)"
         )
+        unknown = nc.unknown_ids(request)
+        if unknown:  # left out of the plan: named, as API and MCP name them (a typo would read as mirrored)
+            err.print(f"[yellow]not in this release:[/yellow] {_esc(_ids_text(unknown))} (no such community)")
         for note in plan.notes:  # the hits of --query: a neuron filter sees only the mirrored communities
             err.print(f"[yellow]note:[/yellow] {_esc(note)}")
         if dry_run:

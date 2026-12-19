@@ -1229,6 +1229,10 @@ def mirror(request: MirrorRequest, *, nc: Communities | None = None, progress: b
         f"{est['communities']:,} Communities · {est['files_present']:,} schon da · already here · "
         f"{est['files_to_fetch']:,} zu laden · to fetch (≈ {est['estimated_download_bytes'] / 1e6:,.1f} MB)"
     )
+    unknown = nc.unknown_ids(request)
+    if unknown:  # left out of the plan: named, as API and MCP name them (a typo would read as mirrored)
+        more = f" and {len(unknown) - 20:,} more" if len(unknown) > 20 else ""
+        print(f"Hinweis · note: not in this release: {', '.join(unknown[:20])}{more} (no such community)")
     for note in plan.notes:  # a query's hits: only the mirrored communities (a neuron filter), the seed drawn
         print(f"Hinweis · note: {note}")
     if est["files_to_fetch"] == 0:
