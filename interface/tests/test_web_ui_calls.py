@@ -5,8 +5,9 @@ the page calls them.  Its own count took any text ``name(`` for a call, so a dec
 named in a comment (``// was keyedOpen(...)``) or in a message passed.  Here the calls are counted in the code
 alone, on the page and on copies of it whose only calls of a decision are in a comment or a string next to a
 function that decides nothing: still a page whose scripts parse, which must be refused.  What ui.js passes into
-a decision, and what it does with the answer, is not checked here (only a browser shows that).  Skipped where
-Node is missing or older than the page's scripts need (tests.conftest.NODE_MINIMUM).
+a decision, and what it does with the answer, is not checked here: tests/web_ui_dom.mjs runs that code on a small
+DOM (tests/test_web_ui.py).  Skipped where Node is missing or older than the page's scripts need
+(tests.conftest.NODE_MINIMUM).
 """
 
 from __future__ import annotations

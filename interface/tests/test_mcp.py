@@ -1001,6 +1001,44 @@ def test_a_read_only_directory_of_files_is_named_before_the_mirror_opens(
         files.chmod(0o755)
 
 
+def test_a_read_only_mirror_is_named_when_the_release_it_remembers_is_old(mirrored, settings, monkeypatch):
+    # Before: read_only_now() looked at the mirror of a release only while that release was known without
+    # asking: a server that discovers the current release (the default, docker-compose) and remembers one
+    # checked more than 24 hours ago (after a day down, or a release.json written by root that it cannot
+    # refresh) looked only at whether it may write the data directory, and its mirror tool said "at most 200
+    # communities per job" for as long as it ran, while files/ was read-only and every job was refused.
+    import time
+
+    from nc_interface import upstream
+    from nc_interface.config import Settings
+
+    mirrored.deep.save()
+    mirrored.close()
+    state = settings.data_dir / "release.json"
+    state.write_text(json.dumps({"release_url": fr.RELEASE_URL, "checked_at": time.time() - 48 * 3600}))
+    files = settings.data_dir / fr.RELEASE_ID / "files" / "communities"
+    access = upstream.os.access
+
+    def refused(path, mode, *args, **kwargs):  # files/ is read-only, the data directory is not
+        return False if mode & os.W_OK and os.fspath(path) == os.fspath(files) else access(path, mode)
+
+    monkeypatch.setattr(upstream.os, "access", refused)
+    online = Settings(
+        data_dir=settings.data_dir, requests_per_second=1000.0, max_retries=2, timeout_seconds=5.0
+    )
+    assert online.release_url is None and online.discover_release and not online.offline
+    with Communities(online) as service:
+        assert service.source._release_without_asking() is None  # it would ask upstream first
+        assert service.source.read_only_now() and service.source._store is None
+        with serve(service) as c:
+            described = {t["name"]: t["description"] for t in rpc(c, "tools/list")["result"]["tools"]}
+            text = " ".join(described["mirror_communities"].split())
+            assert text.endswith(
+                f"This server: at most {online.max_mirror_communities:,} communities per job; its data "
+                "directory is read-only, so it runs no mirror jobs."
+            ), text
+
+
 def test_compare_communities_names_what_was_not_compared(mcp):
     res = ok(mcp, "compare_communities", ids=[fr.BIG, fr.INNER, fr.PERCENT, "999999"])
     assert [c["id"] for c in res["communities"]] == [fr.BIG, fr.INNER] and res["shared_by_all"]

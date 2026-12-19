@@ -141,7 +141,14 @@ _CONTROL_TEXT = CONTROL_TEXT  # the same, but a description may have \t \n \r
 
 
 class BuildError(ValueError):
-    """The world cannot be compiled as asked; the message says why and what to do."""
+    """The world cannot be compiled as asked; the message says why and what to do.
+
+    ``kept``: where a release that was built but could not go into --out was kept aside, whole (the command
+    line prints the command that serves it on a line of its own, so that it can be copied)."""
+
+    def __init__(self, message: str, *, kept: Path | None = None) -> None:
+        super().__init__(message)
+        self.kept = kept
 
 
 Progress = Callable[[str, int, int], None]
@@ -1952,7 +1959,8 @@ def _write_release(
             f"{problem}; the release that was built is kept, checked and whole, in {kept}: serve it from there "
             f"({serve_command(kept)}), or put it into --out yourself: remove the previous release "
             f"from --out ({MANIFEST_FILE} first, then index.json and communities/), then move communities/ and "
-            f"index.json from {kept} into --out, and {MANIFEST_FILE} last; or build again"
+            f"index.json from {kept} into --out, and {MANIFEST_FILE} last; or build again",
+            kept=kept,
         )
     try:
         if out.exists():

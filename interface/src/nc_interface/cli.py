@@ -11,8 +11,10 @@ Goodfire's release.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import errno
+import io
 import json
 import os
 import re
@@ -41,7 +43,7 @@ from rich.text import Text
 
 from .catalog import NotFound
 from .config import Settings
-from .local import LOCAL_MIRROR_REFUSAL, serve_command
+from .local import LOCAL_MIRROR_REFUSAL, serve_command, serve_command_note
 from .models import TAU_LAYER, CommunitySummary, display_name, fmt_gamma
 from .render import terminal_safe
 from .search import SearchQuery
@@ -50,19 +52,145 @@ from .upstream import CommunitiesError, NotMirrored
 
 
 class _Cli(typer.Typer):
-    """The command line's app: after every command (``--help`` and a refusal too) it writes out what is still
-    in the buffer of the standard output, while it can still say how that went (:func:`_settle_stdout`)."""
+    """The command line's app.  Before a command it sets up the standard output so that every failure to write
+    it is seen (:func:`_prepare_stdout`) and reported as one red line (:class:`_OutputFailed`); after every
+    command (``--help`` and a refusal too) it writes out what is still in the buffers of the standard output
+    and error, while it can still say how that went (:func:`_settle_stdout`, :func:`_settle_stderr`)."""
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        stdout = sys.stdout
+        _prepare_stdout()
         try:
-            result = super().__call__(*args, **kwargs)
+            return self._run(*args, **kwargs)
+        finally:
+            sys.stdout = stdout  # a caller in the same process (a notebook) gets its own stream back
+
+    def _run(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            try:
+                result = super().__call__(*args, **kwargs)
+            except _OutputFailed as exc:
+                raise _output_failed(exc) from None
         except SystemExit as end:
-            if _settle_stdout() and not end.code:  # the command went well, its output did not
+            failed = _settle_stdout()
+            failed = _settle_stderr() or failed
+            if failed and not end.code:  # the command went well, its output did not
                 raise SystemExit(1) from None
             raise
-        if _settle_stdout():
+        failed = _settle_stdout()
+        if _settle_stderr() or failed:
             raise SystemExit(1)
         return result
+
+
+class _OutputFailed(Exception):
+    """A write into the standard output failed for another reason than a reader that is gone: a full disk, a
+    file size limit, a descriptor that is not open.  :class:`_Cli` reports it as one red line and status 1."""
+
+    def __init__(self, cause: OSError) -> None:
+        super().__init__(cause.strerror or _message(cause))
+        self.cause = cause
+
+
+class _Stdout:
+    """The standard output of a command (``sys.stdout``): a failure to write it raises :class:`_OutputFailed`
+    instead of an OSError, which would end in a traceback, as would Python's own flush at exit (status 120).
+    A reader that is gone (EPIPE) stays an OSError: typer ends a closed pipe quietly with status 1."""
+
+    def __init__(self, stream: Any) -> None:
+        self.stream = stream
+
+    def write(self, text: str) -> int:
+        try:
+            return int(self.stream.write(text))
+        except OSError as exc:
+            if exc.errno == errno.EPIPE:
+                raise
+            raise _OutputFailed(exc) from exc
+
+    def writelines(self, lines: Any) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        try:
+            self.stream.flush()
+        except OSError as exc:
+            if exc.errno == errno.EPIPE:
+                raise
+            raise _OutputFailed(exc) from exc
+
+    def __getattr__(self, name: str) -> Any:  # fileno, isatty, encoding, buffer ...: the stream's
+        return getattr(self.stream, name)
+
+
+class _NoStdout:
+    """The standard output of a command started without one (``>&-``: ``sys.stdout`` is None): every write fails
+    as a write into a descriptor that is not open does, so the command says so instead of printing into nothing
+    (rich) or failing with an AttributeError (``sys.stdout.write``)."""
+
+    encoding = "utf-8"
+    errors = "strict"
+    closed = False
+
+    def write(self, text: str) -> int:
+        raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+
+    def fileno(self) -> int:
+        raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return False
+
+
+def _no_stdout() -> bool:
+    """Whether this command was started without a standard output (``>&-``, see :class:`_NoStdout`)."""
+    return isinstance(getattr(sys.stdout, "stream", None), _NoStdout)
+
+
+def _utf8(encoding: str | None) -> bool:
+    try:
+        return codecs.lookup(encoding or "").name == "utf-8"
+    except LookupError:
+        return False
+
+
+def _prepare_stdout() -> None:
+    """Set up the standard output of a command line run (once):
+
+    - every write goes through :class:`_Stdout`, which reports a failure as one red line;
+    - started with ``>&-`` it is :class:`_NoStdout`;
+    - with PYTHONUNBUFFERED (``python -u``, which the container image sets) Python writes the text straight to
+      the descriptor and drops what a short write leaves (a disk that fills up, a file size limit): the text
+      then goes through a buffer, which writes all of it or fails (each line at once, as before);
+    - in another encoding than UTF-8 (PYTHONIOENCODING, a locale, Windows) a file gets UTF-8, as ``export >
+      FILE`` does, and a terminal or a pipe keeps its encoding with ``\\u`` escapes for what it cannot hold
+      (JSON: :func:`_json_out`) instead of stopping with a UnicodeEncodeError.
+    """
+    stream = sys.stdout
+    if isinstance(stream, _Stdout):
+        return
+    if stream is None:
+        sys.stdout = _Stdout(_NoStdout())  # type: ignore[assignment]
+        return
+    if isinstance(stream, io.TextIOWrapper):
+        encoding, errors = stream.encoding, stream.errors
+        if not _utf8(encoding):
+            if _regular_file(stream):
+                encoding = "utf-8"
+            else:
+                errors = "backslashreplace"
+        if type(stream.buffer) is io.FileIO:  # unbuffered: nothing between the text and the descriptor
+            raw = io.FileIO(stream.fileno(), "w", closefd=False)
+            stream = io.TextIOWrapper(
+                io.BufferedWriter(raw), encoding=encoding, errors=errors, newline="\n", line_buffering=True
+            )
+        elif (encoding, errors) != (stream.encoding, stream.errors):
+            stream.reconfigure(encoding=encoding, errors=errors)
+    sys.stdout = _Stdout(stream)  # type: ignore[assignment]
 
 
 app = _Cli(
@@ -73,8 +201,20 @@ app = _Cli(
     rich_markup_mode="rich",
 )
 
+
+class _ErrConsole(Console):
+    """The console of the standard error.  A reader of it that is gone ends the command quietly with status 1,
+    as one of the standard output does: rich's own handler points the standard output's descriptor at
+    os.devnull, so Python's flush of the standard error at exit failed again (status 120)."""
+
+    def on_broken_pipe(self) -> None:
+        self.quiet = True
+        _to_devnull(sys.stderr)
+        raise SystemExit(1)
+
+
 out = Console()
-err = Console(stderr=True)
+err = _ErrConsole(stderr=True)
 
 
 # Everything this module prints to the terminal goes through terminal_safe: text of the release or of a
@@ -175,16 +315,51 @@ def _message(exc: BaseException) -> str:
         text = "; ".join(parts)
     else:
         text = str(exc)
-    return " ".join(text.split()) or type(exc).__name__
+    return _one_line(text) or type(exc).__name__
+
+
+def _one_line(text: str) -> str:
+    """``text`` on one line: a run of white space with a line break or a tab in it becomes one space.  A run of
+    plain spaces stays as it is: it may be part of a path that a message quotes for the shell."""
+    return re.sub(r"\s+", lambda m: m.group() if m.group().strip(" ") == "" else " ", text).strip()
 
 
 def _say_error(message: str) -> None:
-    err.print(f"[red]error:[/red] {_esc(' '.join(message.split()))}")
+    # after what the standard output holds (2>&1 keeps the order), on one line that rich does not break
+    _flush_stdout()
+    err.print(f"[red]error:[/red] {_esc(_one_line(message))}", soft_wrap=True)
 
 
 def _fail(message: str, code: int = 1) -> typer.Exit:
     _say_error(message)
     return typer.Exit(code)
+
+
+def _flush_stdout() -> None:
+    """Write out what the standard output holds, so that a line printed on the standard error next comes after
+    it where both go to one file or pipe (``2>&1``).  A failure is left for :func:`_settle_stdout` to report."""
+    stream = getattr(sys.stdout, "rich_proxied_file", sys.stdout)  # under a progress bar: the stream itself
+    with contextlib.suppress(AttributeError, OSError, ValueError, _OutputFailed):
+        stream.flush()
+
+
+def _to_devnull(stream: Any) -> None:
+    """Point the descriptor of ``stream`` at os.devnull: what is left for it can go nowhere."""
+    with contextlib.suppress(AttributeError, OSError, ValueError):
+        fd = stream.fileno()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, fd)
+        finally:
+            os.close(devnull)
+
+
+def _output_failed(exc: _OutputFailed) -> SystemExit:
+    """One red line for a standard output that cannot be written; its descriptor then points at os.devnull."""
+    _to_devnull(sys.stdout)
+    with contextlib.suppress(OSError, SystemExit):  # the standard error may be gone as well
+        _say_error(f"cannot write the standard output: {exc}")
+    return SystemExit(1)
 
 
 def _settle_stdout() -> bool:
@@ -198,6 +373,7 @@ def _settle_stdout() -> bool:
     points at os.devnull, since what is left can go nowhere."""
     stream = sys.stdout
     stream = getattr(stream, "wrapped", stream)  # click's PacifyFlushWrapper, once typer saw the pipe close
+    stream = stream.stream if isinstance(stream, _Stdout) else stream
     try:
         stream.flush()
         return False
@@ -205,15 +381,26 @@ def _settle_stdout() -> bool:
         return False
     except OSError as exc:
         if exc.errno != errno.EPIPE:
-            with contextlib.suppress(OSError):  # the standard error may be gone as well
+            with contextlib.suppress(OSError, SystemExit):  # the standard error may be gone as well
                 _say_error(f"cannot write the standard output: {exc.strerror or _message(exc)}")
-    with contextlib.suppress(AttributeError, OSError, ValueError):
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        try:
-            os.dup2(devnull, stream.fileno())
-        finally:
-            os.close(devnull)
+    _to_devnull(stream)
     return True
+
+
+def _settle_stderr() -> bool:
+    """Write out what is still in the buffer of the standard error at the end of a command; True if that failed
+    (a reader that is gone, a full disk: the command then ends with status 1, not with Python's 120 at exit).
+    The descriptor then points at os.devnull."""
+    stream = sys.stderr
+    stream = getattr(stream, "wrapped", stream)  # click's PacifyFlushWrapper
+    try:
+        stream.flush()
+        return False
+    except (AttributeError, ValueError):
+        return False
+    except OSError:
+        _to_devnull(stream)
+        return True
 
 
 #: ``-o`` names of a descriptor this process already has: ``-`` (standard output), /dev/stdin, /dev/stdout,
@@ -245,7 +432,8 @@ def _is_stdout(output: Path | None) -> bool:
 def _open_output(output: Path) -> Any:
     """A text stream that writes ``output`` byte for byte as UTF-8: the file (made with its directory), or for
     ``-``, /dev/stdout, /dev/stderr and /dev/fd/N the descriptor as it is (its offset, ``>>``, a pipe or a
-    socket).  A path or descriptor that cannot be written is one red line."""
+    socket).  A path or descriptor that cannot be written is one red line, and so is a descriptor that this
+    command was not given (:func:`_given`)."""
     try:
         fd = _descriptor(output)
         if fd is not None:
@@ -254,15 +442,27 @@ def _open_output(output: Path) -> Any:
                 stream.flush()
                 try:
                     fd = stream.fileno()
-                except (AttributeError, OSError, ValueError):
+                except (AttributeError, ValueError):  # io.UnsupportedOperation too
                     # no descriptor (a test runner's buffer, a notebook): the stream itself
                     return _Unclosed(stream)
+            elif not _given(fd):
+                raise _fail(f"cannot write {output}: descriptor {fd} was not passed to this command")
             # a descriptor that is not open (or only for reading) is a red line, here or at the first write
             return open(fd, "w", encoding="utf-8", closefd=False)  # noqa: SIM115 - the caller closes it
         output.parent.mkdir(parents=True, exist_ok=True)
         return open(output, "w", encoding="utf-8")  # noqa: SIM115 - the caller closes it
     except OSError as exc:
+        if _reader_gone(exc, output):
+            raise
         raise _fail(f"cannot write {output}: {exc.strerror or _message(exc)}") from None
+
+
+def _given(fd: int) -> bool:
+    """Whether the descriptor ``fd`` came from whoever started this command (``3> FILE``, a pipe that a calling
+    program passes on), not from the command itself: what the process inherited is inheritable, while Python
+    and SQLite open their own files close-on-exec (the manifest of the mirror and its journal often sit at 3, 4
+    and 5).  A descriptor that is not open raises OSError (EBADF)."""
+    return os.get_inheritable(fd)
 
 
 def _reader_gone(exc: OSError, output: Path | None) -> bool:
@@ -290,7 +490,7 @@ def _write(text: str, output: Path | None, *, json_text: bool = False) -> None:
     and /dev/fd/N: to that descriptor, byte for byte).  On stdout control characters are made visible
     (:func:`terminal_safe`); JSON (``json_text``) keeps its meaning with ``\\u`` escapes instead."""
     if output is None:
-        text = _json_safe(text) if json_text else terminal_safe(text)
+        text = _json_out(text) if json_text else terminal_safe(text)
         sys.stdout.write(text if text.endswith("\n") else text + "\n")
         return
     stream = _open_output(output)
@@ -317,7 +517,20 @@ def _regular_file(stream: Any) -> bool:
 
 def _json(obj: Any) -> None:
     data = obj.model_dump(mode="json") if hasattr(obj, "model_dump") else obj
-    sys.stdout.write(_json_safe(json.dumps(data, ensure_ascii=False, indent=2)) + "\n")
+    sys.stdout.write(_json_out(json.dumps(data, ensure_ascii=False, indent=2)) + "\n")
+
+
+_NON_ASCII = re.compile(r"[^\x00-\x7f]")
+
+
+def _json_out(text: str) -> str:
+    """JSON text for the standard output (:func:`_json_safe`).  Where the standard output is not UTF-8 (a
+    terminal or a pipe in another encoding, see :func:`_prepare_stdout`) every other non-ASCII character is a
+    ``\\u`` escape as well: the same JSON, which that encoding can hold."""
+    text = _json_safe(text)
+    if not _utf8(getattr(sys.stdout, "encoding", None)):
+        text = _NON_ASCII.sub(lambda m: json.dumps(m.group())[1:-1], text)
+    return text
 
 
 def _csv(value: str | None) -> list[str] | None:
@@ -736,11 +949,13 @@ def random_(
     ] = None,
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
-    """A few random communities."""
+    """A few random communities (a note on stderr says when the hits of --query come only from the mirror)."""
     with _service() as nc:
-        picks, used = _guard(lambda: nc.draw(n, seed=seed, query=query))
+        picks, used, notes = _guard(lambda: nc.draw_with_notes(n, seed=seed, query=query))
     if seed is None:
         err.print(f"[dim]seed {used}: --seed {used} draws the same communities again[/dim]")
+    for note in notes:  # e.g. a neuron filter sees only the mirrored communities: an empty draw says why
+        err.print(f"[yellow]note:[/yellow] {_esc(note)}")
     if as_json:
         _json([c.model_dump(mode="json") for c in picks])
         return
@@ -783,8 +998,9 @@ def export(
     -o FILE and stdout sent into a file (> FILE, >> FILE) get the text as it is, in UTF-8; a terminal or a
     pipe gets its control characters made visible (NDJSON: the same JSON with \\u escapes). For the text as
     it is on stdout, also in a pipe to another program, use -o - (or -o /dev/stdout). Notes that qualify the
-    export (neuron filters and in:prompts see only the mirrored communities) go to stderr, and into a
-    Markdown export under its query.
+    export (neuron filters and in:prompts see only the mirrored communities) go to stderr after the data, and
+    into a Markdown export under its query; when the data itself goes to stderr (-o /dev/stderr), they are
+    left out of it.
     """
     from . import render
 
@@ -802,7 +1018,7 @@ def export(
         if stream is not None:
             write = stream.write
         elif fmt == "ndjson":  # a terminal, or a pipe (| head) that ends in one
-            write = lambda text: sys.stdout.write(_json_safe(text))  # noqa: E731 - the same JSON
+            write = lambda text: sys.stdout.write(_json_out(text))  # noqa: E731 - the same JSON
         else:
             write = lambda text: sys.stdout.write(terminal_safe(text))  # noqa: E731
         n = 0
@@ -851,10 +1067,31 @@ def export(
                 _close_quietly(stream)
     if output and not _is_stdout(output):  # on a descriptor the line would land in the same file (> f 2>&1)
         err.print(f"wrote {n:,} communities to {_esc(str(output))}")
+    if _on_stderr(output):
+        # the data itself went to the standard error (-o /dev/stderr 2>> FILE): a line there would land in the
+        # data, as the "wrote" line would (a Markdown export carries the notes under its query)
+        return
+    _flush_stdout()  # the data first, where both go to one file or pipe (2>&1)
     for cids, reason in _by_reason(summary_only):
         err.print(f"[yellow]summary only, no detail:[/yellow] {_esc(_ids_text(cids))} ({_esc(reason)})")
     for note in notes:  # as a search says them: the file alone would look like the complete answer
         err.print(f"[yellow]note:[/yellow] {_esc(note)}")
+
+
+def _on_stderr(output: Path | None) -> bool:
+    """Whether ``-o output`` writes into the standard error: /dev/stderr, or another descriptor than the
+    standard output that is the same file or pipe (``-o /dev/fd/3 3>&2``).  The standard output merged with the
+    standard error (``-o - 2>&1``) is not: there the lines on the standard error follow the data."""
+    fd = _descriptor(output)
+    if fd is None or fd == 1:
+        return False
+    if fd == 2:
+        return True
+    try:
+        mine, theirs = os.fstat(fd), os.fstat(2)
+    except OSError:
+        return False
+    return (mine.st_dev, mine.st_ino) == (theirs.st_dev, theirs.st_ino)
 
 
 # --------------------------------------------------------------------------- mirror
@@ -897,6 +1134,8 @@ def mirror(
             f"{est['files_present']:,} already mirrored, [bold]{est['files_to_fetch']:,}[/bold] to fetch "
             f"(about {est['estimated_download_bytes'] / 1e6:,.1f} MB download)"
         )
+        for note in plan.notes:  # the hits of --query: a neuron filter sees only the mirrored communities
+            err.print(f"[yellow]note:[/yellow] {_esc(note)}")
         if dry_run:
             return
         if est["files_to_fetch"] == 0:
@@ -1070,6 +1309,8 @@ def serve(
     err.print(f"Neuron Communities Interface on http://{_esc(host)}:{port}  ({endpoints})")
     if local_name:
         err.print(f"serving the local release {_esc(local_name)} (read-only; nothing is downloaded)")
+    if _no_stdout():  # started with >&-: the access log, which uvicorn writes there, goes to stderr instead
+        sys.stdout = sys.stderr
     uvicorn.run(
         "nc_interface.api:create_app", factory=True, host=host, port=port, reload=reload, log_level=log_level
     )
@@ -1078,6 +1319,8 @@ def serve(
 @app.command()
 def mcp() -> None:
     """Run the MCP server on stdin/stdout (for desktop MCP clients and other programs that start it)."""
+    if _no_stdout():  # it answers there: one red line, as for any command whose output cannot be written
+        raise _output_failed(_OutputFailed(OSError(errno.EBADF, os.strerror(errno.EBADF))))
     try:
         from .mcp_server import run_stdio
     except ImportError:
@@ -1204,32 +1447,44 @@ def local_build(
             tasks[stage] = progress.add_task(stage, total=max(total, 1))
         progress.update(tasks[stage], completed=done, total=max(total, 1))
 
+    kept: list[Path] = []  # a release built but kept aside (--out changed while it was built)
+
+    def run() -> Any:
+        try:
+            return lw.build(
+                world,
+                out_dir,
+                spanlocal=spanlocal,
+                name=name,
+                tokenizer=tokenizer,
+                dataset_root=dataset_root,
+                geometry=geometry,
+                min_prompts=min_prompts,
+                gammas=gamma_list,
+                max_prompts=max_prompts,
+                continuation=continuation,
+                labels=labels,
+                force=force,
+                progress=on_progress,
+                tau_layer=tau_layer,
+            )
+        except lw.BuildError as exc:
+            if exc.kept is not None:
+                kept.append(exc.kept)
+            raise
+
     with progress:
         try:
-            result = _guard(
-                lambda: lw.build(
-                    world,
-                    out_dir,
-                    spanlocal=spanlocal,
-                    name=name,
-                    tokenizer=tokenizer,
-                    dataset_root=dataset_root,
-                    geometry=geometry,
-                    min_prompts=min_prompts,
-                    gammas=gamma_list,
-                    max_prompts=max_prompts,
-                    continuation=continuation,
-                    labels=labels,
-                    force=force,
-                    progress=on_progress,
-                    tau_layer=tau_layer,
-                )
-            )
+            result = _guard(run)
         except KeyboardInterrupt:
             err.print("\ninterrupted - nothing was written to --out")
             raise typer.Exit(130) from None
         except OSError as exc:
             raise _fail(f"could not write the release: {exc}") from None
+        except typer.Exit:
+            for directory in kept:  # the command on a line of its own, whole, to be copied
+                _say_serve(directory, err)
+            raise
     gamma_text = ", ".join(fmt_gamma(g) for g in result.gammas) or "none recorded"
     out.print(
         _text(
@@ -1252,7 +1507,16 @@ def local_build(
     for note in result.notes[:10]:
         err.print(_text(f"note: {note}", style="yellow"))
     err.print(_text(f"note: {result.caps}", style="dim"))
-    out.print(_text(f"serve it: {serve_command(result.out)}"))
+    _say_serve(result.out, out)
+
+
+def _say_serve(directory: Path, console: Console) -> None:
+    """``serve it: <command>`` on one line that rich does not break (at 80 columns in a pipe, or in the middle of
+    a path), so that it can be copied as it is; on Windows a note follows where the shell still reads the path."""
+    console.print(_text(f"serve it: {serve_command(directory)}"), soft_wrap=True)
+    note = serve_command_note(directory)
+    if note:
+        err.print(_text(f"note: {note}", style="yellow"), soft_wrap=True)
 
 
 @local_app.command("check")

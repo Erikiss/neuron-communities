@@ -53,6 +53,9 @@ class MirrorPlan:
     present: int = 0
     absent: int = 0
     missing: list[str] = field(default_factory=list)
+    #: What qualifies a plan by a query, as a search's notes do (neuron filters and in:prompts see only the
+    #: mirrored communities; the seed sort:random drew): :meth:`Communities.plan_mirror` fills it in.
+    notes: list[str] = field(default_factory=list)
 
     @property
     def size(self) -> int:

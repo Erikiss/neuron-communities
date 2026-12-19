@@ -944,11 +944,16 @@ def test_continuations_added_to_the_last_call_reach_every_hit_once(plugin, monke
 
 
 @pytest.mark.parametrize("max_chars", [500, 4000])
-@pytest.mark.parametrize("query", ["plural", "plural sort:random", "seed:7 plural"])
+@pytest.mark.parametrize(
+    "query",
+    ["plural", "plural sort:random", "seed:7 plural", "plural sort:random seed:1234567890123456789012345"],
+)
 def test_a_walk_longer_than_an_argument_reaches_every_hit_once(plugin, monkeypatch, max_chars, query):
     # Before: an argument was cut to 500 characters before its continuations were read, so a walk that added
     # each one to its last call lost them once it had grown past 500 (about the 25th page): from then on it
     # asked for the same page again and again, and the repeated seeds made the argument longer still.
+    # And a seed of more than 20 digits was no seed to the skill: each continuation added it again, the cut
+    # split one of the copies, and the interface ordered by that shorter seed (hits repeated, others missed).
     hits = [{"community": dict(C1, id=str(300000 + i))} for i in range(601)]
     _paged(plugin, monkeypatch, hits, shuffled="random" in query or "seed:" in query)
     asked, search = [], plugin.search
@@ -975,6 +980,45 @@ def test_of_the_seeds_of_an_argument_the_last_one_counts_and_stays_whole(plugin,
     assert len(q) <= plugin.MAX_ARGUMENT and q.endswith("x seed:123456") and "seed:5" not in q
     plugin.search("plural -seed:5 seed:6")  # a negated seed is a term of the query, not one of its seeds
     assert _searched(seen)["q"] == "plural -seed:5 seed:6"
+    # a seed of any length is one (the interface takes any whole number), up to 100 digits
+    plugin.search("plural seed:5 sort:random seed:1234567890123456789012345")
+    assert _searched(seen)["q"] == "plural sort:random seed:1234567890123456789012345"
+    asked = len(seen)
+    refused = plugin.search("plural sort:random seed:" + "9" * 101)
+    assert (
+        refused == "nc-search nimmt einen Seed mit höchstens 100 Ziffern, z. B. seed:7."
+        and len(seen) == asked
+    )
+
+
+def test_a_walk_goes_on_past_page_999(plugin, monkeypatch):
+    # Before: seite:N took at most 3 digits and ab:N at most 6, so the continuation that page 999 names
+    # ("weiter mit seite:1000", and from hit 999,992 on "ab:1000000") stayed in the query, where the interface
+    # refuses it as a filter it does not know: a walk through a local world of that many hits ended there.
+    asked = []
+
+    def fetch(url, headers):
+        parts = urllib.parse.urlsplit(url)
+        if parts.path.endswith("/api/v1/info"):
+            return ROUTES["/api/v1/info"]
+        query = _query(url)
+        asked.append((query["q"], query["offset"]))
+        offset = int(query["offset"])
+        hits = [{"community": dict(C1, id=str(300000 + i))} for i in range(8)]
+        return {"query": {"q": query["q"]}, "total": 2 * 10**9, "offset": offset, "limit": 8,
+                "next_offset": offset + 8, "hits": hits, "notes": []}  # fmt: skip
+
+    monkeypatch.setattr(plugin, "_fetch", fetch)
+    assert plugin.search("plural seite:999").splitlines()[0].endswith("seite=999 (weiter mit seite:1000)")
+    plugin.search("plural seite:999 seite:1000")
+    assert asked[-1] == ("plural", "7992")
+    assert plugin.search("plural ab:999992").splitlines()[0].endswith("ab=999992 (weiter mit ab:1000000)")
+    plugin.search("plural ab:999992 ab:1000000")
+    assert asked[-1] == ("plural", "1000000")
+    # a number beyond any release reads as the furthest one, however long (no error, not a filter)
+    for token in ("seite:" + "9" * 12, "ab:" + "9" * 5000, "seite:" + "9" * 5000):
+        plugin.search(f"plural {token}")
+        assert asked[-1] == ("plural", str(plugin.MAX_OFFSET)), token
 
 
 def test_the_page_or_offset_named_last_wins(plugin, monkeypatch):

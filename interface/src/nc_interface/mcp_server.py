@@ -1126,14 +1126,19 @@ def build_server(nc: Communities) -> MCPServer:
     ) -> dict[str, Any]:
         """A few random communities (optionally among the hits of `query`); give `seed` to get the same picks again.
         n: how many, 1-25 (fewer when the query has fewer hits).
-        The answer names the seed it used (one is drawn when none is given)."""
+        The answer names the seed it used (one is drawn when none is given), and in `notes` what qualifies the
+        hits of `query` (a neuron filter or in:prompts sees only the communities whose detail files are mirrored)."""
 
         def work() -> dict[str, Any]:
             count = int(n)
             if not 1 <= count <= _MAX_DRAW:
                 raise ValueError(f"n must be between 1 and {_MAX_DRAW} (got {count})")
-            picks, used = nc.draw(count, seed=seed, query=query or None)
-            return {"communities": [_summary(c) for c in picks], "seed": used, "notice": notice}
+            picks, used, notes = nc.draw_with_notes(count, seed=seed, query=query or None)
+            out: dict[str, Any] = {"communities": [_summary(c) for c in picks], "seed": used}
+            if notes:
+                out["notes"] = notes
+            out["notice"] = notice
+            return out
 
         return await run(work)
 
@@ -1188,6 +1193,8 @@ def build_server(nc: Communities) -> MCPServer:
         """Report (or start) the download of detail files, which neuron look-ups, overlaps and prompt search need.
 
         Select by explicit `ids`, by the hits of `query` (search syntax), or `all`; `top` keeps the first N.
+        For a `query`, `notes` qualify its hits as a search's do (a neuron filter or in:prompts sees only the
+        communities whose detail files are mirrored, so such a plan holds only those).
         With download=false (default) only the size is reported. download=true queues the download on the
         server if it permits that (a server whose mirror jobs are switched off, that is offline or whose data
         directory is read-only refuses it, and download=false says so in `note`); check progress with
@@ -1208,14 +1215,17 @@ def build_server(nc: Communities) -> MCPServer:
                 refusal = str(exc)
                 plan = nc.plan_mirror(request)
             out: dict[str, Any] = {"estimate": plan.estimate(), "sample": plan.communities[:15]}
+            notes = list(plan.notes)  # what the hits of a query could come from (only the mirrored ones)
             if unknown:  # dropped from the plan: named (a list, as the REST plan does), not planned away
                 out["not_in_release"] = [_one_line(u, 40) for u in unknown[:_MAX_UNKNOWN]]
                 if len(unknown) > _MAX_UNKNOWN:
                     out["not_in_release_more"] = len(unknown) - _MAX_UNKNOWN
-                out["notes"] = [
+                notes.append(
                     "not_in_release: these ids name no community of this release, so there is nothing to mirror "
                     "for them"
-                ]
+                )
+            if notes:
+                out["notes"] = notes
             if refusal is not None:
                 if download:
                     out["download"] = f"refused: {refusal}"

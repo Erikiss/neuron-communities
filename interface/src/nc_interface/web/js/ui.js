@@ -36,6 +36,23 @@ function removeToast(el) {
   }
 }
 
+/** How long a live region keeps what it said (announce), in ms: empty again, it says the same text anew. */
+const SAID_MS = 10000;
+
+/**
+ * Say `text` to a screen reader, politely, through a live region that was on the page before it: index.html's
+ * #announce, or the one of `dialog`, the open modal dialog a message shows in (everything outside a modal dialog is
+ * inert, and unheard).  A region put into the page together with its text is not reliably announced.
+ */
+function announce(text, dialog = null) {
+  const region = (dialog && dialog.querySelector('.dialog-live')) || document.getElementById('announce');
+  if (!region) return;
+  region.textContent = text;
+  setTimeout(() => {
+    if (region.textContent === text) region.textContent = '';
+  }, SAID_MS);
+}
+
 /**
  * A message that closes by itself after `timeout` ms (or on a click), in the corner of the window.  `anchor`: the
  * control it is about (a button whose action failed): in a frame it shows right at that control while the control
@@ -124,7 +141,9 @@ export function openDialog({ title, cls = '', onClose } = {}) {
   const closeBtn = h('button', { type: 'button', class: 'iconbtn', 'aria-label': t('close'), title: t('close') }, icon('close', 18));
   const el = h('dialog', { class: `dialog ${cls}`.trim(), 'aria-labelledby': titleId },
     h('header', { class: 'dialog-head' }, h('h2', { id: titleId }, title || ''), closeBtn),
-    body);
+    body,
+    // what a message in the dialog says to a screen reader (announce): outside it, everything is inert
+    h('div', { class: 'sr-only dialog-live', 'aria-live': 'polite' }));
   document.body.appendChild(el);
   let closed = false;
   let counted = false; // in `modals`
@@ -531,7 +550,7 @@ function placeAt(el, anchor, part) {
 
 /**
  * Put `el` (position: absolute) at the top right of the part of the view in sight (`part`; null: none, then of the
- * view), or of `box`, a dialog, where it shows in one.
+ * view), or of `box`, a dialog, where it shows in one; wholly in the view where the part in sight is its end.
  */
 function placeTop(el, box, part) {
   const b = box ? box.getBoundingClientRect() : { left: 0, top: 0, right: document.documentElement.clientWidth };
@@ -540,25 +559,82 @@ function placeTop(el, box, part) {
   const origin = el.getBoundingClientRect();
   const left = Math.max(b.left + 8, b.right - origin.width - 16);
   el.style.left = `${left - origin.left}px`;
-  el.style.top = `${topSpot(b.top, part ? part.top : 0) - origin.top}px`;
+  el.style.top = `${topSpot(b.top, part ? part.top : 0, { height: origin.height, innerHeight: window.innerHeight }) - origin.top}px`;
+}
+
+/** Whether `x` is wholly in the part of this page's view that the window shows (`part`: withSeenPart; null: none). */
+function inSight(x, part) {
+  return !!part && isShown(x) && inSightRect(x.getBoundingClientRect(), view(part));
+}
+
+/**
+ * Containers that a message must not be put in (homeOf): a link, a button, a label (a click on the message's text
+ * would toggle the box it labels), a form (Enter in the message's address field would send it), a <details>
+ * (closed, it hides what follows its summary), a select, a drawing (SVG: a box of HTML in it is not drawn),
+ * anything with a role of its own (a group of radio buttons, the search form, a popover, which goes when the focus
+ * leaves it) and a live region (drawn anew as it changes, and read out with the message in it).
+ */
+const NO_HOME = 'a, button, label, summary, details, form, select, svg, [role], [aria-live]';
+
+/**
+ * Where a message that stays goes in the page (stickyNote): right after where the reader is (`opener`, the element
+ * with the focus), so that Tab and a screen reader's reading reach it next, not after the whole page; outside the
+ * containers of NO_HOME around that control.  In a box with the focus that holds controls (<main>, which the page
+ * focuses after it changed), at its start; after one that holds none (a title).  At the start of the page where
+ * nothing has the focus; in `dialog`, the dialog it belongs to, at its end where the focus is not in it.
+ * -> [parent, the node it goes before (null: at the end)]
+ */
+function homeOf(opener, dialog) {
+  const root = dialog || document.body;
+  if (!(opener instanceof Element) || opener === root || !root.contains(opener)) return [root, dialog ? null : root.firstChild];
+  let at = opener;
+  for (let p = opener.parentElement; p && p !== root; p = p.parentElement) {
+    if (p.matches(NO_HOME)) at = p;
+  }
+  if (at === opener && !isControl(opener) && opener.querySelector(CONTROLS)) return [opener, opener.firstChild];
+  return [at.parentNode, at.nextSibling];
+}
+
+/**
+ * Put a message that stays into the page at the reader's place (homeOf) and show it in the top layer (a popover):
+ * above everything, and laid out as a box of its own wherever its place is (no box around it cuts it off or
+ * moves it).  A browser without popovers gets it at the end of the page, or of the dialog it belongs to.
+ */
+function showInPage(el, opener, dialog) {
+  if (typeof el.showPopover === 'function') {
+    const [parent, next] = homeOf(opener, dialog);
+    parent.insertBefore(el, next);
+    el.setAttribute('popover', 'manual');
+    try {
+      el.showPopover();
+      return;
+    } catch {
+      el.removeAttribute('popover');
+    }
+  }
+  (dialog || document.body).appendChild(el);
 }
 
 let notesAsked = 0; // messages asked for (stickyNote): one still waiting for withSeenPart gives way to a later one
 
 /**
- * A message that stays until it is closed (its button, Escape), named `title`, with `text` and the controls
- * `row`.  It shows right at `anchor`, the link or button it is about, while that is in sight (inView), else at
- * the control that has the focus; a corner of the frame need not be in sight (a notebook's frame may be taller
- * than the window around it).  A message that comes after the reader moved on (a document that took long, and
- * meanwhile the reader went back to the list or scrolled the frame or the notebook around it) shows in a frame
- * at the top of the part the window shows instead (withSeenPart): neither the frame nor the window scrolls for
- * it, and where none of the frame is in sight, it waits at the top of the frame's view.  A message at a control
- * scrolls into view by the least it takes.  `focus`, one of `row`, takes the focus where the reader's keys go
- * nowhere else (takesFocus): the message is then an alert dialog, not modal, and when it closes the focus goes
- * back to where it was (to a popover's button when the popover closed meanwhile, as a popover does when the
- * focus leaves it).  Where the reader is on another control meanwhile (typing a new search), it is a status that
- * a click or Tab reaches, and takes no key of the reader's.  While a modal dialog is open everything else is
- * inert: the message shows in the dialog when `anchor` is in it, otherwise once the dialog has closed.
+ * A message that stays until it is closed (its button, Escape), named `title`, with `text` and the controls `row`.
+ * It shows right at `anchor`, the link or button it is about, while that is in sight (inView), else at the control
+ * that has the focus; a corner of the frame need not be in sight (a notebook's frame may be taller than the window
+ * around it).  A message that comes after the reader moved on (a document that took long) shows at the control the
+ * reader is on now while that is in sight (typing a new search: under the search box); where neither is in sight
+ * (the reader went back to the list, or scrolled the frame or the notebook around it), it shows in a frame at the
+ * top of the part the window shows (withSeenPart): neither the frame nor the window scrolls for it, and where none
+ * of the frame is in sight, it waits at the top of the frame's view; where the window shows only the frame's end,
+ * it ends 8 px above the frame's lower edge.  A message at a control scrolls into view by the least it takes.  In
+ * the page it comes right after where the reader is (homeOf: next for Tab and for a screen reader), shown in the
+ * top layer.  `focus`, one of `row`, takes the focus where the reader's keys go nowhere else and the message is
+ * wholly in sight (takesFocus): it is then an alert dialog, not modal, and when it closes the focus goes back to
+ * where it was (to a popover's button when the popover closed meanwhile, as a popover does when the focus leaves
+ * it).  Where the reader is on another control meanwhile (typing a new search), or outside the page, or the
+ * message is not wholly in sight, it is a status that takes no key of the reader's: the next Tab or the next few
+ * reach it, and a live region that was on the page before says it.  While a modal dialog is open everything else
+ * is inert: the message shows in the dialog when `anchor` is in it, otherwise once the dialog has closed.
  */
 function stickyNote(note) {
   const asked = ++notesAsked;
@@ -580,14 +656,9 @@ function showNote({ title, text, row, focus, anchor }, part) {
   const toggle = panel ? document.querySelector(`[aria-controls="${panel.id}"]`) : null;
   const { at, place: spot } = noteSpot([anchor, opener], { inView: (x) => inView(x, part), dialog: !!dialog, framed: inFrame() });
   const inPage = spot !== 'corner'; // in the page (scrolls with it), else in the corner of the window
-  const take = takesFocus({
-    hasFocus: document.hasFocus(),
-    onAnchor: anchor instanceof Element && opener instanceof Element && anchor.contains(opener),
-    onControl: isControl(opener),
-  });
   const textId = `note-${Math.random().toString(36).slice(2, 8)}`;
   const closeBtn = h('button', { type: 'button', class: 'iconbtn toast-close', 'aria-label': t('close'), title: t('close') }, icon('close', 16));
-  const el = h('div', { class: inPage ? 'toast toast-warn toast-sticky toast-at' : 'toast toast-warn toast-sticky', role: take ? 'alertdialog' : 'status', 'aria-label': title, 'aria-describedby': textId },
+  const el = h('div', { class: inPage ? 'toast toast-warn toast-sticky toast-at' : 'toast toast-warn toast-sticky', 'aria-label': title, 'aria-describedby': textId },
     icon('warn', 16),
     h('div', { class: 'toast-body' }, h('p', { id: textId }, text), h('div', { class: 'toast-row' }, row)),
     closeBtn);
@@ -595,9 +666,19 @@ function showNote({ title, text, row, focus, anchor }, part) {
     if (!at) placeTop(el, dialog, part);
     else if (at.isConnected) placeAt(el, at, part);
   };
+  // The page may draw the box the message is in anew (a list that searched anew): it goes to where the reader is
+  // then.  (In a dialog it goes with the dialog.)
+  const keep = inPage && !dialog && typeof MutationObserver === 'function'
+    ? new MutationObserver(() => {
+      if (el.isConnected || closeNote !== close) return;
+      showInPage(el, document.activeElement, null);
+      place();
+    })
+    : null;
   const close = () => {
     if (closeNote !== close) return;
     closeNote = null;
+    keep?.disconnect();
     if (inPage) window.removeEventListener('resize', place);
     const hadFocus = el.contains(document.activeElement);
     if (inPage) el.remove();
@@ -611,12 +692,26 @@ function showNote({ title, text, row, focus, anchor }, part) {
   });
   closeBtn.addEventListener('click', close);
   if (inPage) {
-    (dialog || document.body).appendChild(el);
+    showInPage(el, opener, dialog);
     place();
     window.addEventListener('resize', place);
+    keep?.observe(document.body, { childList: true, subtree: true });
   } else if (!showToast(el)) return;
   closeNote = close;
+  const take = takesFocus({
+    hasFocus: document.hasFocus(),
+    onAnchor: anchor instanceof Element && opener instanceof Element && anchor.contains(opener),
+    onControl: isControl(opener),
+    inSight: inSight(el, part),
+  });
+  el.setAttribute('role', take ? 'alertdialog' : 'status');
   if (take) focus.focus({ preventScroll: true });
+  else {
+    // said once, by a live region that was on the page before it (one that comes with its text is not reliably
+    // announced)
+    el.setAttribute('aria-live', 'off');
+    announce(`${title}. ${text}`, dialog);
+  }
   // at a control the message is in sight once it is wholly in view; at the top of the part in sight it is in
   // sight as it is (the window shows that part), and in the corner of a window of its own too
   if (spot === 'at') el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -754,10 +849,21 @@ export function placeNear(r, size, { innerHeight, clientWidth, seenTop = 0, seen
 /**
  * Where (view coordinates) the top of a message goes that shows at the top of the part in sight (stickyNote): 8 px
  * below the top of that part (`seenTop`), or of the box it shows in (`boxTop`: a dialog's; 0 for the page) where
- * that is lower.
+ * that is lower; but a message `height` tall ends at least 8 px above the bottom of the view (`innerHeight`): where
+ * the window shows only the end of a frame (its last 40 px), the message is wholly in the frame, not cut off by
+ * its lower edge, and comes wholly into sight as the reader scrolls back a little.  Never above the box's top.
  */
-export function topSpot(boxTop, seenTop = 0) {
-  return Math.max(boxTop, seenTop) + 8;
+export function topSpot(boxTop, seenTop = 0, { height = 0, innerHeight = Infinity } = {}) {
+  return Math.max(boxTop + 8, Math.min(Math.max(boxTop, seenTop) + 8, innerHeight - height - 8));
+}
+
+/**
+ * Whether a box `r` (getBoundingClientRect) is wholly in sight: in the part of the view that the window shows
+ * (`seenTop` to `seenBottom`, view coordinates) and within the view's width (`clientWidth`), a pixel either way for
+ * rounding.  A message that takes the focus must be (takesFocus): the reader sees what has their keys.
+ */
+export function inSightRect(r, { clientWidth, seenTop, seenBottom }) {
+  return r.top >= seenTop - 1 && r.bottom <= seenBottom + 1 && r.left >= -1 && r.right <= clientWidth + 1;
 }
 
 /**
@@ -781,14 +887,17 @@ export function waitsForModals({ modals, inDialog }) {
 
 /**
  * Whether a message that stays takes the focus (stickyNote): only where no key of the reader's would go anywhere
- * else.  The page must have the focus (`hasFocus`; not where the reader is in the notebook around the frame, or in
- * another window), and it must be on the control the message is about (`onAnchor`: the reader is still where the
- * click was) or on no control (`onControl` false: the page itself, or a box the page focused, such as <main>
- * after the page changed).  Where the reader is on another control meanwhile (typing a new search, a link of the
- * list), the message takes nothing from them: their keys stay where they are, and Enter does not open a document.
+ * else, and the reader sees the message.  The page must have the focus (`hasFocus`; not where the reader is in the
+ * notebook around the frame, or in another window), and it must be on the control the message is about
+ * (`onAnchor`: the reader is still where the click was) or on no control (`onControl` false: the page itself, or a
+ * box the page focused, such as <main> after the page changed).  Where the reader is on another control meanwhile
+ * (typing a new search, a link of the list), the message takes nothing from them: their keys stay where they are,
+ * and Enter does not open a document.  And the message must be wholly in sight (`inSight`: in the part of the
+ * frame that the window shows): scrolling the notebook around the frame leaves the focus where it was, and Space,
+ * the key that scrolls, would open a document from a message out of the reader's sight.
  */
-export function takesFocus({ hasFocus, onAnchor, onControl }) {
-  return !!hasFocus && (!!onAnchor || !onControl);
+export function takesFocus({ hasFocus, onAnchor, onControl, inSight }) {
+  return !!hasFocus && !!inSight && (!!onAnchor || !onControl);
 }
 
 /**

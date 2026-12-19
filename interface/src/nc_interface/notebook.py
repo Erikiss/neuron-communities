@@ -101,6 +101,7 @@ __all__ = [
     "DamagedArchive",
     "Exported",
     "NotebookServer",
+    "ReadOnlyRelease",
     "backup",
     "download",
     "export",
@@ -127,8 +128,11 @@ __all__ = [
 #: neuron search name the main span and the whole community; tables and views show control characters as
 #: escapes; a read-only mirror is said to be one.  5: :func:`backup` keeps what the archive it replaces holds
 #: (one it cannot read for an I/O error stays as it is); :func:`restore` keeps what a damaged archive holds before
-#: the damage and raises :class:`DamagedArchive`, which says how much it took.
-NOTEBOOK_API = 5
+#: the damage and raises :class:`DamagedArchive`, which says how much it took.  6: :func:`backup` never puts a
+#: damaged file of the mirror in place of the archive's good copy (an archive never shrinks); :func:`restore`
+#: leaves out a release whose mirror is read-only, takes the others and says how much it took
+#: (:class:`ReadOnlyRelease`); :func:`start` refuses a port it cannot use before the running server stops.
+NOTEBOOK_API = 6
 #: Where Colab keeps the mirror unless NC_DATA_DIR says otherwise (the local disk of the session).
 COLAB_DATA_DIR = Path("/content/neuron-communities")
 #: Folder on Google Drive (mounted at /content/drive) that the Colab notebook keeps its backup archive in.
@@ -184,6 +188,20 @@ class DamagedArchive(tarfile.ReadError):
         super().__init__(
             f"{count:,} file{'' if count == 1 else 's'} taken over; the rest of the archive is damaged "
             f"({type(cause).__name__}: {cause})"
+        )
+
+
+class ReadOnlyRelease(PermissionError):
+    """:func:`restore` took ``count`` files, but the mirror of another release of the archive (``releases``) is
+    read-only for this process: the files of that release were not taken."""
+
+    def __init__(self, count: int, releases: list[str], base: Path) -> None:
+        self.count = count
+        self.releases = list(releases)
+        super().__init__(
+            f"{count:,} file{'' if count == 1 else 's'} taken over; the mirror of "
+            f"{'release' if len(releases) == 1 else 'releases'} {', '.join(releases)} in {base} is read-only: "
+            f"{'its' if len(releases) == 1 else 'their'} files were not restored"
         )
 
 
@@ -457,12 +475,15 @@ def _status_text(facts: dict[str, Any]) -> str:
 # --------------------------------------------------------------------------- the server
 
 
-def _free_port(preferred: int, host: str = "127.0.0.1") -> int:
-    """``preferred`` or the next port after it that can be bound (0 = any free port)."""
+def _free_port(preferred: int, host: str = "127.0.0.1", free: int | None = None) -> int:
+    """``preferred`` or the next port after it that can be bound (0 = any free port).  ``free``: a port that
+    counts as free although it is bound now (that of the running server, which stops before the new one starts)."""
     candidates = [0] if preferred == 0 else [preferred, *range(preferred + 1, preferred + 50)]
     for port in candidates:
         if port in _RESERVED_PORTS or not 0 <= port < 65536:
             continue
+        if port == free:
+            return port
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             # As uvicorn binds: a port that only lingers in TIME_WAIT counts as free.
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -493,7 +514,8 @@ def start(
     Any other (``offline``, ``data_dir``, ``allow_remote_fetch``, the download rates, ...)
     belongs to its release, data directory and downloads, which it keeps: such a call is
     refused (open the service with that setting and pass it, or leave out ``nc``).
-    ``port`` is the first port tried (the next free one is taken; 0 = any).
+    ``port`` is the first port tried (the next free one is taken; 0 = any); one that is no port
+    (outside 0-65535, not a whole number) is refused, as are 50 ports in a row that are taken.
     ``public_url`` is the address your browser reaches the server under, when it is
     neither Colab's proxy nor this machine.  Calling ``start()`` again stops the
     previous server first.  ``start(local=DIR)`` serves the local release in ``DIR``
@@ -507,9 +529,14 @@ def start(
 
     from .api import create_app
 
-    # A call that is refused is refused before anything changes (a running server keeps running): its settings
-    # are checked, and without nc its service is opened (an unknown name, two releases, a directory that holds no
-    # release raise there), before the running server stops.
+    # A call that is refused is refused before anything changes (a running server keeps running): its port and
+    # its settings are checked, and without nc its service is opened (an unknown name, two releases, a directory
+    # that holds no release raise there), before the running server stops.
+    host = "127.0.0.1"
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
+        raise ValueError(f"port must be a whole number from 0 to 65535 (0: any free port), not {port!r}")
+    # the running server's own port counts as free: it stops before the new one starts
+    port = _free_port(port, host, free=_current.port if _current is not None else None)
     changed: Settings | None = None
     if nc is None:
         nc = open_communities(**settings)
@@ -548,8 +575,6 @@ def start(
     # Library chatter at INFO level (the MCP session manager, every HTTP request) is only noise in a notebook.
     for name in ("mcp", "httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)
-    host = "127.0.0.1"
-    port = _free_port(port, host)
     app = create_app(nc)
     config = uvicorn.Config(
         app,
@@ -648,14 +673,18 @@ def backup(target: str | Path, nc: Communities | None = None) -> Path:
     """Pack the mirrored files of the current release into one archive (e.g. on Google Drive); returns its path.
 
     Only the data files go in (they are gzip already, so the archive is a plain
-    tar): one big file copies to Drive far faster than two thousand small ones,
+    tar), each checked as :func:`restore` checks it (a damaged file of the mirror
+    stays out): one big file copies to Drive far faster than two thousand small ones,
     and the SQLite manifest and the neuron index are not copied while they are in
     use - :func:`restore` rebuilds them.  The archive is built on the local disk
     first and then copied as one file (``.part``, then renamed), so a broken copy
-    never replaces a good archive.  An archive already there never shrinks: the
-    files it holds that the mirror lacks (a session that could not restore it has
-    fewer) go into the new one, and of a damaged one those before the damage; one
-    that cannot be read for an I/O error stays as it is (OSError, nothing written).
+    never replaces a good archive (and leaves no ``.part`` behind).  An archive
+    already there never shrinks: the files it holds that the mirror lacks (a session
+    that could not restore it has fewer) or has damaged go into the new one, and of a
+    damaged archive those before the damage; one that cannot be read for an I/O
+    error stays as it is (OSError, nothing written), and so does every archive when
+    the local disk has no room for the new one and a copy of the old one (OSError
+    that names the local directory).
     ``target`` is a directory (the archive is
     named ``neuron-communities-<release>.tar``) or a file name.  On Colab, call
     ``google.colab.drive.flush_and_unmount()`` afterwards: Drive uploads in the
@@ -681,7 +710,14 @@ def backup(target: str | Path, nc: Communities | None = None) -> Path:
             names: set[str] = set()
             for f in files:
                 arcname = f"{release}/files/{f.relative_to(store.files_dir).as_posix()}"
-                tar.add(f, arcname=arcname, recursive=False)
+                data = _mirror_file(f)
+                if data is None:
+                    # damaged (a cut copy, a disk fault): restore would not take it, and the archive's own copy
+                    # of it, if any, is carried over below instead of being replaced by this one
+                    continue
+                info = tar.gettarinfo(f, arcname)  # as tar.add() makes it, for the bytes that were checked
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
                 names.add(arcname)
             state = data_dir / "release.json"
             if state.is_file():
@@ -689,9 +725,24 @@ def backup(target: str | Path, nc: Communities | None = None) -> Path:
                 names.add("release.json")
             _carry_over(path, Path(tmp) / f"previous-{path.name}", tar, names)
         part = path.with_name(path.name + ".part")
-        shutil.copyfile(local, part)
-        os.replace(part, path)
+        try:
+            shutil.copyfile(local, part)
+            os.replace(part, path)
+        except BaseException:
+            # a copy that broke off (a full Drive, an I/O error of its mount) leaves no part of itself behind
+            with contextlib.suppress(OSError):
+                part.unlink()
+            raise
     return path
+
+
+def _mirror_file(path: Path) -> bytes | None:
+    """The bytes of a file of the mirror as :func:`restore` would take them, or None when it would not (damaged,
+    too large): a backup holds only files that restore takes."""
+    if path.stat().st_size > _MAX_MEMBER_BYTES:
+        return None
+    data = path.read_bytes()
+    return data if _checked_file(data) is not None else None
 
 
 def _carry_over(previous: Path, copy: Path, tar: tarfile.TarFile, names: set[str]) -> None:
@@ -707,10 +758,7 @@ def _carry_over(previous: Path, copy: Path, tar: tarfile.TarFile, names: set[str
         return
     except OSError as exc:
         raise _kept(previous, exc) from exc
-    try:
-        shutil.copyfile(previous, copy)  # read from Drive as one file: far faster than member by member
-    except OSError as exc:
-        raise _kept(previous, exc) from exc
+    _copy_archive(previous, copy)  # read from Drive as one file: far faster than member by member
     try:
         with tarfile.open(copy, "r") as old:
             for member in old:
@@ -745,6 +793,52 @@ def _kept(previous: Path, exc: OSError) -> OSError:
     )
 
 
+def _copy_archive(previous: Path, copy: Path) -> None:
+    """Copy the archive ``previous`` (on Drive) to ``copy`` on the local disk.  An error reading it is the
+    archive's (:func:`_kept`); one writing the copy (a full disk) is the local disk's, and says so: blaming the
+    archive would send its owner to look at Drive for nothing."""
+    try:
+        source = previous.open("rb")
+    except OSError as exc:
+        raise _kept(previous, exc) from exc
+    with source:
+        try:
+            target = copy.open("wb")
+        except OSError as exc:
+            raise _no_room(previous, copy, exc) from exc
+        try:
+            while True:
+                try:
+                    chunk = source.read(1 << 20)
+                except OSError as exc:
+                    raise _kept(previous, exc) from exc
+                if not chunk:
+                    break
+                try:
+                    target.write(chunk)
+                except OSError as exc:
+                    raise _no_room(previous, copy, exc) from exc
+            try:
+                target.close()  # flushes: a disk that is full shows here too
+            except OSError as exc:
+                raise _no_room(previous, copy, exc) from exc
+        finally:
+            with contextlib.suppress(OSError):  # after an error (the copy goes with its temporary directory)
+                target.close()
+
+
+def _no_room(previous: Path, copy: Path, exc: OSError) -> OSError:
+    size = ""
+    with contextlib.suppress(OSError):
+        size = f" ({previous.stat().st_size / 1e6:,.1f} MB)"
+    return OSError(
+        exc.errno,
+        f"the archive {previous} could not be copied to {copy.parent} on this machine ({exc.strerror or exc}): "
+        f"a backup needs room there for the new archive and a copy of the old one{size}; the archive is kept as "
+        "it is: make room there and back up again",
+    )
+
+
 def restore(archive: str | Path, data_dir: str | Path | None = None) -> int:
     """Take the files of an archive made by :func:`backup` into the mirror; returns how many were added.
 
@@ -762,7 +856,9 @@ def restore(archive: str | Path, data_dir: str | Path | None = None) -> int:
     were taken.  Without ``data_dir``, a notebook that serves a local release
     refuses (:data:`LOCAL_BACKUP_REFUSAL`): there is no mirror to fill.  A mirror
     this process may not write (a read-only mount) raises PermissionError with a
-    sentence that says so; nothing is written there.
+    sentence that says so, when nothing was taken; the files of a release whose
+    mirror is read-only are left out, and when files of another release were
+    taken, :class:`ReadOnlyRelease` (a PermissionError) says how many and names it.
     """
     from .upstream import PRESENT, Store
 
@@ -783,6 +879,7 @@ def restore(archive: str | Path, data_dir: str | Path | None = None) -> int:
     if not os.access(base, os.W_OK | os.X_OK):
         raise read_only
     stores: dict[str, Store] = {}
+    refused: list[str] = []  # releases whose mirror this process may not write: their files are left out
     count = 0
     damage: BaseException | None = None
     try:
@@ -809,9 +906,14 @@ def restore(archive: str | Path, data_dir: str | Path | None = None) -> int:
                             continue
                         store = stores.get(release)
                         if store is None:
-                            store = stores[release] = Store(base / release)
+                            if release in refused:
+                                continue
+                            store = Store(base / release)
                             if not store.can_store:  # its manifest or files are read-only for this process
-                                raise read_only
+                                store.close()
+                                refused.append(release)
+                                continue
+                            stores[release] = store
                         if store.status(relpath) == PRESENT:
                             continue
                         store.write(relpath, raw)
@@ -825,6 +927,8 @@ def restore(archive: str | Path, data_dir: str | Path | None = None) -> int:
             _refresh(base)
     if damage is not None:
         raise DamagedArchive(count, damage) from damage
+    if refused:  # said with what was taken, if anything was (files of another release of the archive)
+        raise ReadOnlyRelease(count, refused, base) if count else read_only
     return count
 
 
