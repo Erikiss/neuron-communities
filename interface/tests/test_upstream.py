@@ -559,6 +559,33 @@ def test_a_long_retry_after_pauses_every_request(source, release):
     assert release.total == 1  # the second file was never asked for
 
 
+@pytest.mark.parametrize(
+    ("raw", "seconds"),
+    [
+        (b"120", 120.0),
+        (b" 7 ", 7.0),
+        (b"Wed, 21 Oct 2015 07:28:00 GMT", 0.0),  # a date in the past: no wait
+        # digits that are no ASCII digits (header bytes read as Latin-1: "²", "¹²³") are no number of seconds:
+        # an unknown wait (the default back-off), not a ValueError that would blame the client with a 400
+        (b"\xb2", None),
+        (b"\xb9\xb2\xb3", None),
+        ("١٢".encode(), None),
+        (b"soon", None),
+    ],
+)
+def test_retry_after_reads_ascii_seconds_or_a_date(raw, seconds):
+    resp = httpx.Response(503, headers=[(b"retry-after", raw)])
+    assert upstream_module._retry_after(resp) == seconds
+
+
+def test_an_odd_retry_after_is_an_unknown_wait_not_a_bad_request(source, release, monkeypatch):
+    paused: list[float] = []
+    monkeypatch.setattr(source, "_pause", paused.append)  # no real pause in a test
+    release.fail(DETAIL, httpx.Response(503, headers=[(b"retry-after", b"\xb2")]))
+    assert source.get_bytes(DETAIL) == release.files[DETAIL]  # retried after the default back-off
+    assert paused == [2.0] and release.count(DETAIL) == 2
+
+
 def test_offline_and_disabled_remote_fetch(settings, router, release):
     with CommunitySource(settings.with_overrides(offline=True)) as src:
         with pytest.raises(NotMirrored, match="not in the local mirror"):

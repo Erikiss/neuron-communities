@@ -1,8 +1,9 @@
 // The decisions of the page's messages about frames (js/ui.js), checked without a browser: where a message
-// shows (at the control it is about while that is in view, else at the top of the frame's view or in the corner
-// of the window), where it goes when there is no room below the control, whether it waits for a modal dialog,
-// where the focus goes back when it closes, whether a click still lets the page open a window, how a document
-// that needs the API key opens, and whether a tab opened in front where window.open gave no handle on it.
+// shows (at the control it is about while that is in sight, else at the top of the part of the frame that the
+// window shows, or in the corner of the window), where it goes when that part has no room below the control,
+// whether it waits for a modal dialog, whether it takes the focus, where the focus goes back when it closes,
+// whether a click still lets the page open a window, how a document that needs the API key opens, and whether a
+// tab opened in front where window.open gave no handle on it.
 // Each is a pure function of what the browser says, and the code of ui.js calls each of them (checked below),
 // so that a wrong edit to one of these decisions fails here, not only in a browser.  tests/test_web_ui.py runs
 // this on the page and on copies with such an edit, which it must refuse.
@@ -38,7 +39,7 @@ function check(what, got, want) {
   }
 }
 
-const DECISIONS = ['inViewRect', 'placeNear', 'noteSpot', 'waitsForModals', 'focusBack', 'clickStillCounts', 'keyedOpen', 'tabOpened'];
+const DECISIONS = ['inViewRect', 'placeNear', 'topSpot', 'noteSpot', 'waitsForModals', 'takesFocus', 'focusBack', 'clickStillCounts', 'keyedOpen', 'tabOpened'];
 const missing = DECISIONS.filter((name) => typeof ui[name] !== 'function');
 if (missing.length) {
   console.log(`ui.js exports no ${missing.join(', ')}`);
@@ -66,6 +67,17 @@ check('inViewRect: a button left of the view', ui.inViewRect(box(100, 30, -120),
 check('inViewRect: a box taller than a third of the view', ui.inViewRect(box(0, 400), view), false);
 check('inViewRect: a box of a third of the view', ui.inViewRect(box(0, 800 / 3), view), false);
 check('inViewRect: a box just under a third of the view', ui.inViewRect(box(0, 266), view), true);
+// a frame taller than the window around it (900 px in a 650 px window), or scrolled partly out of it: the window
+// shows a part of the frame's view, and only a control in that part is in sight
+const topPart = { innerHeight: 900, clientWidth: 1240, seenTop: 0, seenBottom: 359 }; // the frame's top 359 px
+const endPart = { innerHeight: 900, clientWidth: 1240, seenTop: 860, seenBottom: 900 }; // its last 40 px
+check('inViewRect: a button in the part of the frame in sight', ui.inViewRect(box(319, 28), topPart), true);
+check('inViewRect: a button partly in the part in sight', ui.inViewRect(box(350, 28), topPart), true);
+check('inViewRect: a button in the frame\'s view below the part in sight', ui.inViewRect(box(400, 28), topPart), false);
+check('inViewRect: a button in the frame\'s view above the part in sight', ui.inViewRect(box(319, 28), endPart), false);
+check('inViewRect: a button in the last part of the frame in sight', ui.inViewRect(box(866, 28), endPart), true);
+// the size of a control counts against the frame's view, not the part in sight: a button in a sliver of it is one
+check('inViewRect: a button in a sliver of the frame in sight', ui.inViewRect(box(870, 28), endPart), true);
 
 // ------------------------------------------------------------------ placeNear: below the control, else above
 const note = { width: 300, height: 100 };
@@ -77,6 +89,18 @@ check('placeNear: above where it does not fit below by a pixel', ui.placeNear(bo
 check('placeNear: kept 8 px from the right side', ui.placeNear(box(100, 30, 900), note, view), { left: 692, top: 136 });
 check('placeNear: kept 8 px from the left side', ui.placeNear(box(100, 30, -20), note, view), { left: 8, top: 136 });
 check('placeNear: a message wider than the view starts at 8 px', ui.placeNear(box(100, 30, 400), { width: 1200, height: 100 }, view), { left: 8, top: 136 });
+// in the part of a frame in sight: the room below and above is that part's, not the frame's view
+const toastSize = { width: 300, height: 60 };
+check('placeNear: above a control at the bottom of the part of the frame in sight', ui.placeNear(box(319, 28, 50), toastSize, topPart), { left: 50, top: 253 });
+check('placeNear: below a control with room below in the part in sight', ui.placeNear(box(100, 28, 50), toastSize, topPart), { left: 50, top: 134 });
+check('placeNear: below a control at the top of a part in sight that starts lower', ui.placeNear(box(310, 28, 50), toastSize, { ...topPart, seenTop: 300, seenBottom: 900 }), { left: 50, top: 344 });
+check('placeNear: below where the part in sight has room on neither side', ui.placeNear(box(319, 28, 50), toastSize, { ...topPart, seenTop: 260 }), { left: 50, top: 353 });
+
+// ------------------------------------------------------------------ topSpot: the top of the part in sight
+check('topSpot: 8 px below the top of the view', ui.topSpot(0), 8);
+check('topSpot: 8 px below the top of the part of the frame in sight', ui.topSpot(0, 860), 868);
+check('topSpot: 8 px below the top of a dialog', ui.topSpot(120, 0), 128);
+check('topSpot: in a dialog whose top is out of sight, 8 px below the top of the part in sight', ui.topSpot(120, 300), 308);
 
 // ------------------------------------------------------------------ noteSpot: where a message that stays shows
 const anchor = { name: 'anchor' };
@@ -98,6 +122,14 @@ check('waitsForModals: a message about something outside an open modal dialog wa
 check('waitsForModals: a message in the open dialog shows', ui.waitsForModals({ modals: 1, inDialog: true }), false);
 check('waitsForModals: no dialog open', ui.waitsForModals({ modals: 0, inDialog: false }), false);
 
+// ------------------------------------------------------------------ takesFocus: no key of the reader's is taken
+const takes = (o) => ui.takesFocus({ hasFocus: true, onAnchor: false, onControl: false, ...o });
+check('takesFocus: the reader is still at the link the message is about', takes({ onAnchor: true, onControl: true }), true);
+check('takesFocus: the focus is on no control (the page, <main>)', takes({}), true);
+check('takesFocus: the reader is on another control (typing a new search)', takes({ onControl: true }), false);
+check('takesFocus: the reader is outside the page (the notebook around the frame)', takes({ hasFocus: false, onAnchor: true, onControl: true }), false);
+check('takesFocus: outside the page, the focus of the page on nothing', takes({ hasFocus: false }), false);
+
 // ------------------------------------------------------------------ focusBack: through a closed popover
 const onPage = (...here) => (x) => here.includes(x);
 const toggle = { name: 'toggle' };
@@ -111,6 +143,10 @@ check("clickStillCounts: the browser's answer, yes", ui.clickStillCounts({ activ
 check("clickStillCounts: the browser's answer, no (5 s after the click in Chromium)", ui.clickStillCounts({ active: false, elapsed: 10 }), false);
 check('clickStillCounts: without an answer, a click under a second ago', ui.clickStillCounts({ active: undefined, elapsed: 999 }), true);
 check('clickStillCounts: without an answer, a click a second ago', ui.clickStillCounts({ active: undefined, elapsed: 1000 }), false);
+// the browser's answer is about the reader's last gesture: typing after the click makes it yes again
+check("clickStillCounts: a later gesture of the reader's does not make a click 9 s ago count", ui.clickStillCounts({ active: true, elapsed: 9000 }), false);
+check('clickStillCounts: nor one 5 s ago', ui.clickStillCounts({ active: true, elapsed: 5000 }), false);
+check('clickStillCounts: the browser says yes just under 5 s after the click', ui.clickStillCounts({ active: true, elapsed: 4999 }), true);
 check('keyedOpen: a tab of its own shows it in the window opened at the click', ui.keyedOpen({ framed: false, counts: false }), 'window');
 check('keyedOpen: in a frame, a new tab while the click counts', ui.keyedOpen({ framed: true, counts: true }), 'tab');
 check('keyedOpen: in a frame, a message with a button after that', ui.keyedOpen({ framed: true, counts: false }), 'ready');

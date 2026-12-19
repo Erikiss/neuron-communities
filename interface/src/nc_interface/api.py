@@ -121,7 +121,8 @@ SPA_CSP = (
 #: A window that a page of another site opened keeps no handle on the HTML pages (frames are not affected, so
 #: Colab and Jupyter still show the start page).
 ISOLATED = {"Cross-Origin-Opener-Policy": "same-origin"}
-#: Why an answer that is a plain list came back empty (``/api/v1/similar``): one line of ASCII.
+#: Why an answer that is a plain list came back empty (``/api/v1/similar``), or what qualifies an export (its
+#: notes, joined by " | "; e.g. neuron filters that see only the mirrored communities): one line of ASCII.
 NOTE_HEADER = "X-NC-Note"
 #: Most unknown ids a mirror plan names in ``not_in_release`` (``not_in_release_more`` counts the rest).
 MAX_UNKNOWN = 100
@@ -966,7 +967,7 @@ def create_app(
         query = query.model_copy(update={"facets": False, "offset": 0})
         # Match the query before the response starts (once, within one search's regex time), so that a bad
         # or too slow query is a 400 and not a broken file that arrived with status 200.
-        found, parsed = nc.matching_parsed(query)
+        found, parsed, notes = nc.matching_parsed(query)
         whole = bool(parsed.neurons)  # hits found by a neuron: name the whole community, as a search does
 
         def detail_of(cid: str) -> CommunityDetail | None:
@@ -981,9 +982,9 @@ def create_app(
         def lines() -> Iterator[str]:
             if fmt == "csv":
                 yield render.csv_header()
-            elif fmt == "md":
+            elif fmt == "md":  # the notes (an export that sees only the mirrored communities) under the query
                 shown = json.dumps(query.model_dump(exclude_defaults=True), ensure_ascii=False)
-                yield f"# Neuron communities export\n\nQuery: {render.code(shown)}\n\n"
+                yield render.export_head(shown, notes)
             for c in found:
                 if fmt == "csv":
                     yield render.csv_line(c)
@@ -1008,11 +1009,22 @@ def create_app(
             "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
         }
+        if notes:  # in every format (a CSV or NDJSON file has no place for them): one line of ASCII
+            headers[NOTE_HEADER] = " | ".join(notes).encode("ascii", "replace").decode()
         return StreamingResponse(lines(), media_type=media, headers=headers)
+
+    #: What both export routes say about their notes.
+    EXPORT_NOTES = (
+        "What qualifies the export, as the `notes` of a search do (neuron filters and `in:prompts` that see "
+        "only the communities whose detail files are mirrored, a seed that orders nothing, the seed drawn for "
+        f"`sort:random`), comes in the `{NOTE_HEADER}` header (one line, the notes joined by ` | `) and, for md, "
+        "under the query."
+    )
 
     @app.get(
         "/api/v1/export", tags=["export"], dependencies=[api, _known(*SEARCH_PARAMS, "format", "details", "prompts_per_community", "gfm")],
         responses=DATA, summary="Stream every hit of a search (paging parameters are ignored: everything is exported)",
+        description=EXPORT_NOTES,
     )  # fmt: skip
     def export_get(
         query: Annotated[SearchQuery, Depends(_query_from_params)],
@@ -1033,6 +1045,7 @@ def create_app(
         dependencies=[api, _known("format", "details", "prompts_per_community", "gfm")],
         responses={**_errors(413), **DATA},
         summary="Stream every hit of a search (JSON body)",
+        description=EXPORT_NOTES,
     )
     def export_post(
         query: SearchQuery,
@@ -1057,7 +1070,8 @@ def create_app(
         MIRROR_LIMIT = (
             "A job may cover at most NC_MAX_MIRROR_COMMUNITIES communities (default 200; this server: "
             f"{limit:,}); a request for more is refused with 403, and so is every job while mirror jobs are "
-            "switched off (NC_ALLOW_MIRROR=0), the server is offline or its data directory is read-only "
+            "switched off (NC_ALLOW_MIRROR=0, or NC_MAX_MIRROR_COMMUNITIES below 1), the server is offline or its "
+            "data directory is read-only "
             "(`GET /api/v1/mirror` says `allowed`, `refusal` and `max_per_job`). A full mirror of the release is "
             "the operator's decision (command line `communities mirror --all`, or a higher limit) and needs "
             "Goodfire's consent."
@@ -1236,7 +1250,11 @@ def _warm(nc: Communities, health: dict[str, bool], *, local_only: bool = False)
     except (OSError, sqlite3.OperationalError) as exc:
         storage_trouble(exc, "loading the release")
         health["storage"] = True
-    except Exception:  # noqa: S110 - reported by the first request
-        pass
+    except Exception:  # noqa: BLE001 - reported by the first request
+        if local_only:
+            # The storage no longer failed (a new data directory has no index yet: NotMirrored, as the retry
+            # downloads nothing): the server is where a fresh start is whose first load failed for another
+            # reason, and /healthz says what it says there.  The next request loads the release.
+            health["storage"] = False
     else:
         health["storage"] = False

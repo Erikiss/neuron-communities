@@ -96,7 +96,7 @@ def test_prefixes_and_or(mirrored):
             "class:grammar is a filter, and every filter applies to the whole",
         ),
         ("castles class:grammar OR plural", "class:grammar is a filter"),
-        ("castles OR sort:name plural", "sort:name is a filter"),
+        ("castles OR -sort:name plural", "-sort:name is a filter"),  # an option left out is none (an error)
         ("castles OR #300101", "#300101 names a community, and ids keep only the communities they name"),
         (f"castles OR {fr.BIG}", f"{fr.BIG} names a community"),  # a bare number that is an id
         ("castles OR -plural", "-plural leaves a term out, which OR cannot join"),
@@ -121,6 +121,50 @@ def test_or_joins_words_and_phrases_with_filters_neurons_and_ids_elsewhere(mirro
     assert set(ids(mirrored, "L1:77 castles OR plural")) == {fr.BIG, fr.INNER}
     assert ids(mirrored, '#300301 castles OR "blue moon"') == [fr.CASTLES]
     assert set(ids(mirrored, "castles OR plural -verb")) == {fr.CASTLES, fr.POSSESSIVE}
+
+
+@pytest.mark.parametrize("option", ["seed:5", "sort:name", "sort:random", "match:substring", "match:words"])
+def test_or_does_not_see_the_options_of_a_search(mirrored, option):
+    # sort:, seed: and match: keep no community out and apply wherever they stand.  Before, an OR next to one
+    # was refused as next to a filter that "applies to the whole search": also the seed that every page of a
+    # random order says to add ("add seed:N to the query"), behind a query that ends in OR (accepted as it is).
+    same = set if option == "sort:random" else list  # each random order draws a seed of its own
+    plain = same(ids(mirrored, f"castles OR plural {option}"))
+    assert set(plain) == set(ids(mirrored, "castles OR plural")) and len(plain) > 1
+    for q in (f"castles OR {option} plural", f"castles {option} OR plural", f"{option} OR castles OR plural"):
+        assert same(ids(mirrored, q)) == plain, q
+    assert same(ids(mirrored, f"castles OR {option}")) == same(
+        ids(mirrored, f"castles {option}")
+    )  # OR at the end
+
+
+@pytest.mark.parametrize("option", ["seed:5", "sort:name", "match:substring", "match:words"])
+def test_not_does_not_see_the_options_of_a_search_either(mirrored, option):
+    # A NOT before sort:, seed: or match: waits for the next term, as an OR joins across them.  Before, a seed
+    # added to page through a query that ends in NOT ("plural NOT seed:5"; a NOT at the end is accepted as it
+    # is) was the 400 "-seed: only class can be negated", and "NOT match:words verb" refused the match.
+    left_out = ids(mirrored, f"castles OR plural -verb {option}")
+    assert left_out and set(left_out) < set(ids(mirrored, f"castles OR plural {option}"))
+    for q in (f"castles OR plural NOT {option} verb", f"{option} castles OR plural NOT verb"):
+        assert ids(mirrored, q) == left_out, q
+    assert ids(mirrored, f"castles OR plural NOT {option}") == ids(mirrored, f"castles OR plural {option}")
+    key = option.split(":")[0]
+    with pytest.raises(ValueError, match=f"-{key}: only class can be negated"):
+        mirrored.search(SearchQuery(q=f"castles -{option}"))  # an option left out is still an error
+
+
+def test_a_random_order_that_ends_in_or_pages_on_with_the_seed_its_note_names(mirrored):
+    first = mirrored.search(SearchQuery(q="sort:random plural OR", limit=1))
+    (note,) = first.notes
+    seed = first.query.seed
+    assert f"add seed:{seed} to the query" in note
+    order = [h.community.id for h in mirrored.search(SearchQuery(q=f"seed:{seed} plural", limit=50)).hits]
+    paged = []
+    for offset in range(first.total):  # as the note says: the seed appended, the query as it was
+        page = mirrored.search(SearchQuery(q=f"sort:random plural OR seed:{seed}", limit=1, offset=offset))
+        assert page.notes == [] and page.total == first.total
+        paged += [h.community.id for h in page.hits]
+    assert paged == order and order[0] == first.hits[0].community.id
 
 
 def test_a_star_that_markdown_escaped_is_text_not_a_prefix(nc, release):
@@ -210,9 +254,12 @@ def test_match_applies_to_the_whole_query_wherever_it_stands(mirrored):
         mirrored.search("foo:bar match:words")
     assert mirrored.search("match:regex astl match:substring").query.match == "substring"  # the last one wins
     assert ids(mirrored, '"match:regex" castles') == []  # in quotes it is text
-    for query in ("NOT match:regex castles", "-match:regex castles"):
-        with pytest.raises(ValueError, match="only class can be negated"):
-            mirrored.search(query)
+    with pytest.raises(ValueError, match="only class can be negated"):
+        mirrored.search("-match:regex castles")
+    # a NOT before match: waits for the next term (match: keeps no community out, as sort: and seed: do)
+    assert mirrored.search("NOT match:regex castles").query.match == "regex"
+    left_out = ids(mirrored, "NOT match:regex castles")
+    assert left_out == ids(mirrored, "match:regex -castles") and left_out and fr.CASTLES not in left_out
 
 
 def test_a_regular_expression_reads_the_original_text(mirrored):

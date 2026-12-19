@@ -126,10 +126,14 @@ def test_the_page_says_every_note_of_the_server_in_german(nc, tmp_path):
 def reason_texts(nc: Communities, settings, monkeypatch) -> list[str]:
     """Why the server downloads nothing, as the page gets it: the detail of a not_mirrored error (409, for a
     community whose detail file is not mirrored) and the refusal of mirror jobs (GET api/v1/mirror), on a
-    server that is offline, one whose downloads are switched off and one whose data directory is read-only."""
+    server that is offline, one whose downloads are switched off and one whose data directory is read-only,
+    and the refusal of a server whose mirror jobs may cover no community."""
     assert len(nc.catalog) > 1  # the index is kept: the servers below may not download it
     nc.close()
-    said = []
+    with Communities(settings.with_overrides(max_mirror_communities=0)) as service, serve(service) as c:
+        mirror = c.get("/api/v1/mirror").json()  # a server whose jobs may cover no community runs none
+        assert mirror["allowed"] is False and mirror["max_per_job"] == 0, mirror
+        said = [mirror["refusal"]]
     for case in ({"offline": True}, {"allow_remote_fetch": False, "allow_mirror": False}, "read-only"):
         if case == "read-only":
             _read_only_mount(settings.data_dir, monkeypatch, "simulated")
@@ -140,7 +144,7 @@ def reason_texts(nc: Communities, settings, monkeypatch) -> list[str]:
             mirror = c.get("/api/v1/mirror").json()
             assert mirror["allowed"] is False, mirror
             said += [answer.json()["detail"], mirror["refusal"]]
-    assert len(set(said)) == 6, said
+    assert len(set(said)) == 7, said
     return said
 
 
@@ -149,7 +153,7 @@ def test_the_page_says_every_reason_for_downloading_nothing_in_german(nc, settin
     # The page translates these wordings whole (js/i18n.js serverReason); changed here only, they would show in
     # English on German pages, and the cause (a setting the operator changes) half translated or not at all.
     run = run_notes({"reasons": reason_texts(nc, settings, monkeypatch)}, tmp_path)
-    assert run.returncode == 0 and "server note check ok: 6 notes" in run.stdout, run.stdout + run.stderr
+    assert run.returncode == 0 and "server note check ok: 7 notes" in run.stdout, run.stdout + run.stderr
 
 
 @needs_node

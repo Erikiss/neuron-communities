@@ -56,13 +56,17 @@ imports in plain Python (and in the tests).
 
 from __future__ import annotations
 
+import contextlib
 import errno
+import gzip
 import html
+import io
 import json
 import os
 import shutil
 import socket
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -94,6 +98,7 @@ __all__ = [
     "DRIVE_DIR",
     "INSTALL_SPEC",
     "NOTEBOOK_API",
+    "DamagedArchive",
     "Exported",
     "NotebookServer",
     "backup",
@@ -120,8 +125,10 @@ __all__ = [
 #: new behaviour of these helpers (its install cell requires at least its own number, so that it does not keep
 #: an older package that has every name but behaves otherwise).  4: tables of a neuron, an overlap and a
 #: neuron search name the main span and the whole community; tables and views show control characters as
-#: escapes; a read-only mirror is said to be one.
-NOTEBOOK_API = 4
+#: escapes; a read-only mirror is said to be one.  5: :func:`backup` keeps what the archive it replaces holds
+#: (one it cannot read for an I/O error stays as it is); :func:`restore` keeps what a damaged archive holds before
+#: the damage and raises :class:`DamagedArchive`, which says how much it took.
+NOTEBOOK_API = 5
 #: Where Colab keeps the mirror unless NC_DATA_DIR says otherwise (the local disk of the session).
 COLAB_DATA_DIR = Path("/content/neuron-communities")
 #: Folder on Google Drive (mounted at /content/drive) that the Colab notebook keeps its backup archive in.
@@ -164,6 +171,20 @@ LOCAL_BACKUP_REFUSAL = (
     "a local release is the directory you built: copy that directory instead (backup and restore keep "
     "a mirror of Goodfire's release)"
 )
+#: What an archive that is damaged (cut off, not a tar, a broken gzip stream) raises while it is read.  Any other
+#: OSError (an I/O error of a Drive mount) says nothing about the archive: it may read well the next time.
+_DAMAGED = (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile)
+
+
+class DamagedArchive(tarfile.ReadError):
+    """:func:`restore` met a damaged archive: ``count`` files of it, those before the damage, were taken over."""
+
+    def __init__(self, count: int, cause: BaseException) -> None:
+        self.count = count
+        super().__init__(
+            f"{count:,} file{'' if count == 1 else 's'} taken over; the rest of the archive is damaged "
+            f"({type(cause).__name__}: {cause})"
+        )
 
 
 # --------------------------------------------------------------------------- environment
@@ -486,9 +507,13 @@ def start(
 
     from .api import create_app
 
-    # A call that is refused is refused before anything changes (a running server keeps running).
+    # A call that is refused is refused before anything changes (a running server keeps running): its settings
+    # are checked, and without nc its service is opened (an unknown name, two releases, a directory that holds no
+    # release raise there), before the running server stops.
     changed: Settings | None = None
-    if nc is not None:
+    if nc is None:
+        nc = open_communities(**settings)
+    else:
         release = sorted({"local", "local_release", "release_url"} & set(settings))
         if release:
             raise ValueError(
@@ -511,9 +536,7 @@ def start(
         _current.stop()
         _current = None
     colab = in_colab()
-    if nc is None:
-        nc = open_communities(**settings)
-    elif changed is not None:
+    if changed is not None:
         nc.settings = changed
     if colab and "*" not in nc.settings.allowed_hosts:
         # Reached only through Colab's authenticated proxy, under internal host names (see the module docstring).
@@ -629,13 +652,15 @@ def backup(target: str | Path, nc: Communities | None = None) -> Path:
     and the SQLite manifest and the neuron index are not copied while they are in
     use - :func:`restore` rebuilds them.  The archive is built on the local disk
     first and then copied as one file (``.part``, then renamed), so a broken copy
-    never replaces a good archive.  ``target`` is a directory (the archive is
+    never replaces a good archive.  An archive already there never shrinks: the
+    files it holds that the mirror lacks (a session that could not restore it has
+    fewer) go into the new one, and of a damaged one those before the damage; one
+    that cannot be read for an I/O error stays as it is (OSError, nothing written).
+    ``target`` is a directory (the archive is
     named ``neuron-communities-<release>.tar``) or a file name.  On Colab, call
     ``google.colab.drive.flush_and_unmount()`` afterwards: Drive uploads in the
     background and loses what is not uploaded when the runtime ends.
     """
-    import tarfile
-
     nc = _service(nc)
     if nc.is_local:
         raise PermissionError(LOCAL_BACKUP_REFUSAL)
@@ -653,16 +678,71 @@ def backup(target: str | Path, nc: Communities | None = None) -> Path:
     with work as tmp:
         local = Path(tmp) / path.name
         with tarfile.open(local, "w") as tar:
+            names: set[str] = set()
             for f in files:
                 arcname = f"{release}/files/{f.relative_to(store.files_dir).as_posix()}"
                 tar.add(f, arcname=arcname, recursive=False)
+                names.add(arcname)
             state = data_dir / "release.json"
             if state.is_file():
                 tar.add(state, arcname="release.json", recursive=False)
+                names.add("release.json")
+            _carry_over(path, Path(tmp) / f"previous-{path.name}", tar, names)
         part = path.with_name(path.name + ".part")
         shutil.copyfile(local, part)
         os.replace(part, path)
     return path
+
+
+def _carry_over(previous: Path, copy: Path, tar: tarfile.TarFile, names: set[str]) -> None:
+    """Add to ``tar`` the files of the archive ``previous`` (which the new one replaces) that it lacks.
+
+    Only what :func:`restore` would take is carried over, each file checked; a damaged archive gives what it
+    holds before the damage.  An archive that cannot be read for another reason (an I/O error of a Drive mount)
+    raises OSError: replacing it could lose what it holds.
+    """
+    try:
+        previous.stat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise _kept(previous, exc) from exc
+    try:
+        shutil.copyfile(previous, copy)  # read from Drive as one file: far faster than member by member
+    except OSError as exc:
+        raise _kept(previous, exc) from exc
+    try:
+        with tarfile.open(copy, "r") as old:
+            for member in old:
+                if member.name in names:
+                    continue
+                where = _archive_member(member)
+                if where is None:
+                    continue
+                source = old.extractfile(member)
+                if source is None:
+                    continue
+                with source:
+                    data = source.read(_MAX_MEMBER_BYTES + 1)
+                if where[0] is not None and _checked_file(data) is None:
+                    continue  # a damaged file: restore would not take it either
+                info = tarfile.TarInfo(member.name)
+                info.size, info.mtime, info.mode = len(data), member.mtime, 0o644
+                tar.addfile(info, io.BytesIO(data))
+                names.add(member.name)
+    except _DAMAGED:
+        pass  # what it held before the damage is in; the rest cannot be read by anyone
+    finally:
+        with contextlib.suppress(OSError):
+            copy.unlink()
+
+
+def _kept(previous: Path, exc: OSError) -> OSError:
+    return OSError(
+        exc.errno,
+        f"the archive {previous} could not be read ({exc.strerror or exc}); it is kept as it is, as replacing it "
+        "could lose files the mirror lacks: back up again when it can be read",
+    )
 
 
 def restore(archive: str | Path, data_dir: str | Path | None = None) -> int:
@@ -677,13 +757,13 @@ def restore(archive: str | Path, data_dir: str | Path | None = None) -> int:
     ``<release>/files/*.json.gz`` and ``release.json`` are skipped; a
     ``release.json`` is taken only when the data directory has none and it names
     a release on Goodfire's host.  The notebook's open service is brought up to
-    date afterwards.  Without ``data_dir``, a notebook that serves a local release
+    date afterwards.  A damaged archive (cut off, say) gives the files before the
+    damage and then raises :class:`DamagedArchive`, whose ``count`` says how many
+    were taken.  Without ``data_dir``, a notebook that serves a local release
     refuses (:data:`LOCAL_BACKUP_REFUSAL`): there is no mirror to fill.  A mirror
     this process may not write (a read-only mount) raises PermissionError with a
     sentence that says so; nothing is written there.
     """
-    import tarfile
-
     from .upstream import PRESENT, Store
 
     if data_dir is None:
@@ -704,41 +784,47 @@ def restore(archive: str | Path, data_dir: str | Path | None = None) -> int:
         raise read_only
     stores: dict[str, Store] = {}
     count = 0
+    damage: BaseException | None = None
     try:
         with tempfile.TemporaryDirectory(dir=base, prefix=".restore-") as tmp:
             local = Path(tmp) / "archive.tar"
             shutil.copyfile(Path(archive).expanduser(), local)
-            with tarfile.open(local, "r") as tar:
-                for member in tar:
-                    where = _archive_member(member)
-                    if where is None:
-                        continue
-                    source = tar.extractfile(member)
-                    if source is None:
-                        continue
-                    with source:
-                        data = source.read(_MAX_MEMBER_BYTES + 1)
-                    release, relpath = where
-                    if release is None:
-                        _restore_state(base / "release.json", data)
-                        continue
-                    raw = _checked_file(data)
-                    if raw is None:
-                        continue
-                    store = stores.get(release)
-                    if store is None:
-                        store = stores[release] = Store(base / release)
-                        if not store.can_store:  # its manifest or files are read-only for this process
-                            raise read_only
-                    if store.status(relpath) == PRESENT:
-                        continue
-                    store.write(relpath, raw)
-                    count += 1
+            try:
+                with tarfile.open(local, "r") as tar:
+                    for member in tar:
+                        where = _archive_member(member)
+                        if where is None:
+                            continue
+                        source = tar.extractfile(member)
+                        if source is None:
+                            continue
+                        with source:
+                            data = source.read(_MAX_MEMBER_BYTES + 1)
+                        release, relpath = where
+                        if release is None:
+                            _restore_state(base / "release.json", data)
+                            continue
+                        raw = _checked_file(data)
+                        if raw is None:
+                            continue
+                        store = stores.get(release)
+                        if store is None:
+                            store = stores[release] = Store(base / release)
+                            if not store.can_store:  # its manifest or files are read-only for this process
+                                raise read_only
+                        if store.status(relpath) == PRESENT:
+                            continue
+                        store.write(relpath, raw)
+                        count += 1
+            except _DAMAGED as exc:  # cut off or broken: the files before the damage are taken, and counted
+                damage = exc
     finally:
         for store in stores.values():
             store.close()
-    if count:
-        _refresh(base)
+        if count:  # also when the archive ended early or a write failed: the open service sees what was taken
+            _refresh(base)
+    if damage is not None:
+        raise DamagedArchive(count, damage) from damage
     return count
 
 
@@ -1084,10 +1170,27 @@ def mirror(request: MirrorRequest, *, nc: Communities | None = None, progress: b
     return report
 
 
-class Exported(NamedTuple):
+class _Written(NamedTuple):
     path: Path
     #: Communities written.
     count: int
+
+
+class Exported(_Written):
+    """The file :func:`export` wrote and how many communities it holds (``path, count = export(...)``), and
+    ``notes``: what qualifies the list, as the notes of a search do (neuron filters and ``in:prompts`` that see
+    only the mirrored communities, the seed of a random order).  :func:`export` prints them, and a Markdown
+    export holds them under its query."""
+
+    notes: tuple[str, ...] = ()
+
+    def __new__(cls, path: Path, count: int, notes: Iterable[str] = ()) -> Exported:
+        self = super().__new__(cls, path, count)
+        self.notes = tuple(notes)
+        return self
+
+    def __repr__(self) -> str:
+        return f"Exported(path={self.path!r}, count={self.count!r}, notes={list(self.notes)!r})"
 
 
 def export(
@@ -1107,7 +1210,9 @@ def export(
     downloaded for an export.  A bad query fails before the file is created.  In CSV, a
     text cell that starts with ``=``, ``+``, ``-``, ``@`` (or a tab) gets a leading
     apostrophe, so that a spreadsheet shows it instead of computing it; NDJSON keeps
-    every value as it is.
+    every value as it is.  What qualifies the list (an export that sees only the mirrored
+    communities: neuron filters, ``in:prompts``) is printed, kept in ``notes`` of the
+    result and, in Markdown, written under the query.
     """
     from . import render
 
@@ -1119,7 +1224,7 @@ def export(
         raise ValueError(f"format must be one of csv, ndjson, md (got {kind!r})")
     q = SearchQuery(q=query, facets=False)
     # matched once: a bad (or too slow) query is an error here, not a broken file
-    found, parsed = nc.matching_parsed(q)
+    found, parsed, notes = nc.matching_parsed(q)
     whole = bool(parsed.neurons)  # hits found by a neuron: name the whole community, as a search does
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(path.name + ".part")
@@ -1129,7 +1234,7 @@ def export(
             if kind == "csv":
                 fh.write(render.csv_header())
             elif kind == "md":
-                fh.write(f"# Neuron communities export\n\nQuery: {render.code(query or '(all)')}\n\n")
+                fh.write(render.export_head(query or "(all)", notes))
             for c in found:
                 count += 1
                 if kind == "csv":
@@ -1155,7 +1260,9 @@ def export(
     except BaseException:
         part.unlink(missing_ok=True)
         raise
-    return Exported(path, count)
+    for note in notes:  # the file alone would look like the complete answer
+        print(f"Hinweis · note: {note}")
+    return Exported(path, count, notes)
 
 
 def download(path: str | Path) -> None:

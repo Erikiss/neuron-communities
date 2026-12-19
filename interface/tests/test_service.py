@@ -805,6 +805,75 @@ def test_a_random_order_says_its_seed(nc, monkeypatch):
     assert nc.search("sort:random seed:7").notes == []  # a given seed needs no note
 
 
+def test_an_export_that_sees_only_the_mirrored_communities_says_so_on_every_surface(nc, tmp_path, capsys):
+    # Before: the search of a query said that its neuron filter (or in:prompts) sees only the mirrored
+    # communities; the export of the same query (REST, command line, notebook) said nothing in any format,
+    # and its file, the answer people take away, looked complete.
+    from typer.testing import CliRunner
+
+    from nc_interface import notebook
+    from nc_interface.cli import app
+
+    from .conftest import serve
+
+    nc.mirror(MirrorRequest(ids=[fr.BIG]))
+    neurons = "neuron filters cover only the 1 of 14 communities whose detail files are mirrored"
+    prompts = "prompt search covers only the 1 of 14 communities whose detail files are mirrored"
+    assert [n[: len(neurons)] for n in nc.search("L1:77").notes] == [neurons]
+    found = nc.matching_parsed("L1:77")
+    assert [c.id for c in found.found] == [fr.BIG] and [n[: len(neurons)] for n in found.notes] == [neurons]
+    assert [n[: len(prompts)] for n in nc.matching_parsed("in:prompts plural").notes] == [prompts]
+    assert nc.matching_parsed("plural").notes == []  # the labels of every community are there
+    with serve(nc) as client:  # REST: a header in every format, the Markdown also under its query
+        for fmt in ("csv", "ndjson", "md"):
+            got = client.get("/api/v1/export", params={"q": "L1:77", "format": fmt})
+            posted = client.post("/api/v1/export", params={"format": fmt}, json={"q": "in:prompts plural"})
+            assert got.status_code == posted.status_code == 200
+            assert got.headers["x-nc-note"] == found.notes[0]
+            assert posted.headers["x-nc-note"].startswith(prompts)
+        md = client.get("/api/v1/export", params={"q": "L1:77", "format": "md"}).text
+        assert md.startswith(
+            '# Neuron communities export\n\nQuery: `{"q": "L1:77", "facets": false}`\n\n'
+            f"_Note: {found.notes[0]}_\n\n- 300101 · "
+        )
+        assert (
+            "x-nc-note" not in client.get("/api/v1/export", params={"q": "plural", "format": "csv"}).headers
+        )
+    exported = notebook.export("L1:77", tmp_path / "n.md", nc=nc)  # the notebook: printed, kept and written
+    path, count = exported  # still a pair
+    assert count == 1 and exported.notes == tuple(found.notes) and neurons in repr(exported)
+    assert f"_Note: {found.notes[0]}_" in path.read_text("utf-8")
+    assert f"Hinweis · note: {found.notes[0]}" in capsys.readouterr().out
+    assert notebook.export("plural", tmp_path / "p.csv", nc=nc).notes == ()
+    assert "Hinweis" not in capsys.readouterr().out
+    nc.deep.save()
+    env = {"NC_DATA_DIR": str(nc.settings.data_dir), "NC_RELEASE_URL": fr.RELEASE_URL, "NC_OFFLINE": "1"}
+    for args, note in (
+        (["export", "L1:77"], neurons),
+        (["export", "in:prompts plural", "-f", "ndjson", "-o", str(tmp_path / "p.ndjson")], prompts),
+        (["export", "L1:77", "-f", "md", "-o", str(tmp_path / "c.md")], neurons),
+    ):
+        out = CliRunner().invoke(app, args, env=env, catch_exceptions=False)
+        assert out.exit_code == 0, out.output
+        assert f"note: {note}" in " ".join(out.stderr.split()), args  # as a search says it
+    assert f"_Note: {found.notes[0]}_" in (tmp_path / "c.md").read_text("utf-8")
+    plain = CliRunner().invoke(app, ["export", "plural"], env=env, catch_exceptions=False)
+    assert plain.exit_code == 0 and "note:" not in plain.stderr
+
+
+def test_an_export_names_the_seed_of_its_random_order_to_repeat_it(nc, monkeypatch):
+    monkeypatch.setattr(search_module.secrets, "randbelow", lambda _n: 4242)
+    # every hit at once: no pages to go through, but the order can be repeated
+    assert nc.matching_parsed("sort:random").notes == [
+        "random order, seed 4242; add seed:4242 to the query to repeat this order"
+    ]
+    assert nc.matching_parsed("sort:random seed:7").notes == []
+    assert nc.matching_parsed(SearchQuery(q="seed:7", sort="name")).notes == [
+        "seed:7 orders only sort:random; this answer is sorted by name (leave out the other sort, or add "
+        "sort:random, to page through the random order)"
+    ]
+
+
 def test_every_page_of_a_random_export_keeps_one_order(nc, monkeypatch):
     seeds = iter(range(100, 200))
     monkeypatch.setattr(search_module.secrets, "randbelow", lambda _n: next(seeds))

@@ -1170,9 +1170,12 @@ def build_server(nc: Communities) -> MCPServer:
             no_jobs = "; it is offline (NC_OFFLINE=1) and runs no mirror jobs"
         elif nc.source.read_only_now():  # type: ignore[union-attr] - not a local release (above)
             no_jobs = "; its data directory is read-only, so it runs no mirror jobs"
+        elif limit < 1:
+            no_jobs = "; a job may cover no community (NC_MAX_MIRROR_COMMUNITIES is below 1), so it runs no mirror jobs"
         else:
             no_jobs = ""
-        mirror_more = f"\nThis server: at most {limit:,} {'community' if limit == 1 else 'communities'} per job{no_jobs}."
+        shown = max(limit, 0)
+        mirror_more = f"\nThis server: at most {shown:,} {'community' if shown == 1 else 'communities'} per job{no_jobs}."
 
     @tool(more=mirror_more)
     async def mirror_communities(

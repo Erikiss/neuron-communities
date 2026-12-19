@@ -478,6 +478,19 @@ def test_rest_api_on_a_local_release(lnc, built):
         assert client.get("/api/v1/mirror/jobs").json() == {"jobs": []}
 
 
+def test_the_list_pages_request_while_the_reader_types_is_answered(lnc):
+    # The list page searches while the reader types and sends the text as it is, every gamma in the gamma
+    # parameter (web/js/state.js apiParams, tests/web_state.mjs): "plural OR" on the way to "plural OR verb" with
+    # gamma 0.5 selected.  Added to the text as gamma:0.5, the gamma made it a 400 about a filter never typed.
+    with serve(lnc) as client:
+        for q in ("plural OR", "OR plural", "plural NOT", "NOT", "OR"):
+            r = client.get("/api/v1/search", params={"q": q, "gamma": "0.5", "limit": "100"})
+            assert r.status_code == 200, (q, r.text)
+        r = client.get("/api/v1/search", params={"q": "OR", "gamma": "0.5,64", "limit": "100"})
+        assert sorted(h["community"]["id"] for h in r.json()["hits"]) == ["0", "1", "2", "4"]
+        assert client.get("/api/v1/search", params={"q": "plural OR gamma:0.5"}).status_code == 400
+
+
 # --------------------------------------------------------------------------- the command line
 
 
@@ -617,6 +630,142 @@ def test_an_export_to_stdout_by_name_goes_where_stdout_goes(built, tmp_path, nam
         _, errors = child.communicate(timeout=120)
     assert child.returncode == 0, errors
     assert received == expected
+
+
+def _export_run(built: Path, tmp_path: Path, fmt: str = "csv") -> tuple[list[str], dict[str, str], bytes]:
+    """The command of a CSV export of the crafted release (control codes stay as they are), its environment and
+    the bytes that -o FILE writes for it."""
+    release = crafted(built, tmp_path)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("NC_", "PYTHONIOENCODING"))}
+    env.update(NC_DATA_DIR=str(tmp_path / "data"), NC_LOCAL_RELEASE=str(release), NC_OFFLINE="1")
+    run = [sys.executable, "-c", "from nc_interface.cli import app; app()", "export", "Plural", "-f", fmt]
+    reference = tmp_path / f"reference.{fmt}"
+    done = subprocess.run([*run, "-o", str(reference)], capture_output=True, env=env, timeout=120)
+    assert done.returncode == 0, done.stderr
+    return run, env, reference.read_bytes()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="/dev/stderr and /dev/fd/N are POSIX")
+@pytest.mark.parametrize(
+    "name", ["/dev/stderr", "/dev/fd/2", "/proc/self/fd/2", "/dev/fd/N", "/proc/self/fd/N"]
+)
+def test_an_export_to_another_descriptor_by_name_goes_where_it_goes(built, tmp_path, name):
+    # Before: only the names of standard output were written to their descriptor; -o /dev/stderr, /dev/fd/2
+    # or /dev/fd/3 opened the file behind it anew (Linux, with O_TRUNC): `2>> log` lost what the log held, and
+    # the closing "wrote ..." line landed in the data.
+    if name.startswith("/proc/") and not Path("/proc/self/fd").is_dir():
+        pytest.skip("no /proc")
+    run, env, expected = _export_run(built, tmp_path)
+    log = tmp_path / "log.csv"
+    log.write_bytes(b"what the log held\n")
+    with log.open("ab") as appended:
+        if name.endswith("/N"):  # a descriptor of its own, e.g. 3>> log
+            fd = appended.fileno()
+            done = subprocess.run(
+                [*run, "-o", name[:-1] + str(fd)], capture_output=True, pass_fds=(fd,), env=env, timeout=120
+            )
+            assert done.stderr == b""
+        else:  # 2>> log
+            done = subprocess.run(
+                [*run, "-o", name], stdout=subprocess.PIPE, stderr=appended, env=env, timeout=120
+            )
+            assert done.stdout == b""
+    assert done.returncode == 0
+    assert log.read_bytes() == b"what the log held\n" + expected  # appended, and no "wrote" line in it
+    # a descriptor that is not open is one red line, as a path that cannot be written
+    closed = subprocess.run([*run, "-o", "/dev/fd/9"], capture_output=True, text=True, env=env, timeout=120)
+    assert closed.returncode == 1 and closed.stdout == ""
+    assert " ".join(closed.stderr.split()) == "error: cannot write /dev/fd/9: Bad file descriptor"
+
+
+def _cli_env(built: Path, tmp_path: Path, *, buffered: bool) -> dict[str, str]:
+    """The environment of a ``communities`` process on a crafted local release.  ``buffered``: its standard
+    output is block-buffered, as in any shell (PYTHONUNBUFFERED, which some environments set, unset)."""
+    release = crafted(built, tmp_path)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NC_") and k != "PYTHONUNBUFFERED"}
+    env.update(NC_DATA_DIR=str(tmp_path / "data"), NC_LOCAL_RELEASE=str(release), NC_OFFLINE="1")
+    if not buffered:
+        env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a pipe closed early (EPIPE) is POSIX")
+@pytest.mark.parametrize("buffered", [True, False], ids=["buffered", "unbuffered"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("export", "Plural", "-o", "-"),
+        ("export", "Plural", "-o", "/dev/stdout"),
+        ("export", "Plural", "-f", "md", "-o", "-"),
+        ("export", "Plural"),  # as without -o
+        ("export", "Plural", "-f", "ndjson"),
+        ("show", "4", "-f", "txt", "-o", "-"),
+        ("show", "4", "-f", "txt"),
+        ("search", "Plural"),
+        ("--help",),
+    ],
+)
+def test_a_reader_that_stops_early_ends_the_command_quietly(built, tmp_path, args, buffered):
+    # Before: `export -o - | head` (the way the README and the help name for the text as it is in a pipe) ended
+    # with a red "error: cannot write -: Broken pipe".  And with the standard output block-buffered, as in any
+    # shell, a plain `export | head` or `search … | head` noticed the closed pipe only at Python's own flush at
+    # exit: status 120 and "Exception ignored … BrokenPipeError" on stderr.
+    env = _cli_env(built, tmp_path, buffered=buffered)
+    read, write = os.pipe()
+    os.close(read)  # the reader is gone before the first byte (as `| head -1` after its line)
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", "from nc_interface.cli import app; app()", *args],
+            stdout=write,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            timeout=120,
+        )
+    finally:
+        os.close(write)
+    assert done.returncode == 1
+    assert done.stderr == ""  # no red line, no traceback
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="needs /dev/full (a disk that is always full)")
+@pytest.mark.parametrize(
+    "args", [("export", "Plural"), ("export", "Plural", "-f", "md"), ("show", "4", "-f", "txt")]
+)
+def test_a_standard_output_that_fails_at_its_last_flush_is_one_red_line(built, tmp_path, args):
+    # Before: with the text still in the buffer when the command ended (`show 4 -f txt > FILE` on a full disk, or
+    # an export into a full device), the process ended with status 120 and "Exception ignored … OSError: [Errno
+    # 28] No space left on device" on stderr, which reads like a crash.
+    env = _cli_env(built, tmp_path, buffered=True)
+    with open("/dev/full", "w") as full:
+        done = subprocess.run(
+            [sys.executable, "-c", "from nc_interface.cli import app; app()", *args],
+            stdout=full,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            timeout=120,
+        )
+    assert done.returncode == 1
+    said = " ".join(done.stderr.split())
+    assert said.startswith("error: cannot write the standard output: No space left on device"), done.stderr
+    assert "Traceback" not in done.stderr and "Exception ignored" not in done.stderr
+
+
+@pytest.mark.parametrize("encoding", ["ascii", "cp1252"])
+@pytest.mark.parametrize("fmt", ["csv", "ndjson", "md"])
+def test_an_export_redirected_into_a_file_is_utf8_whatever_stdout_encodes(built, tmp_path, fmt, encoding):
+    # Before: `export > FILE` wrote through sys.stdout in its encoding (PYTHONIOENCODING, a locale, or a code
+    # page on Windows): it stopped at the first character that encoding lacks, with a partial file and status
+    # 1, where -o FILE and -o - write UTF-8 and finish.
+    run, env, expected = _export_run(built, tmp_path, fmt)
+    exported = tmp_path / f"redirected.{fmt}"
+    with exported.open("wb") as stdout:
+        done = subprocess.run(
+            run, stdout=stdout, stderr=subprocess.PIPE, env={**env, "PYTHONIOENCODING": encoding}, timeout=120
+        )
+    assert done.returncode == 0, done.stderr
+    assert exported.read_bytes() == expected
 
 
 def test_a_manifest_with_control_codes_is_refused(built, tmp_path, no_http):

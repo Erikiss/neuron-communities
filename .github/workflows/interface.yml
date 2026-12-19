@@ -78,8 +78,10 @@ jobs:
       # (they would talk to static.goodfire.ai) and slow (they run the pipeline's smoke test, which needs
       # torch).  Node (on the runner image) runs the page's own translation of every note wording of the
       # service (tests/test_web_notes.py with tests/web_notes.mjs), the note js/boot.js shows when the
-      # page's scripts failed or hang (tests/test_web_boot.py with tests/web_boot.mjs) and the decisions of
-      # js/ui.js about its messages in a frame (tests/test_web_ui.py with tests/web_ui.mjs).  The contract
+      # page's scripts failed or hang (tests/test_web_boot.py with tests/web_boot.mjs), the decisions of
+      # js/ui.js about its messages in a frame (tests/test_web_ui.py with tests/web_ui.mjs), that its code
+      # calls each of them (tests/test_web_ui_calls.py with tests/web_ui_calls.mjs) and the search request
+      # of the list (tests/test_web_state.py with tests/web_state.mjs).  The contract
       # tests of the hive and of PeTTa need checkouts of those projects (OMEGAHIVE_SRC, OMEGA_SRC, PETTA_PATH)
       # and are skipped here.
       - name: Test

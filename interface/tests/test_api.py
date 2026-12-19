@@ -1523,13 +1523,19 @@ def test_healthz_tries_the_release_again_only_from_the_local_data(nc, release, m
     monkeypatch.setattr(upstream.Store, "_open_manifest", broken)
     with serve(nc) as c:
         assert c.get("/healthz").status_code == 503
+        join_warm_threads()
+        assert c.get("/healthz").status_code == 503  # still broken: the retry failed on the storage again
         trouble["on"] = False
+        # A new data directory (a bind mount root owned at the first start, then fixed): the index was never
+        # stored, so the retry has nothing to load, but the storage opens now.  Before, /healthz stayed 503 until
+        # some client sent a data request; now it says what a fresh start says before its first download.
+        assert c.get("/healthz").status_code == 503  # the retry starts in the background
+        join_warm_threads()
         for _ in range(3):
-            assert c.get("/healthz").status_code == 503  # the index was never stored: nothing to load
-            join_warm_threads()
-        assert release.count("index.json") == 0
-        assert c.get("/api/v1/info").status_code == 200  # a request loads it, as always
-        wait_for(lambda: c.get("/healthz").status_code == 200, what="/healthz to recover")
+            assert c.get("/healthz").status_code == 200
+        assert release.count("index.json") == 0 and not nc.catalog_loaded  # nothing was downloaded for it
+        assert c.get("/api/v1/info").status_code == 200  # a request loads the index, as always
+        wait_for(lambda: c.get("/healthz").json()["ok"] is True and nc.catalog_loaded, what="the index")
     assert release.count("index.json") == 1
 
 

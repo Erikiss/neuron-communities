@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shlex
 import shutil
 import sqlite3
 import sys
@@ -32,7 +34,7 @@ runner = CliRunner()
 DETAIL_KEYS = [
     "id", "name", "class", "description", "taxonomy", "n_prompts", "n_neurons", "n_layers", "total", "gamma",
     "curated", "family", "neurons", "always_on", "member_key", "main_span", "n_spans_evaluated", "tests",
-    "coverage", "format", "topk", "tokens", "prompts",
+    "coverage", "format", "topk", "tokens", "prompts", "build",
 ]  # fmt: skip
 INDEX_KEYS = [
     "id", "name", "class", "gamma", "curated", "n_neurons", "n_layers", "layer_min", "layer_max", "n_prompts",
@@ -677,8 +679,9 @@ def test_a_kept_release_moved_in_as_the_message_says_is_whole_and_one_of_two_bui
         shutil.copy2(kept / name, mixed / name)
     report = check_release(mixed)
     assert not report["ok"] and report["problems"] == [
-        "communities/0.json and its entry in index.json differ in name and class: files of two builds (a release "
-        "moves into a directory whole: index.json, communities/ and local-release.json together)"
+        "communities/0.json, communities/1.json, communities/2.json and 4 more are of another build than "
+        "index.json: files of two builds (a release moves into a directory whole: index.json, communities/ and "
+        "local-release.json together)"
     ]
     # The steps the message names give the new release, whole.
     for name in (lw.MANIFEST_FILE, "index.json"):
@@ -687,6 +690,70 @@ def test_a_kept_release_moved_in_as_the_message_says_is_whole_and_one_of_two_bui
     for name in ("communities", "index.json", lw.MANIFEST_FILE):
         os.rename(kept / name, out / name)
     assert check_release(out)["ok"] and load(out)[1]["0"]["name"] == "new name 0"
+
+
+def test_the_commands_a_build_names_keep_a_path_with_a_space_whole(world, tmp_path):
+    # Before: "serve it: communities --local /x/my world's release serve" (and the same in the message of a kept
+    # release) named the path as it is: pasted into a shell, a space or a quote split it or left the line open.
+    out = tmp_path / "my world's release"
+    args = ["local", "build", "--world", str(world), "--out", str(out), "--geometry", GEOMETRY]
+    result = runner.invoke(
+        app, [*args, "--gammas", "all", "--min-prompts", "1"], env={"COLUMNS": "1000"}, catch_exceptions=False
+    )
+    assert result.exit_code == 0, result.output
+    line = next(line for line in result.stdout.splitlines() if line.startswith("serve it: "))
+    assert shlex.split(line.removeprefix("serve it: ")) == ["communities", "--local", str(out), "serve"]
+
+    def save_notes(stage: str, done: int, total: int) -> None:
+        if not (out / "NOTES.md").exists():
+            (out / "NOTES.md").write_text("mine")
+
+    with pytest.raises(lw.BuildError) as raised:
+        build(world, out, force=True, progress=save_notes)
+    kept = tmp_path / f"{out.name}.built-{os.getpid()}"
+    command = re.search(r"serve it from there \((.+?)\), or put it into --out", str(raised.value))
+    assert command and shlex.split(command.group(1)) == ["communities", "--local", str(kept), "serve"]
+    assert lw.check_release(kept)["ok"]
+
+
+def test_a_release_of_two_builds_that_agree_in_name_and_class_is_found(world, tmp_path):
+    # Before: `local check` compared only name, class, gamma and neuron count of a detail file with its entry in
+    # index.json: two builds that differ in a description or in their prompts (--max-prompts) passed as one, and
+    # the server served the index of one build with the detail files of the other.
+    labels = {"0": {"name": "plural nouns", "class": "grammar", "description": "the old description"}}
+    build(world, tmp_path / "a", labels=write_labels(tmp_path / "a.json", labels))
+    labels["0"]["description"] = "a new description"
+    build(world, tmp_path / "b", labels=write_labels(tmp_path / "b.json", labels), max_prompts=2)
+    for name in ("index.json", lw.MANIFEST_FILE):  # b's index and manifest, a's detail files
+        mixed = tmp_path / "mixed"
+        shutil.rmtree(mixed, ignore_errors=True)
+        shutil.copytree(tmp_path / "a", mixed)
+        shutil.copy2(tmp_path / "b" / name, mixed / name)
+        report = check_release(mixed)
+        assert not report["ok"], name
+        if name == "index.json":
+            assert report["problems"] == [
+                "local-release.json and index.json are files of two builds (a release moves into a directory "
+                "whole: index.json, communities/ and local-release.json together)",
+                "communities/0.json, communities/1.json, communities/2.json and 4 more are of another build than "
+                "index.json: files of two builds (a release moves into a directory whole: index.json, communities/ "
+                "and local-release.json together)",
+            ]
+        else:
+            assert report["problems"] == [
+                "local-release.json and index.json are files of two builds (a release moves into a directory "
+                "whole: index.json, communities/ and local-release.json together)"
+            ]
+    one = tmp_path / "one"  # a detail file of the other build among the rest
+    shutil.copytree(tmp_path / "a", one)
+    shutil.copy2(tmp_path / "b" / "communities" / "0.json", one / "communities" / "0.json")
+    assert check_release(one)["problems"] == [
+        "communities/0.json is of another build than index.json: files of two builds (a release moves into a "
+        "directory whole: index.json, communities/ and local-release.json together)"
+    ]
+    assert check_release(tmp_path / "a")["ok"] and check_release(tmp_path / "b")["ok"]
+    stamps = {load(tmp_path / "a")[0]["build"], load(tmp_path / "b")[0]["build"]}
+    assert len(stamps) == 2 and all(re.fullmatch(r"[0-9a-f]{24}", s) for s in stamps)
 
 
 def test_a_release_another_build_wrote_meanwhile_needs_force_as_at_the_start(world, tmp_path):

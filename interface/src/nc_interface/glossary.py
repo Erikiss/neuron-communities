@@ -240,7 +240,8 @@ Base URL: {base}
      suff:<0.1 curated:yes has:detail in:prompts sort:prompts
    - OR joins the words or phrases on either side of it; next to a filter, a neuron, an id or an excluded
      term it is refused (filters always apply, every neuron named must be in the community, several ids
-     find any of them without OR).
+     find any of them without OR). sort:, seed: and match: apply wherever they stand: OR and NOT do not
+     see them.
    - sort keys: relevance, prompts, neurons, layers, layer, nec, suff, gamma, name, id, random.
      sort:random without a seed draws one and names it in `notes`; keep seed:N in q on every page
      (next_offset), or the next page is shuffled anew and repeats or misses communities. seed:N with no
@@ -320,7 +321,8 @@ Base URL: {base}
      class:unlabelled gamma:0.5 neurons:<=16 layers:>=3 prompts:>=10 nec:>=1.5 suff:<0.1 sort:gamma
    - OR joins the words or phrases on either side of it; next to a filter, a neuron, an id or an excluded
      term it is refused (filters always apply, every neuron named must be in the community, several ids
-     find any of them without OR).
+     find any of them without OR). sort:, seed: and match: apply wherever they stand: OR and NOT do not
+     see them.
    - sort keys: relevance, prompts, neurons, layers, layer, nec, suff, gamma, name, id, random.
      sort:random without a seed draws one and names it in `notes`; keep seed:N in q on every page
      (next_offset), or the next page is shuffled anew and repeats or misses communities. seed:N with no

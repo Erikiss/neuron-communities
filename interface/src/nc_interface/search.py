@@ -46,7 +46,9 @@ structured ``curated``/``mirrored``) they are an error.  The list filters ``clas
 class (every neuron named, by contrast, must be in the community).  ``OR`` joins the word or phrase before
 it with the one after it: next to a filter, a neuron, an id or an excluded term (``NOT x``, ``-x``) it is an
 error instead of joining nothing or the next word (at the very start or end of a query it joins nothing and
-changes nothing).  ``match:`` applies to the whole query, wherever it stands; a regular expression matches
+changes nothing).  ``sort:``, ``seed:`` and ``match:`` keep no community out: OR and NOT do not see them
+(``plural OR seed:5`` is ``plural OR``, ``plural NOT seed:5 verb`` is ``plural NOT verb``, each in the order
+of seed 5).  ``match:`` applies to the whole query, wherever it stands; a regular expression matches
 the original text (ignoring case only), words, phrases and substrings match without accents and case.  The
 word joiners that Markdown for GFM views puts into addresses (U+2060) mean nothing in a query.
 ``sort:random`` without ``seed:`` shuffles anew on every call: to page through one random order, keep the
@@ -518,6 +520,8 @@ class ParsedQuery:
     query: SearchQuery = field(default_factory=SearchQuery)
     #: Remarks for the caller's notes, e.g. the seed drawn for ``sort:random``.
     notes: list[str] = field(default_factory=list)
+    #: The seed drawn for ``sort:random`` when the query gave none (its note is :func:`random_order_note`).
+    drawn_seed: int | None = None
     #: The matching time that the regular expressions of this search may still take.
     regex: RegexBudget = field(default_factory=RegexBudget)
 
@@ -780,6 +784,11 @@ FILTER_KEYS = (
 )
 #: The only filter that can be negated (``-class:topic``, ``NOT class:topic``).
 _NEGATABLE = ("class", "cls")
+#: Filters that keep no community out: they order the hits or say how the terms match, wherever they stand.
+#: OR and NOT do not see them (``plural OR seed:5`` is ``plural OR`` and ``plural NOT seed:5`` is ``plural NOT``,
+#: each in the order of seed 5), so that a seed added to a query to page through it (as its notes say) never
+#: meets an operator at the end of the query; ``-seed:5`` is still an error.
+OPTION_KEYS = frozenset({"sort", "seed", "match"})
 
 _TOKEN = re.compile(r'(-?)"([^"]*)"|(\S+)')
 _NEURON_SHAPE = re.compile(r"^L\d{1,3}(?::|/N|_N|\.)\d{1,6}$", re.IGNORECASE)
@@ -966,14 +975,17 @@ def parse_query(
                     plain = Term(unescaped, kind, negate=negate)
         else:
             tok = bare
-            by_not, pending_not = pending_not, False
-            negate = by_not
             # inline filter key:value (no space after the colon); -class:… and NOT class:… leave classes out
             fm = None if _NEURON_SHAPE.match(tok) else _FILTER_SHAPE.fullmatch(tok)
+            # An option (OPTION_KEYS) keeps no community out: a NOT before it waits for the next term, as an OR
+            # joins across it (``plural NOT seed:5 verb`` leaves verb out, in the order of seed 5).
+            option = fm is not None and not fm.group(1) and fm.group(2).lower() in OPTION_KEYS
+            by_not, pending_not = (False, pending_not) if option else (pending_not, False)
+            negate = by_not
             if fm is not None:
                 minus, key, val = fm.groups()
                 is_filter = key.lower() in FILTER_KEYS
-                if is_filter:
+                if is_filter and not (key.lower() in OPTION_KEYS and not (negate or minus)):
                     not_joinable(
                         f"{tok} is a filter, and every filter applies to the whole search (class:, gamma: and "
                         "id: take alternatives themselves: class:grammar,topic)"
@@ -1053,11 +1065,16 @@ def parse_query(
                 "other sort, or add sort:random, to page through the random order)"
             )
     if q.sort == "random" and q.seed is None:
-        q.seed = secrets.randbelow(1_000_000)
-        parsed.notes.append(
-            f"random order, seed {q.seed}; add seed:{q.seed} to the query to page through or repeat this order"
-        )
+        q.seed = parsed.drawn_seed = secrets.randbelow(1_000_000)
+        parsed.notes.append(random_order_note(q.seed))
     return parsed
+
+
+def random_order_note(seed: int, *, paged: bool = True) -> str:
+    """The note on the seed drawn for ``sort:random``: how to page through or repeat its order (``paged``), or
+    for an answer that holds every hit at once (an export) how to repeat it."""
+    again = "page through or repeat this order" if paged else "repeat this order"
+    return f"random order, seed {seed}; add seed:{seed} to the query to {again}"
 
 
 def _bare_term(tok: str, match: str, negate: bool) -> Term:
@@ -1077,21 +1094,12 @@ def _apply_match(q: SearchQuery, text: str) -> None:
 
     ``match:`` says how every bare term of the query matches, so ``s.ppress match:regex`` must read
     ``s.ppress`` as a regular expression just like ``match:regex s.ppress``; the last ``match:`` wins.
-    A negated one (``-match:…``, ``NOT match:…``) is left to the main pass, which refuses it.
+    A NOT before it does not negate it but waits for the next term (:data:`OPTION_KEYS`); ``-match:…`` is
+    left to the main pass, which refuses it.
     """
-    pending_not = False
     for m in _TOKEN.finditer(text):
         tok = m.group(3)
-        if tok is None:  # a quoted phrase
-            pending_not = False
-            continue
-        if tok == "OR":
-            continue
-        if tok == "NOT":
-            pending_not = True
-            continue
-        negate, pending_not = pending_not, False
-        if negate or _NEURON_SHAPE.match(tok):
+        if tok is None or _NEURON_SHAPE.match(tok):  # a quoted phrase, or a neuron
             continue
         fm = _FILTER_SHAPE.fullmatch(tok)
         if fm is not None and not fm.group(1) and fm.group(2).lower() == "match":

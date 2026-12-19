@@ -52,6 +52,18 @@ def test_defaults_and_blank_variables(monkeypatch):
     assert s.user_agent == DEFAULT_USER_AGENT and s.api_keys == () and s.allowed_hosts == ()
 
 
+def test_settings_that_list_names_take_text_as_a_comma_separated_list():
+    s = Settings().with_overrides(
+        api_keys="k-secret-1", allowed_hosts=" a.example, ,b.example ", cors_origins=""
+    )
+    assert (s.api_keys, s.allowed_hosts, s.cors_origins) == (("k-secret-1",), ("a.example", "b.example"), ())
+    assert Settings(api_keys=["k1", "k2"]).api_keys == ("k1", "k2")  # any list of texts, as given
+    assert Settings(cors_origins=None).cors_origins == ()
+    for odd in (b"k-secret-1", 7, ["k1", 7], [b"k1"]):
+        with pytest.raises(TypeError, match="api_keys takes text or a list of texts"):
+            Settings(api_keys=odd)
+
+
 def test_a_bad_yes_no_value_names_the_variable(monkeypatch):
     monkeypatch.setenv("NC_OFFLINE", "maybe")
     with pytest.raises(ValueError, match="NC_OFFLINE='maybe' is not a yes/no value"):

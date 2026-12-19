@@ -26,7 +26,9 @@ export function onMirrorChange(fn) {
 let status = null;
 /**
  * What this server allows API mirror jobs: { max_per_job, allowed, refusal } (older servers say nothing; a
- * server that runs none says why in `refusal`: switched off, offline, a read-only data directory).
+ * server that runs none says why in `refusal`: switched off, offline, a read-only data directory).  Read when the
+ * page loads, after a job, and whenever the page offers to mirror a community (a server's data directory can turn
+ * read-only while the page is open: a write there failed).
  */
 const policy = { max_per_job: null, allowed: null, refusal: null };
 let offline = false;
@@ -53,12 +55,17 @@ function takePolicy(mirror) {
  * Why this server runs no mirror job, in the interface language where the page knows the server's reason, in
  * the server's own words otherwise (never a setting the server did not name); null where it runs them.  A
  * server that gives no reason (older ones) refused jobs only when switched off (NC_ALLOW_MIRROR=0) or offline.
+ * A job may cover at most `max_per_job` communities: below 1, every job is refused, also where a server does
+ * not say so (allowed: true).
  */
 export function mirrorRefusal() {
   if (offline) return t('mirror.offline');
-  if (policy.allowed !== false) return null;
-  if (!policy.refusal) return t('mirror.notAllowed');
-  return serverReason(policy.refusal) ?? `${t('mirror.forbidden')}: ${policy.refusal}`;
+  if (policy.allowed === false) {
+    if (!policy.refusal) return t('mirror.notAllowed');
+    return serverReason(policy.refusal) ?? `${t('mirror.forbidden')}: ${policy.refusal}`;
+  }
+  if (policy.max_per_job != null && policy.max_per_job < 1) return t('mirror.noJobs');
+  return null;
 }
 
 /** The footer block.  `info` is GET api/v1/info (its `offline` flag and the mirror numbers). */
@@ -176,7 +183,14 @@ function renderLocal() {
     status.damaged_files ? h('span', { class: 'warn-text small' }, icon('warn', 13), t('mirror.damaged', { n: Number(status.damaged_files) })) : null));
 }
 
+/**
+ * What the page says when the server did not take a mirror job: a refusal (403) whose reason the page knows in
+ * its own words (serverReason: switched off, offline, a read-only data directory...), any other answer as the
+ * server gives it after what it means ("Mirroring not allowed: …").
+ */
 function explain(err) {
+  const known = err.status === 403 ? serverReason(err.detail) : null;
+  if (known) return known;
   const lead = err.status === 403 ? t('mirror.forbidden') : err.status === 409 ? t('mirror.conflict') : err.status === 429 ? t('mirror.busy') : errorTitle(err);
   return err.detail ? `${lead}: ${err.detail}` : lead;
 }
@@ -211,9 +225,11 @@ async function startAll(ev) {
   } catch (err) {
     if (isAbort(err)) return;
     if (refused(err)) {
-      // the server's explanation stays in the footer instead of the button
+      // the server's explanation stays in the footer instead of the button; a server that stopped taking jobs
+      // since the page asked (its data directory turned read-only) says so in GET api/v1/mirror too
       refusal = explain(err);
       render();
+      if (err.status === 403) refreshStatus();
       return;
     }
     toast(explain(err), { kind: 'error', timeout: 9000 });
@@ -345,5 +361,5 @@ export function isOffline() {
 
 /** False when the server said that it runs no API mirror jobs (mirrorRefusal says why; older servers: unknown, true). */
 export function mirrorAllowed() {
-  return !offline && policy.allowed !== false;
+  return mirrorRefusal() === null;
 }

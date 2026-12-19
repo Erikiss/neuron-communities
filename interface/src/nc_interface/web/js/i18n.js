@@ -477,6 +477,7 @@ const S = {
   'mirror.offline': ['Der Server läuft offline (NC_OFFLINE=1); Downloads sind abgeschaltet.', 'The server runs offline (NC_OFFLINE=1); downloads are switched off.'],
   'mirror.notAllowed': ['Spiegeln ist auf diesem Server abgeschaltet (NC_ALLOW_MIRROR=0).', 'Mirroring is switched off on this server (NC_ALLOW_MIRROR=0).'],
   'mirror.readOnly': ['Das Datenverzeichnis dieses Servers ist schreibgeschützt: Er spiegelt nichts und lädt nichts nach; er liest den vorhandenen Spiegel, wie er ist.', "This server's data directory is read-only: it mirrors and downloads nothing, and serves the existing mirror as it is."],
+  'mirror.noJobs': ['Spiegel-Jobs sind auf diesem Server abgeschaltet: Ein Job darf keine Community umfassen (NC_MAX_MIRROR_COMMUNITIES unter 1).', 'Mirror jobs are switched off on this server: a job may cover no community (NC_MAX_MIRROR_COMMUNITIES below 1).'],
   'mirror.confirm': ['Alle fehlenden Detaildateien jetzt herunterladen?', 'Download all missing detail files now?'],
   'mirror.confirmPlan': [['{n} Detaildatei (etwa {size}) jetzt herunterladen?', '{n} Detaildateien (etwa {size}) jetzt herunterladen?'], ['Download {n} detail file (about {size}) now?', 'Download {n} detail files (about {size}) now?']],
   'mirror.download': ['Herunterladen', 'Download'],
@@ -580,6 +581,7 @@ const MIRROR_REFUSALS = new Map([
   ['mirror jobs are switched off on this server (NC_ALLOW_MIRROR=0)', 'mirror.notAllowed'],
   ['the server is offline (NC_OFFLINE=1); nothing can be downloaded', 'mirror.offline'],
   ['the data directory of this server is read-only: nothing downloaded could be kept (a finished mirror on a read-only mount is served as it is)', 'mirror.readOnly'],
+  ['a mirror job may cover no community on this server (NC_MAX_MIRROR_COMMUNITIES is below 1)', 'mirror.noJobs'],
 ]);
 const NOT_MIRRORED_RE = /^\S+ is not in the local mirror and (.+)$/;
 
