@@ -1,9 +1,9 @@
-// A small DOM for Node: enough of a browser for the page's own modules (js/ui.js, js/community.js, js/mirror.js and
-// what they import) to run their code as they do in a frame of a notebook, with everything the browser would say
-// set by the checks instead: where each box is (getBoundingClientRect), which part of the frame the window shows
-// (IntersectionObserver), whether the page has the focus or is hidden, what window.open and window.print do, what
-// the server answers (fetch) and what time it is (setTimeout, requestAnimationFrame and performance.now run on a
-// clock the checks move).
+// A small DOM for Node: enough of a browser for the page's own modules (js/ui.js, js/community.js, js/mirror.js,
+// js/search.js and what they import) to run their code as they do in a frame of a notebook, with everything the
+// browser would say set by the checks instead: where each box is (getBoundingClientRect), which part of the frame
+// the window shows (IntersectionObserver), whether the page has the focus or is hidden, what window.open and
+// window.print do, what the server answers (fetch) and what time it is (setTimeout, requestAnimationFrame and
+// performance.now run on a clock the checks move).
 // It is not a browser: no CSS, no layout.  A box the checks did not place has no size, except the messages of
 // ui.js, whose size the checks set (sizeOf) and whose place follows from the left and top that ui.js gives them.
 // Used by tests/web_ui_dom.mjs; not a check of its own.
@@ -520,6 +520,15 @@ export class Element extends Node {
 
   get title() {
     return this.getAttribute('title') || '';
+  }
+
+  set title(v) {
+    this.setAttribute('title', v);
+  }
+
+  /** The options of a <select>. */
+  get options() {
+    return this.querySelectorAll('option');
   }
 
   get href() {

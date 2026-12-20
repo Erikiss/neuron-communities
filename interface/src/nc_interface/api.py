@@ -1131,11 +1131,15 @@ def create_app(
         responses={**_errors(413), **DATA},
         summary="Start downloading detail files in the background",
         description="The answer: the job (as `GET /api/v1/mirror/jobs/{job_id}` shows it), which fetches "
-        "what this request's plan lacks, with the `notes` and `not_in_release` of that plan as "
-        "`POST /api/v1/mirror/plan` gives them (for a `query`: a neuron filter or in:prompts sees only the "
-        "communities whose detail files are mirrored, so such a plan holds only those; sort:random names the "
-        "seed it drew, with which the query selects the same communities again). Answers 429 when too many "
-        f"jobs are waiting already. {MIRROR_LIMIT}",
+        "what this request's plan lacks, with the `sample`, `notes` and `not_in_release` of that plan as "
+        "`POST /api/v1/mirror/plan` gives them (`sample`: the first 20 communities of the plan; for a "
+        "`query`: a neuron filter or in:prompts sees only the communities whose detail files are mirrored, "
+        "so such a plan holds only those; sort:random names the seed it drew, with which the query selects "
+        "the same communities again as long as its hits stay the same: those of lacks:detail change once the "
+        "job has mirrored its communities). A queued or running job that already fetches every file the plan "
+        "lacks is the answer itself, with its own id, label and counts, unless it is being cancelled, has "
+        "given up a file or stopped early. Answers 429 when too many jobs are waiting already. "
+        f"{MIRROR_LIMIT}",
     )
     def mirror_start(
         request: MirrorRequest,
@@ -1149,11 +1153,15 @@ def create_app(
         ] = "",
     ) -> dict[str, Any]:
         # A bad label: 400 before any refusal; switched off, offline, too large: 403; too many jobs
-        # waiting: 429; a bad request: 400 (handlers).  Planned once: the answer's notes are those of the
-        # plan the job was given (a second plan of sort:random without a seed would draw other communities).
+        # waiting: 429; a bad request: 400 (handlers).  Planned once: the answer's sample and notes are those
+        # of this request's plan, which a new job was given or whose missing files the job handed back
+        # already fetches (a second plan of sort:random without a seed would draw other communities).  The
+        # sample names them where the seed cannot: after lacks:detail the query has other hits once the job
+        # has mirrored them.
         check_label(label)
         plan = nc.mirror_job_plan(request)
-        return _with_notes(nc.mirror_in_background(request, label, plan=plan).as_dict(), request, plan)
+        job = nc.mirror_in_background(request, label, plan=plan)
+        return _with_notes({**job.as_dict(), "sample": plan.communities[:20]}, request, plan)
 
     @app.get(
         "/api/v1/mirror/jobs",

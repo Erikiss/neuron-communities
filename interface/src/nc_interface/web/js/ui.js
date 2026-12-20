@@ -583,8 +583,10 @@ const NO_HOME = 'a, button, label, h1, h2, h3, h4, h5, h6, summary, details, for
  * Where a message that stays goes in the page (stickyNote): right after where the reader is (`opener`, the element
  * with the focus), so that Tab and a screen reader's reading reach it next, not after the whole page; outside the
  * containers of NO_HOME around that control.  In a box with the focus that holds controls (<main>, which the page
- * focuses after it changed), at its start; after one that holds none (a title).  At the start of the page where
- * nothing has the focus; in `dialog`, the dialog it belongs to, at its end where the focus is not in it.
+ * focuses after it changed), at the start of the part of it that is shown and holds controls (the view of the list
+ * or of a page, which the page draws anew as the reader goes on: the message then shows anew where the reader is);
+ * after one that holds none (a title).  At the start of the page where nothing has the focus; in `dialog`, the
+ * dialog it belongs to, at its end where the focus is not in it.
  * -> [parent, the node it goes before (null: at the end)]
  */
 function homeOf(opener, dialog) {
@@ -594,7 +596,10 @@ function homeOf(opener, dialog) {
   for (let p = opener.parentElement; p && p !== root; p = p.parentElement) {
     if (p.matches(NO_HOME)) at = p;
   }
-  if (at === opener && !isControl(opener) && opener.querySelector(CONTROLS)) return [opener, opener.firstChild];
+  if (at === opener && !isControl(opener) && opener.querySelector(CONTROLS)) {
+    const box = [...opener.children].find((c) => !c.hidden && c.querySelector(CONTROLS)) || opener;
+    return [box, box.firstChild];
+  }
   return [at.parentNode, at.nextSibling];
 }
 
@@ -632,14 +637,15 @@ let notesAsked = 0; // messages asked for (stickyNote): one still waiting for wi
  * waits at the top of the frame's view; where the window shows only the frame's end, it ends 8 px above the
  * frame's lower edge.  A message at a control scrolls into view by the least it takes.  In the page it comes right
  * after where the reader is (homeOf: next for Tab and for a screen reader), shown in the top layer; where the page
- * draws that place anew (a new search, back to the list), it shows anew, where the reader is then.  `focus`, one
- * of `row`, takes the focus where the reader's keys go nowhere else and the message is wholly in sight
- * (takesFocus): it is then an alert dialog, not modal, and when it closes the focus goes back to where it was (to
- * a popover's button when the popover closed meanwhile, as a popover does when the focus leaves it).  Where the
+ * draws that place anew (a new search, back to the list, another community), it shows anew, where the reader is
+ * then.  `focus`, one of `row`, takes the focus where the reader's keys go nowhere else and the message is wholly in
+ * sight (takesFocus): it is then an alert dialog, not modal, and when it closes the focus goes back to where it was
+ * (to a popover's button when the popover closed meanwhile, as a popover does when the focus leaves it).  Where the
  * reader is on another control meanwhile (typing a new search), or outside the page, or the message is not wholly
  * in sight, it is a status that takes no key of the reader's: the next Tab or the next few reach it, and a live
- * region that was on the page before says it.  While a modal dialog is open everything else is inert: the message
- * shows in the dialog when `anchor` is in it, otherwise once the dialog has closed.
+ * region that was on the page before says it.  A message shown anew takes the focus only where it had it when the
+ * page drew its place anew (`noFocus` otherwise: a status).  While a modal dialog is open everything else is inert:
+ * the message shows in the dialog when `anchor` is in it, otherwise once the dialog has closed.
  */
 function stickyNote(note) {
   const asked = ++notesAsked;
@@ -649,10 +655,11 @@ function stickyNote(note) {
 }
 
 /** stickyNote, once the part of the frame in sight is known (`part`: withSeenPart). */
-function showNote({ title, text, row, focus, anchor }, part) {
+function showNote(note, part) {
+  const { title, text, row, focus, anchor, noFocus = false } = note;
   const dialog = anchor instanceof Element ? anchor.closest('dialog[open]') : null;
   if (waitsForModals({ modals, inDialog: !!dialog })) {
-    afterModals = () => stickyNote({ title, text, row, focus, anchor });
+    afterModals = () => stickyNote(note);
     return;
   }
   closeNote?.();
@@ -672,16 +679,23 @@ function showNote({ title, text, row, focus, anchor }, part) {
     else if (at.isConnected) placeAt(el, at, part);
   };
   // The page may draw the box the message is in anew (a list that searched anew, the list again after a
-  // community): the message shows anew where the reader is then, a frame later, once the page has given the focus
-  // back (app.js: to the card of the community), unless a later message was asked for meanwhile (stickyNote).  (In
-  // a dialog it goes with the dialog.)
+  // community, another community): the message shows anew where the reader is then, a frame later, once the page
+  // has given the focus back (app.js: to the card of the community, to <main> or the title of a new page), unless a
+  // later message was asked for meanwhile (stickyNote).  It takes the focus again only where it had it then
+  // (`holds`: the focus went into it and nowhere else since, as where the page drew its box anew under it); one the
+  // reader left (for a link to another community) or never entered shows as a status, and the focus stays where
+  // the page put it (a new page's title).  (In a dialog it goes with the dialog.)
   const asked = notesAsked;
+  let holds = false;
+  const trackFocus = (ev) => {
+    holds = el.contains(ev.target);
+  };
   const keep = inPage && !dialog && typeof MutationObserver === 'function'
     ? new MutationObserver(() => {
       if (el.isConnected || closeNote !== close) return;
       close();
       requestAnimationFrame(() => {
-        if (asked === notesAsked) stickyNote({ title, text, row, focus, anchor });
+        if (asked === notesAsked) stickyNote({ ...note, noFocus: !holds });
       });
     })
     : null;
@@ -689,6 +703,7 @@ function showNote({ title, text, row, focus, anchor }, part) {
     if (closeNote !== close) return;
     closeNote = null;
     keep?.disconnect();
+    document.removeEventListener('focusin', trackFocus, true);
     if (inPage) window.removeEventListener('resize', place);
     const hadFocus = el.contains(document.activeElement);
     if (inPage) el.remove();
@@ -708,7 +723,8 @@ function showNote({ title, text, row, focus, anchor }, part) {
     keep?.observe(document.body, { childList: true, subtree: true });
   } else if (!showToast(el)) return;
   closeNote = close;
-  const take = takesFocus({
+  document.addEventListener('focusin', trackFocus, true); // before it takes the focus: `holds` follows that too
+  const take = !noFocus && takesFocus({
     hasFocus: document.hasFocus(),
     onAnchor: anchor instanceof Element && opener instanceof Element && anchor.contains(opener),
     onControl: isControl(opener),

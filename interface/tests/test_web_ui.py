@@ -204,7 +204,11 @@ def test_the_page_shows_a_frame_message_where_the_reader_is() -> None:
             "takesFocus: the message is not wholly in sight",
         ),
         # the page decides on its own again whether a message takes the focus
-        ("const take = takesFocus({", "const take = Boolean({", "ui.js calls takesFocus"),
+        (
+            "const take = !noFocus && takesFocus({",
+            "const take = !noFocus && Boolean({",
+            "ui.js calls takesFocus",
+        ),
         # the focus goes to a control in a popover that closed, not to the popover's button
         (
             "return candidates.find(usable) || null;",
@@ -431,12 +435,27 @@ def test_a_page_that_would_misplace_or_mistake_a_frame_message_is_refused(
             "if (p.matches(NO_HOME)) { at = p; break; }",
             "a link of the search help: the message takes the focus and stays after the search form",
         ),
-        # ... or after <main> with the focus, behind all of the page, instead of at its start
+        # ... or after <main> with the focus, behind all of the page, instead of at the start of its view
         (
             "js/ui.js",
-            "if (at === opener && !isControl(opener) && opener.querySelector(CONTROLS)) return [opener, opener.firstChild];",
-            "",
-            "<main> with the focus, the page without it: a status first in <main>",
+            "if (at === opener && !isControl(opener) && opener.querySelector(CONTROLS)) {",
+            "if (false) {",
+            "<main> with the focus, the page without it: a status first in the shown view in <main>",
+        ),
+        # ... or at the start of <main> itself, which no page change draws anew: back in the list from another
+        # community, the message stays there, out of sight, without the focus and 19 Tabs from the reader's card
+        (
+            "js/ui.js",
+            "const box = [...opener.children].find((c) => !c.hidden && c.querySelector(CONTROLS)) || opener;",
+            "const box = opener;",
+            "back to the list from another community: the message shows anew right after the heading of the card",
+        ),
+        # ... or at the start of a view that is hidden (the list's, while a community page shows)
+        (
+            "js/ui.js",
+            "(c) => !c.hidden && c.querySelector(CONTROLS)",
+            "(c) => c.querySelector(CONTROLS)",
+            "another community: the message shows anew first in the page's view in <main>",
         ),
         # ... in the page's layout instead of the top layer, cut off or moved by the boxes around it
         (
@@ -456,7 +475,7 @@ def test_a_page_that_would_misplace_or_mistake_a_frame_message_is_refused(
         (
             "js/ui.js",
             "close();\n      requestAnimationFrame(() => {\n"
-            "        if (asked === notesAsked) stickyNote({ title, text, row, focus, anchor });\n"
+            "        if (asked === notesAsked) stickyNote({ ...note, noFocus: !holds });\n"
             "      });",
             "showInPage(el, document.activeElement, null);\n      place();",
             "a list that searched anew: the message shows anew at the search field",
@@ -472,9 +491,32 @@ def test_a_page_that_would_misplace_or_mistake_a_frame_message_is_refused(
         # ... or it shows anew over a later message, which is lost
         (
             "js/ui.js",
-            "if (asked === notesAsked) stickyNote({ title, text, row, focus, anchor });",
-            "stickyNote({ title, text, row, focus, anchor });",
+            "if (asked === notesAsked) stickyNote({ ...note, noFocus: !holds });",
+            "stickyNote({ ...note, noFocus: !holds });",
             "a later message asked for while one waits to show anew: the later one shows",
+        ),
+        # ... or it takes the focus anew where the reader had left it or never was in it (a link to another
+        # community): from the new page's title, which a screen reader then never reads out
+        (
+            "js/ui.js",
+            "stickyNote({ ...note, noFocus: !holds })",
+            "stickyNote(note)",
+            "a status, then another community: the message shows anew right after the new page's title, a status",
+        ),
+        # ... or the page learns that it should not, and takes the focus all the same
+        (
+            "js/ui.js",
+            "const take = !noFocus && takesFocus({",
+            "const take = takesFocus({",
+            "another community: the message shows anew first in the page's view in <main>, at the top of the part in sight, a status",
+        ),
+        # ... or it never notes that it has the focus: drawn anew under the reader's keys, it shows anew without
+        # them, and the focus is lost to the page itself
+        (
+            "js/ui.js",
+            "document.addEventListener('focusin', trackFocus, true);",
+            "",
+            "drawn anew under the focus: the message shows anew and takes the focus back",
         ),
         # a status comes with its text in a live region of its own, which a screen reader need not announce
         (
@@ -594,6 +636,29 @@ def test_a_page_that_would_misplace_or_mistake_a_frame_message_is_refused(
             "",
             "job refused (403): the page asks the server's mirror policy again",
         ),
+        # The list drawn anew under the reader's card (back from a community with its search changed, a refresh
+        # after a mirror job) loses the focus to the page itself: a message at the card shows anew as the first
+        # thing of the page, and Escape leaves the reader at the top of the page
+        (
+            "js/search.js",
+            "(links.find((a) => a.dataset.id === id) || links[0])?.focus({ preventScroll: true });",
+            "",
+            "a list that searched anew under the focused card: the focus stays on that community's card",
+        ),
+        # ... or the focus goes to the first card, whichever card the reader was on
+        (
+            "js/search.js",
+            "links.find((a) => a.dataset.id === id) || links[0]",
+            "links[0]",
+            "a list that searched anew under the focused card: the focus stays on that community's card",
+        ),
+        # ... or the list takes the focus from the search the reader is typing
+        (
+            "js/search.js",
+            "const on = list.contains(document.activeElement) ? document.activeElement.closest('li.card') : null;",
+            "const on = list.querySelector('li.card');",
+            "a list that searched anew while the reader types: the focus stays in the search field",
+        ),
     ],
     ids=[
         "control-never",
@@ -618,11 +683,16 @@ def test_a_page_that_would_misplace_or_mistake_a_frame_message_is_refused(
         "note-in-details",
         "note-in-the-innermost",
         "note-after-main",
+        "note-first-in-main",
+        "note-in-a-hidden-view",
         "note-not-top-layer",
         "note-not-kept",
         "note-drawn-where-it-was",
         "note-anew-at-once",
         "note-anew-over-a-later-one",
+        "note-anew-with-focus",
+        "note-anew-focus-unheeded",
+        "note-focus-not-followed",
         "status-not-said",
         "status-said-behind-dialog",
         "no-live-region",
@@ -640,6 +710,9 @@ def test_a_page_that_would_misplace_or_mistake_a_frame_message_is_refused(
         "mirror-not-asked",
         "mirror-not-asked-storage",
         "mirror-not-asked-after-403",
+        "list-loses-the-focus",
+        "list-focus-to-the-first",
+        "list-takes-the-focus",
     ],
 )
 def test_a_page_that_would_misuse_a_frame_decision_is_refused(

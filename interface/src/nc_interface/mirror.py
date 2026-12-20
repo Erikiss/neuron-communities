@@ -273,7 +273,9 @@ class MirrorJobs:
     def submit(
         self, plan: MirrorPlan, label: str = "", *, after: Callable[[MirrorJob], None] | None = None
     ) -> MirrorJob:
-        """Queue a plan.  ``after`` runs on the worker thread once this job has finished its downloads."""
+        """Queue a plan, or hand back the queued or running job (its label, its plan) that already fetches
+        every file the plan lacks.  ``after`` runs on the worker thread once this job has finished its
+        downloads."""
         job = MirrorJob(uuid.uuid4().hex[:12], label, plan, after=after)
         with self._wake:
             if self._closing:
@@ -283,8 +285,12 @@ class MirrorJobs:
                 return job
             waiting = [j for j in self._jobs.values() if j.state in ("queued", "running")]
             # The same files asked for again: hand back the job that already fetches them.  A plan with
-            # nothing to fetch is its own (quick) job: every other job would "contain" its empty set.
+            # nothing to fetch is its own (quick) job: every other job would "contain" its empty set.  A job
+            # that is being cancelled, has given up a file or stopped early fetches none of them any more
+            # (it stays "running" until its downloads and follow-up end): this plan gets a job of its own.
             for other in waiting:
+                if other._stop.is_set() or other.report.failed or other.report.stopped:
+                    continue
                 if plan.missing and set(other.plan.missing) >= set(plan.missing):
                     return other
             if sum(1 for j in waiting if j.state == "queued") >= self.max_queued:

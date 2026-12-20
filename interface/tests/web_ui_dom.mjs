@@ -7,17 +7,20 @@
 // while the page has the focus and the message is wholly in sight) and without scrolling, where it goes in the
 // page (right after the reader's control, so the next Tab reaches it, and out of every container around it that
 // it must not go into: a heading, a label, a form, a group, a popover, a <details>, a live region, a drawing, the
-// search field's description; at the start of <main> where that has the focus), that a message that takes no focus
-// is said by a live region that was on the page before it (#announce, which index.html has, or the one of the open
-// dialog), that the page shows it anew where the reader is when it draws its place anew (a new search, back to the
-// list, another community: a frame later, once the page has given the focus back), unless a later message was
-// asked for meanwhile, that it waits for an open modal dialog and gives the focus back to a popover's button, how
-// long the page waits for the part of the frame in sight (SEEN_WAIT, counted only while the page is shown), when a
-// tab counts as opened (openTab), how long a click lets a document that needs the key open a tab (keyedLink),
-// printing in a frame, and where a short message about a control shows (at it while it is in sight, below or
-// above it within the part in sight).  And js/community.js: a page that offers to mirror a community reads the
-// server's policy anew before it does (after a detail file that is not mirrored or could not be stored) and after
-// the server refused a job (403), so that its button is disabled where the server runs no job.
+// search field's description; at the start of the shown view in <main> where that has the focus), that a message
+// that takes no focus is said by a live region that was on the page before it (#announce, which index.html has, or
+// the one of the open dialog), that the page shows it anew where the reader is when it draws its place anew (a new
+// search, back to the list, another community, and back to the list from there: a frame later, once the page has
+// given the focus back), taking the focus only where it had it then, unless a later message was asked for
+// meanwhile, that it waits for an open modal dialog and gives the focus back to a popover's button, how long the
+// page waits for the part of the frame in sight (SEEN_WAIT, counted only while the page is shown), when a tab counts
+// as opened (openTab), how long a click lets a document that needs the key open a tab (keyedLink), printing in a
+// frame, and where a short message about a control shows (at it while it is in sight, below or above it within the
+// part in sight).  And js/community.js: a page that offers to mirror a community reads the server's policy anew
+// before it does (after a detail file that is not mirrored or could not be stored) and after the server refused a
+// job (403), so that its button is disabled where the server runs no job.  And js/search.js: a list drawn anew
+// under the reader's card keeps the focus on that community's card (else on the first card), so a message there
+// shows anew right after that card's heading.
 // tests/test_web_ui.py runs this on the page and on copies with a wrong edit each, which it must refuse.
 //
 //   node tests/web_ui_dom.mjs [WEB_DIR]    (default: src/nc_interface/web)
@@ -37,6 +40,7 @@ const { setApiKey } = await load('api.js');
 const { t, setLang } = await load('i18n.js');
 const mirror = await load('mirror.js');
 const { communityPage } = await load('community.js');
+const { createSearchView } = await load('search.js');
 setLang('en');
 
 const problems = [];
@@ -590,10 +594,12 @@ async function lateDocument(view, on, { pageFocus = true } = {}) {
 }
 
 // the page changed and gave the focus to <main> (no control: a box that holds the page's controls), and the reader
-// is in the notebook around the frame: a status at the start of <main>, not after it, behind all of the page
+// is in the notebook around the frame: a status at the start of the view that <main> shows (the list's, which the
+// page draws anew as the reader goes on), not after <main>, behind all of the page
 {
   const n = await lateDocument('search', main, { pageFocus: false });
-  check('<main> with the focus, the page without it: a status first in <main>, the next Tab', n && [n.getAttribute('role'), main.firstChild === n, env.tabsTo(main, n)], ['status', true, 1]);
+  check('<main> with the focus, the page without it: a status first in the shown view in <main>, the next Tab',
+    n && [n.getAttribute('role'), viewSearch.firstChild === n, env.tabsTo(main, n)], ['status', true, 1]);
 }
 
 // a link of the search's help, a popover right after its button in the search form: the message goes after every
@@ -664,9 +670,12 @@ for (const framed of [true, false]) {
     ['status', true, { left: 300, top: 370 }, true, 1]);
 }
 
-// A message on a community page; the reader opens another community (app.js): the page is drawn anew and <main> has
-// the focus, no control.  The message shows anew first in <main>, at the top of the part in sight, and takes the
-// focus, as a message does where the reader's keys go nowhere else.
+// A message that took the focus on a community page; the reader follows a link to another community (the focus goes
+// to the link), and the page is drawn anew with <main> focused (app.js), the new community still loading a frame
+// later.  The message shows anew first in the page's view in <main> (which the page draws anew as the reader goes
+// on), at the top of the part in sight, as a status: the reader had left it, and <main> keeps the focus, which the
+// page gives to the new page's title once that is there.  Back to the list from there, the page's view is emptied,
+// and the message shows anew right after the heading of the card whose link has the focus.
 await fresh();
 {
   show('page');
@@ -674,12 +683,72 @@ await fresh();
   md.focus();
   ui.openTab('blob:http://127.0.0.1:8000/doc', { address: location.href, anchor: md });
   await env.advance(400);
-  communityView();
-  main.focus({ preventScroll: true }); // app.js (onRoute)
+  const n = note();
+  check('another community: first the message at the link, with the focus', n && [n.getAttribute('role'), n.contains(doc.activeElement)], ['alertdialog', true]);
+  const other = at(el('a', { href: '#c/8', class: 'mini-link' }, 'Plurals'), 100, 600, 200, 24);
+  viewPage.append(other);
+  other.focus(); // the reader's click on it
+  communityView(); // app.js (onRoute): the other community's page, still loading ...
+  main.focus({ preventScroll: true }); // ... and <main> with the focus
   await env.advance(100);
   const m = note();
-  check('another community: the message shows anew first in <main>, at the top of the part in sight, and takes the focus',
-    m && [main.firstChild === m, spot(m), m.getAttribute('role'), m.contains(doc.activeElement)], [true, { left: 904, top: 8 }, 'alertdialog', true]);
+  check("another community: the message shows anew first in the page's view in <main>, at the top of the part in sight, a status; <main> keeps the focus",
+    m && [viewPage.firstChild === m, spot(m), m.getAttribute('role'), doc.activeElement === main], [true, { left: 904, top: 8 }, 'status', true]);
+  check('another community: said by #announce', announcer.textContent, said(t('frame.titleTab'), TAB_TEXT));
+  // app.js (onTitle), once the page has its title: the focus goes to it from the page itself or <main>
+  const title = viewPage.querySelector('h1');
+  if (doc.activeElement === doc.body || doc.activeElement === main) title.focus({ preventScroll: true });
+  await env.advance(100);
+  check("another community: the new page's title takes the focus and keeps it, the message stays a status", m && [doc.activeElement === title, note() === m, m.getAttribute('role')], [true, true, 'status']);
+  const link = cards.children[6].querySelector('a');
+  while (viewPage.firstChild) viewPage.removeChild(viewPage.firstChild);
+  show('search');
+  requestAnimationFrame(() => link.focus({ preventScroll: true })); // app.js (onRoute)
+  await env.advance(100);
+  const k = note();
+  check('back to the list from another community: the message shows anew right after the heading of the card with the focus, a status, the next Tab',
+    k && [k.getAttribute('role'), k.previousSibling === cards.children[6].firstChild, doc.activeElement === link, env.tabsTo(link, k)], ['status', true, true, 1]);
+}
+
+// A status on a community page (the reader went on to "Copy ID" before it came); the reader opens another
+// community, which comes within a frame: its title has the focus (app.js onTitle) before the message shows anew.  The
+// message shows anew right after the title, still a status, and the title keeps the focus.
+await fresh();
+{
+  show('page');
+  const { cp, pr } = communityView();
+  pr.focus();
+  ui.printPage(pr);
+  await env.advance(500);
+  cp.focus();
+  await env.advance(600);
+  const n = note();
+  check('a status, then another community: first a status right after "Copy ID"', n && [n.getAttribute('role'), n.previousSibling === cp], ['status', true]);
+  communityView(); // app.js (onRoute): the other community's page ...
+  main.focus({ preventScroll: true });
+  const title = viewPage.querySelector('h1');
+  title.focus({ preventScroll: true }); // ... and its title with the focus (onTitle), before the next frame
+  await env.advance(100);
+  const m = note();
+  check("a status, then another community: the message shows anew right after the new page's title, a status, the title keeps the focus",
+    m && [m.getAttribute('role'), m.previousSibling === title, doc.activeElement === title], ['status', true, true]);
+}
+
+// The page draws the box of a message anew while the focus is in it (a page that loads anew under it): the focus
+// falls to the page itself, and the message shows anew and takes it back.
+await fresh();
+{
+  show('page');
+  const { md } = communityView();
+  md.focus();
+  ui.openTab('blob:http://127.0.0.1:8000/doc', { address: location.href, anchor: md });
+  await env.advance(400);
+  const n = note();
+  check('drawn anew under the focus: first the message at the link, with the focus', n && [n.getAttribute('role'), n.contains(doc.activeElement)], ['alertdialog', true]);
+  communityView(); // drawn anew, and the focus goes nowhere else
+  await env.advance(100);
+  const m = note();
+  check('drawn anew under the focus: the message shows anew and takes the focus back', m && [m !== n, m.getAttribute('role'), m.contains(doc.activeElement)], [true, 'alertdialog', true]);
 }
 
 // A later message, asked for while one waits to show anew: the later one shows, the old one not again.
@@ -827,6 +896,58 @@ await fresh();
     check('job refused (403): the mirror button is disabled', btn.disabled, true);
   }
   page.destroy();
+}
+
+// ------------------------------------------------------------------ js/search.js: a list drawn anew keeps the focus
+// The list (the page's own, in place of the stand-in above) searches anew while the focus is on a card: back from a
+// community with the list's search or filters changed (the brand link, a neuron page's search link), a refresh after
+// a mirror job.  The focus stays on that community's card where the new list has it, else it goes to the first card,
+// not to the page itself; a message at the card shows anew right after the heading of the card with the focus.
+await fresh();
+{
+  const listed = { plural: [228121, 152262, 3], '': [3, 228121, 999], verb: [5, 6] };
+  const community = (id) => ({
+    id, name: `community ${id}`, class_id: 'grammar', class_name: 'Grammar', gamma: 64, n_neurons: 12, n_layers: 3,
+    layer_min: 1, layer_max: 3, n_prompts: 40, nec_med: 1, suff_med: 0.5,
+  });
+  env.answer = (url) => {
+    const u = new URL(url, location.href);
+    if (u.pathname !== '/api/v1/search') return answer(404, { detail: 'nothing here' });
+    const ids = listed[u.searchParams.get('q') || ''] || [];
+    return answer(200, { hits: ids.map((id) => ({ community: community(id) })), total: ids.length, next_offset: null, query: {}, facets: {}, notes: [] });
+  };
+  const info = { communities: 3, stats: { prompts_explained: 100 }, gammas: [64], layers: [0, 29], model: 'Llama-3.1-8B' };
+  const list = createSearchView({ getInfo: () => info });
+  while (viewSearch.firstChild) viewSearch.removeChild(viewSearch.firstChild);
+  viewSearch.append(list.el);
+  show('search');
+  const cardLink = (id) => [...list.el.querySelectorAll('a.card-link')].find((a) => a.dataset.id === String(id)) || null;
+  const search = async (q) => {
+    list.show(new URLSearchParams(q ? { q } : {}));
+    await env.advance(100);
+  };
+  await search('plural');
+  check('the list: its cards', [...list.el.querySelectorAll('a.card-link')].map((a) => a.dataset.id), ['228121', '152262', '3']);
+  cardLink(228121)?.focus();
+  ui.frameRefused('tab', location.href, null);
+  await env.advance(100);
+  const n = note();
+  check("the list: a message at the reader's card, right after its heading, a status", n && [n.getAttribute('role'), n.previousSibling === cardLink(228121)?.parentElement], ['status', true]);
+  await search(''); // the brand link: the list of every community, 228121 second in it
+  const link = cardLink(228121);
+  check("a list that searched anew under the focused card: the focus stays on that community's card", !!link && doc.activeElement === link, true);
+  const m = note();
+  check("a list that searched anew under the focused card: the message shows anew right after that card's heading, a status, the next Tab",
+    m && link && [m.getAttribute('role'), m.previousSibling === link.parentElement, env.tabsTo(link, m)], ['status', true, 1]);
+  await search('verb'); // a list without 228121
+  const first = list.el.querySelector('a.card-link');
+  check('a list that searched anew without the focused card: the focus goes to the first card, the message right after its heading',
+    [doc.activeElement === first, note()?.previousSibling === first?.parentElement], [true, true]);
+  note()?.querySelector('.toast-close')?.click();
+  const input = list.el.querySelector('input[type="search"]');
+  input.focus();
+  await search('plural');
+  check('a list that searched anew while the reader types: the focus stays in the search field', doc.activeElement === input, true);
 }
 
 await fresh();
